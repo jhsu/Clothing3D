@@ -1457,12 +1457,14 @@ impl App {
                     .map(|&(p, s)| self.pattern.pieces[p].segment_length(s))
                     .sum();
                 format!("{} segments · {}", self.selected_segments.len(), self.settings.lengths().format(total))
-            } else if self.length_input.is_empty() {
-                self.settings.lengths().format(piece.segment_length(seg))
             } else {
-                format!("{}_{}  ⏎ to apply", self.length_input, self.settings.units.suffix())
+                self.settings.lengths().format(piece.segment_length(seg))
             };
             paint_label(&painter, mid + egui::vec2(12.0, -14.0), &text, theme::ACCENT);
+            if self.length_input_active() && !self.length_input.is_empty() {
+                let note = format!("was {} · Enter to set", self.settings.lengths().format(piece.segment_length(seg)));
+                self.paint_length_entry(&painter, proj, hover.unwrap_or(mid), &note);
+            }
         }
 
         self.paint_symmetry(&painter, proj);
@@ -1510,12 +1512,12 @@ impl App {
                         4.0,
                     );
                     painter.extend(dashed);
-                    let text = if self.length_input.is_empty() {
-                        self.settings.lengths().format((w - last.pos).length())
+                    if self.length_input.is_empty() {
+                        let text = self.settings.lengths().format((w - last.pos).length());
+                        paint_label(&painter, s + egui::vec2(12.0, 14.0), &text, theme::INK);
                     } else {
-                        format!("{}_{}  ⏎ to place", self.length_input, self.settings.units.suffix())
-                    };
-                    paint_label(&painter, s + egui::vec2(12.0, 14.0), &text, theme::INK);
+                        self.paint_length_entry(&painter, proj, hover, "Enter to place · Esc to cancel");
+                    }
                 }
                 painter.circle_stroke(s, 4.0, Stroke::new(1.5, theme::ACCENT));
             }
@@ -1534,6 +1536,13 @@ impl App {
                 }
             }
         }
+    }
+
+    /// The length being typed, as a field beside `at` (usually the cursor).
+    fn paint_length_entry(&self, painter: &egui::Painter, proj: Projection, at: Pos2, note: &str) {
+        let valid = self.settings.units.parse(&self.length_input).is_some_and(|l| l > 0.0);
+        let unit = self.settings.units.suffix().trim();
+        widgets::paint_length_entry(painter, at, proj.rect, &self.length_input, unit, note, valid);
     }
 
     /// Length label beside every segment long enough on screen to fit one,
@@ -2218,11 +2227,11 @@ impl App {
                     self.palette.open();
                     ui.close();
                 }
-                ui.checkbox(&mut self.settings.show_lengths, "Segment lengths  (L)");
-                ui.checkbox(&mut self.settings.show_allowance, "Seam allowance");
+                widgets::checkbox(ui, &mut self.settings.show_lengths, "Segment lengths  (L)");
+                widgets::checkbox(ui, &mut self.settings.show_allowance, "Seam allowance");
                 ui.menu_button("Units", |ui| {
                     for units in [Units::Millimeters, Units::Inches] {
-                        if ui.radio(self.settings.units == units, units.name()).clicked()
+                        if widgets::radio(ui, self.settings.units == units, units.name()).clicked()
                             && self.settings.units != units
                         {
                             self.settings.toggle_units();
@@ -2247,40 +2256,43 @@ impl App {
     }
 
     fn side_panel(&mut self, ui: &mut egui::Ui) {
+        let units = self.settings.lengths();
         widgets::section_header(ui, "SNAPPING", None);
-        ui.checkbox(&mut self.settings.snap_points, "Snap to points");
+        widgets::checkbox(ui, &mut self.settings.snap_points, "Snap to points");
         ui.horizontal(|ui| {
-            ui.checkbox(&mut self.settings.snap_grid, "Grid (G)");
-            let units = self.settings.lengths();
-            ui.add_enabled_ui(self.settings.snap_grid, |ui| {
-                length_value(ui, &mut self.settings.snap_step, units, 0.1..=1000.0);
+            widgets::checkbox(ui, &mut self.settings.snap_grid, "Grid (G)");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_enabled_ui(self.settings.snap_grid, |ui| {
+                    length_value(ui, &mut self.settings.snap_step, units, 0.1..=1000.0);
+                });
             });
         });
 
         widgets::section_header(ui, "SEWING", None);
-        ui.checkbox(&mut self.settings.snap_match, "Snap to matching length")
+        widgets::checkbox(ui, &mut self.settings.snap_match, "Snap to matching length")
             .on_hover_text("While sewing the second edge, snap its end to where its length equals the first edge. Hold Alt to bypass.");
-        ui.horizontal(|ui| {
-            ui.label("Tolerance");
-            let units = self.settings.lengths();
+        widgets::prop_row(ui, "Tolerance", |ui| {
             length_value(ui, &mut self.settings.seam_tolerance, units, 0.0..=50.0)
                 .on_hover_text("Seams whose edge lengths differ by more than this are flagged");
         });
 
         widgets::section_header(ui, "PIECES", Some(&self.pattern.pieces.len().to_string()));
         let mut clicked = None;
-        for (i, piece) in self.pattern.pieces.iter().enumerate() {
-            let label = format!(
-                "{}{}{}  ({} pts)",
-                piece.name,
-                if piece.closed { "" } else { " [open]" },
-                if self.pattern.is_linked(i) { " ↔" } else { "" },
-                piece.points.len()
-            );
-            if ui.selectable_label(self.selected_piece == Some(i), label).clicked() {
-                clicked = Some(i);
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for (i, piece) in self.pattern.pieces.iter().enumerate() {
+                let row = widgets::PieceRow {
+                    name: &piece.name,
+                    points: piece.points.len(),
+                    closed: piece.closed,
+                    linked: self.pattern.is_linked(i),
+                    selected: self.selected_piece == Some(i),
+                };
+                if widgets::piece_row(ui, &row).clicked() {
+                    clicked = Some(i);
+                }
             }
-        }
+        });
         if let Some(i) = clicked {
             self.clear_selection();
             self.selected_piece = Some(i);
@@ -2289,87 +2301,112 @@ impl App {
         self.seams_panel(ui);
 
         if let Some(pi) = self.selected_piece {
-            let piece = &self.pattern.pieces[pi];
-            let summary = format!("{} points · {}", piece.points.len(), if piece.closed { "closed" } else { "open" });
-            widgets::section_header(ui, "PIECE", Some(&summary));
-            let mut name = self.pattern.pieces[pi].name.clone();
-            ui.horizontal(|ui| {
-                ui.label("Name");
-                let r = ui.text_edit_singleline(&mut name);
-                if r.gained_focus() {
-                    self.checkpoint();
-                }
-            });
-            let piece = &mut self.pattern.pieces[pi];
-            piece.name = name;
-            if piece.closed {
-                ui.label(format!("Area: {}", self.settings.units.format_area(piece.area().abs())));
-            }
-            ui.label(format!("Perimeter: {}", self.settings.lengths().format(piece.perimeter())));
-            self.symmetry_panel(ui, pi);
-            if self.pattern.pieces[pi].closed {
-                self.allowance_panel(ui, pi);
-            }
-            self.transform_panel(ui);
+            self.piece_panel(ui, pi);
             self.segments_panel(ui, pi);
         }
 
         if self.selected_points.len() > 1 {
-            widgets::section_header(ui, "POINTS", Some(&format!("{} selected", self.selected_points.len())));
-            ui.horizontal(|ui| {
-                ui.label("Type");
-                if ui.button("Turn").clicked() {
-                    self.set_point_kind(PointKind::Turn);
-                }
-                if ui.button("Curve").clicked() {
-                    self.set_point_kind(PointKind::Curve);
-                }
-                if ui.button("Clear handles").clicked() {
-                    self.clear_selected_handles();
-                }
+            self.points_panel(ui);
+        }
+        if let Some(r) = self.single_point() {
+            self.point_panel(ui, r);
+        }
+    }
+
+    /// The selected piece: editable name, measurements, symmetry, seam
+    /// allowance and whole-piece transforms, as inspector rows.
+    fn piece_panel(&mut self, ui: &mut egui::Ui, pi: usize) {
+        let units = self.settings.lengths();
+        let piece = &self.pattern.pieces[pi];
+        let summary = format!("{} points · {}", piece.points.len(), if piece.closed { "closed" } else { "open" });
+        widgets::section_header(ui, "PIECE", Some(&summary));
+        let mut name = piece.name.clone();
+        let r = widgets::title_edit(ui, &mut name).on_hover_text("Rename the piece");
+        if r.gained_focus() {
+            self.checkpoint();
+        }
+        let piece = &mut self.pattern.pieces[pi];
+        piece.name = name;
+        ui.add_space(4.0);
+        if piece.closed {
+            let area = self.settings.units.format_area(piece.area().abs());
+            widgets::prop_row(ui, "Area", |ui| widgets::value_text(ui, &area));
+        }
+        let perimeter = units.format(piece.perimeter());
+        widgets::prop_row(ui, "Perimeter", |ui| widgets::value_text(ui, &perimeter));
+        self.symmetry_panel(ui, pi);
+        if self.pattern.pieces[pi].closed {
+            self.allowance_panel(ui, pi);
+        }
+        self.transform_panel(ui);
+    }
+
+    /// Several points selected: set their type or clear their handles.
+    fn points_panel(&mut self, ui: &mut egui::Ui) {
+        widgets::section_header(ui, "POINTS", Some(&format!("{} selected", self.selected_points.len())));
+        let kinds: Vec<PointKind> =
+            self.selected_points.iter().map(|r| self.pattern.pieces[r.piece].points[r.point].kind).collect();
+        let chosen = match kinds[..] {
+            [first, ..] if kinds.iter().all(|&k| k == first) => Some(usize::from(first == PointKind::Curve)),
+            _ => None,
+        };
+        let pick = widgets::prop_row(ui, "Type", |ui| widgets::segmented(ui, &["Turn", "Curve"], chosen));
+        match pick {
+            Some(0) => self.set_point_kind(PointKind::Turn),
+            Some(_) => self.set_point_kind(PointKind::Curve),
+            None => {}
+        }
+        let any_handles =
+            self.selected_points.iter().any(|r| self.pattern.pieces[r.piece].points[r.point].has_handles());
+        let clear = widgets::prop_row(ui, "Handles", |ui| {
+            ui.add_enabled(any_handles, egui::Button::new("Clear"))
+                .on_hover_text("Remove explicit handles (curve points go back to automatic smoothing)")
+                .on_disabled_hover_text("None of the selected points has handles")
+                .clicked()
+        });
+        if clear {
+            self.clear_selected_handles();
+        }
+    }
+
+    /// One point: position, type and handles.
+    fn point_panel(&mut self, ui: &mut egui::Ui, r: PointRef) {
+        let piece_name = &self.pattern.pieces[r.piece].name;
+        widgets::section_header(ui, "POINT", Some(&format!("{piece_name} · p{}", r.point)));
+        let mut p = self.pattern.pieces[r.piece].points[r.point];
+        let mut begin_edit = false;
+        let units = self.settings.lengths();
+        for (label, v) in [("X", &mut p.pos.x), ("Y", &mut p.pos.y)] {
+            widgets::prop_row(ui, label, |ui| {
+                let resp = length_value(ui, v, units, f64::MIN..=f64::MAX);
+                begin_edit |= resp.drag_started() || resp.gained_focus();
             });
         }
-
-        if let Some(r) = self.single_point() {
-            widgets::section_header(ui, "POINT", Some(&format!("#{}", r.point + 1)));
-            let mut p = self.pattern.pieces[r.piece].points[r.point];
-            let kind_before = p.kind;
-            let mut begin_edit = false;
-            let mut clear_handles = false;
-            let units = self.settings.lengths();
-            egui::Grid::new("point").num_columns(2).show(ui, |ui| {
-                for (label, v) in [("X", &mut p.pos.x), ("Y", &mut p.pos.y)] {
-                    ui.label(label);
-                    let resp = length_value(ui, v, units, f64::MIN..=f64::MAX);
-                    begin_edit |= resp.drag_started() || resp.gained_focus();
-                    ui.end_row();
-                }
-                ui.label("Type");
-                ui.horizontal(|ui| {
-                    begin_edit |= ui.radio_value(&mut p.kind, PointKind::Turn, "Turn").clicked();
-                    begin_edit |= ui.radio_value(&mut p.kind, PointKind::Curve, "Curve").clicked();
-                });
-                ui.end_row();
-                if p.has_handles() {
-                    ui.label("Handles");
-                    clear_handles = ui
-                        .button("Clear")
-                        .on_hover_text("Remove explicit handles (curve points go back to automatic smoothing)")
-                        .clicked();
-                    ui.end_row();
-                }
-            });
-            if begin_edit || clear_handles {
-                self.checkpoint();
+        let chosen = usize::from(p.kind == PointKind::Curve);
+        let kind = widgets::prop_row(ui, "Type", |ui| widgets::segmented(ui, &["Turn", "Curve"], Some(chosen)))
+            .filter(|&k| k != chosen)
+            .map(|k| if k == 0 { PointKind::Turn } else { PointKind::Curve });
+        let clear_handles = widgets::prop_row(ui, "Handles", |ui| {
+            if p.has_handles() {
+                ui.button("Clear")
+                    .on_hover_text("Remove explicit handles (curve points go back to automatic smoothing)")
+                    .clicked()
+            } else {
+                let auto = if p.kind == PointKind::Curve { "automatic" } else { "none" };
+                ui.label(egui::RichText::new(auto).color(theme::MUTED));
+                false
             }
-            let piece = &mut self.pattern.pieces[r.piece];
-            piece.points[r.point] = p;
-            if p.kind != kind_before {
-                piece.set_point_kind(r.point, p.kind);
-            }
-            if clear_handles {
-                piece.clear_handles(r.point);
-            }
+        });
+        if begin_edit || kind.is_some() || clear_handles {
+            self.checkpoint();
+        }
+        let piece = &mut self.pattern.pieces[r.piece];
+        piece.points[r.point].pos = p.pos;
+        if let Some(kind) = kind {
+            piece.set_point_kind(r.point, kind);
+        }
+        if clear_handles {
+            piece.clear_handles(r.point);
         }
     }
 
@@ -2380,22 +2417,27 @@ impl App {
             .map(|s| {
                 let other = &pieces[if s.a == pi { s.b } else { s.a }].name;
                 match (s.is_halves(), s.axis().is_some()) {
-                    (true, _) => "Symmetric halves".to_owned(),
+                    (true, _) => "Linked halves".to_owned(),
                     (false, true) => format!("Mirrors {other}"),
-                    (false, false) => format!("Linked copy of {other}"),
+                    (false, false) => format!("Copy of {other}"),
                 }
             })
             .collect();
         if links.is_empty() {
             return;
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.label(format!("↔ {}", links.join(", ")))
+        let unlink = widgets::prop_row(ui, "Symmetry", |ui| {
+            let unlink = ui
+                .add(egui::Button::new(egui::RichText::new("Unlink").color(theme::ACCENT)).frame(false))
+                .on_hover_text("Edit the sides independently from now on")
+                .clicked();
+            ui.add(egui::Label::new(format!("↔ {}", links.join(", "))).truncate())
                 .on_hover_text("Edits to one side are mirrored onto the other");
-            if ui.small_button("Unlink").on_hover_text("Edit the sides independently from now on").clicked() {
-                self.unlink_selected();
-            }
+            unlink
         });
+        if unlink {
+            self.unlink_selected();
+        }
     }
 
     /// Whole-piece seam allowance: add, edit or remove it, and reset
@@ -2404,35 +2446,35 @@ impl App {
         let units = self.settings.lengths();
         let piece = &self.pattern.pieces[pi];
         let overrides = piece.points.iter().filter(|p| p.allowance.is_some()).count();
+        let has = piece.has_allowance();
         let mut width = piece.seam_allowance;
         let mut begin_edit = false;
         let mut changed = false;
         let mut set = None;
         let mut reset = false;
-        ui.horizontal(|ui| {
-            ui.label("Seam allowance");
-            if !piece.has_allowance() {
+        widgets::prop_row(ui, "Allowance", |ui| {
+            if !has {
                 let label = format!("Add {}", units.format(self.settings.seam_allowance));
                 if ui.button(label).on_hover_text("Add seam allowance around the whole piece").clicked() {
                     set = Some(self.settings.seam_allowance);
                 }
                 return;
             }
+            let remove = egui::Button::new(egui::RichText::new("Remove").color(theme::MUTED)).frame(false);
+            if ui.add(remove).on_hover_text("Remove the seam allowance from every segment").clicked() {
+                set = Some(0.0);
+            }
             let resp = length_value(ui, &mut width, units, 0.0..=500.0)
                 .on_hover_text("Allowance of every segment that doesn't have its own");
             begin_edit |= resp.drag_started() || resp.gained_focus();
             changed |= resp.changed();
-            if ui.button("Remove").on_hover_text("Remove the seam allowance from every segment").clicked() {
-                set = Some(0.0);
-            }
         });
         if overrides > 0 {
-            ui.horizontal(|ui| {
-                ui.label(format!("{overrides} segment(s) have their own width"));
-                reset = ui
-                    .button("Reset")
-                    .on_hover_text("Give every segment the piece's seam allowance")
-                    .clicked();
+            let text = if overrides == 1 { "1 segment has its own".to_owned() } else { format!("{overrides} segments have their own") };
+            widgets::prop_row(ui, "", |ui| {
+                let button = egui::Button::new(egui::RichText::new("Reset ↺").color(theme::ACCENT)).frame(false);
+                reset = ui.add(button).on_hover_text("Give every segment the piece's seam allowance").clicked();
+                ui.label(egui::RichText::new(text).size(11.5).color(theme::MUTED));
             });
         }
         if begin_edit {
@@ -2468,34 +2510,36 @@ impl App {
     }
 
     fn transform_panel(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("CW 90°").on_hover_text("Rotate 90° clockwise (R)").clicked() {
+        use widgets::Icon;
+        // Right-to-left rows: the last-added part is leftmost.
+        widgets::prop_row(ui, "Rotate", |ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            if widgets::icon_button(ui, Icon::RotateCw, "Rotate 90° clockwise (R)").clicked() {
                 self.rotate_selected(-90.0);
             }
-            if ui.button("CCW 90°").on_hover_text("Rotate 90° counter-clockwise (Shift+R)").clicked() {
+            if widgets::icon_button(ui, Icon::RotateCcw, "Rotate 90° counter-clockwise (Shift+R)").clicked() {
                 self.rotate_selected(90.0);
             }
-            if ui.button("Flip H").on_hover_text("Flip horizontal (H)").clicked() {
-                self.flip_selected(true);
-            }
-            if ui.button("Flip V").on_hover_text("Flip vertical (Shift+H)").clicked() {
-                self.flip_selected(false);
-            }
-        });
-        ui.horizontal(|ui| {
-            if ui.button("Rotate by").clicked() {
+            ui.add_space(6.0);
+            if ui.button("Apply").on_hover_text("Rotate by this angle").clicked() {
                 self.rotate_selected(self.rotate_angle);
             }
+            ui.add_space(4.0);
             ui.add(egui::DragValue::new(&mut self.rotate_angle).range(-360.0..=360.0).suffix("°"))
                 .on_hover_text("Counter-clockwise; negative is clockwise");
         });
-        ui.horizontal(|ui| {
-            if ui.button("Duplicate").on_hover_text("Ctrl+D").clicked() {
-                self.duplicate_selected(false);
+        widgets::prop_row(ui, "Flip", |ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            if widgets::icon_button(ui, Icon::FlipV, "Flip vertical (Shift+H)").clicked() {
+                self.flip_selected(false);
             }
+            if widgets::icon_button(ui, Icon::FlipH, "Flip horizontal (H)").clicked() {
+                self.flip_selected(true);
+            }
+        });
+        widgets::prop_row(ui, "Copy", |ui| {
             if ui
-                .button("Mirrored copy")
+                .button("Mirrored")
                 .on_hover_text(
                     "Duplicate, flip horizontally and link the two pieces: edits to either are mirrored \
                      onto the other (Ctrl+Shift+D)",
@@ -2504,20 +2548,15 @@ impl App {
             {
                 self.duplicate_selected(true);
             }
-        });
-        ui.horizontal(|ui| {
-            let can = self.can_unfold();
-            let disabled = "Select a straight edge of a closed piece first";
-            if ui
-                .add_enabled(can, egui::Button::new("Unfold"))
-                .on_hover_text("Mirror the piece across the selected straight edge and merge the halves (U)")
-                .on_disabled_hover_text(disabled)
-                .clicked()
-            {
-                self.unfold_selected(false);
+            if ui.button("Duplicate").on_hover_text("Ctrl+D").clicked() {
+                self.duplicate_selected(false);
             }
+        });
+        let can = self.can_unfold();
+        let disabled = "Select a straight edge of a closed piece first";
+        widgets::prop_row(ui, "Unfold", |ui| {
             if ui
-                .add_enabled(can, egui::Button::new("Unfold symmetric"))
+                .add_enabled(can, egui::Button::new("Symmetric"))
                 .on_hover_text(
                     "Unfold and keep the halves linked across the fold: edits to one half are mirrored \
                      onto the other (Shift+U)",
@@ -2526,6 +2565,14 @@ impl App {
                 .clicked()
             {
                 self.unfold_selected(true);
+            }
+            if ui
+                .add_enabled(can, egui::Button::new("Unfold"))
+                .on_hover_text("Mirror the piece across the selected straight edge and merge the halves (U)")
+                .on_disabled_hover_text(disabled)
+                .clicked()
+            {
+                self.unfold_selected(false);
             }
         });
     }
@@ -2552,8 +2599,8 @@ impl App {
         widgets::section_header(ui, "SEGMENTS", Some(&rows.len().to_string()));
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Length edits move").color(theme::MUTED));
-            ui.radio_value(&mut self.settings.length_moves_start, false, "end");
-            ui.radio_value(&mut self.settings.length_moves_start, true, "start");
+            widgets::radio_value(ui, &mut self.settings.length_moves_start, false, "end");
+            widgets::radio_value(ui, &mut self.settings.length_moves_start, true, "start");
         });
         // Fixed lanes so every row's values line up.
         const LENGTH_W: f32 = 84.0;
@@ -2800,7 +2847,7 @@ impl App {
                 ui.label("Units");
                 ui.horizontal(|ui| {
                     for units in [Units::Millimeters, Units::Inches] {
-                        if ui.radio(s.units == units, units.name()).clicked() && s.units != units {
+                        if widgets::radio(ui, s.units == units, units.name()).clicked() && s.units != units {
                             s.toggle_units();
                         }
                     }
@@ -2820,12 +2867,12 @@ impl App {
                 ui.end_row();
 
                 ui.label("Segment lengths");
-                ui.checkbox(&mut s.show_lengths, "Label every segment (L)");
+                widgets::checkbox(ui, &mut s.show_lengths, "Label every segment (L)");
                 ui.end_row();
 
                 ui.label("Seam allowance");
                 ui.vertical(|ui| {
-                    ui.checkbox(&mut s.show_allowance, "Show cut line");
+                    widgets::checkbox(ui, &mut s.show_allowance, "Show cut line");
                     ui.horizontal(|ui| {
                         ui.label("Default width");
                         let units = s.lengths();
@@ -2837,9 +2884,9 @@ impl App {
 
                 ui.label("Snapping");
                 ui.vertical(|ui| {
-                    ui.checkbox(&mut s.snap_points, "Snap to points");
+                    widgets::checkbox(ui, &mut s.snap_points, "Snap to points");
                     ui.horizontal(|ui| {
-                        ui.checkbox(&mut s.snap_grid, "Grid step");
+                        widgets::checkbox(ui, &mut s.snap_grid, "Grid step");
                         let units = s.lengths();
                         length_value(ui, &mut s.snap_step, units, 0.1..=1000.0);
                     });
@@ -2848,7 +2895,7 @@ impl App {
 
                 ui.label("Sewing");
                 ui.vertical(|ui| {
-                    ui.checkbox(&mut s.snap_match, "Snap to matching length");
+                    widgets::checkbox(ui, &mut s.snap_match, "Snap to matching length");
                     ui.horizontal(|ui| {
                         ui.label("Length tolerance");
                         let units = s.lengths();
@@ -2859,15 +2906,15 @@ impl App {
 
                 ui.label("Segment length edits");
                 ui.horizontal(|ui| {
-                    ui.radio_value(&mut s.length_moves_start, false, "move end point");
-                    ui.radio_value(&mut s.length_moves_start, true, "move start point");
+                    widgets::radio_value(ui, &mut s.length_moves_start, false, "move end point");
+                    widgets::radio_value(ui, &mut s.length_moves_start, true, "move start point");
                 });
                 ui.end_row();
 
                 ui.label("AI agents (MCP)");
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
-                        ui.checkbox(&mut s.mcp_enabled, "Serve on port");
+                        widgets::checkbox(ui, &mut s.mcp_enabled, "Serve on port");
                         ui.add(egui::DragValue::new(&mut s.mcp_port).range(1024..=65535));
                     });
                     match (&self.mcp, &self.mcp_error) {
