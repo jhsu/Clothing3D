@@ -2532,12 +2532,11 @@ impl App {
 
     fn segments_panel(&mut self, ui: &mut egui::Ui, pi: usize) {
         let piece = &self.pattern.pieces[pi];
-        // (start, end, length, allowance, has its own allowance)
-        let rows: Vec<(usize, usize, f64, f64, bool)> = (0..piece.segment_count())
+        // (length, allowance, has its own allowance)
+        let rows: Vec<(f64, f64, bool)> = (0..piece.segment_count())
             .map(|seg| {
-                let (a, b) = piece.segment_ends(seg);
                 let own = piece.points[seg].allowance.is_some();
-                (a, b, piece.segment_length(seg), piece.segment_allowance(seg), own)
+                (piece.segment_length(seg), piece.segment_allowance(seg), own)
             })
             .collect();
         let allowances = piece.closed;
@@ -2550,55 +2549,107 @@ impl App {
         let mut begin_edit = false;
         let mut change = None;
         let mut allowance_change = None;
-        egui::CollapsingHeader::new(format!("Segments ({})", rows.len()))
-            .default_open(true)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Edits move");
-                    ui.radio_value(&mut self.settings.length_moves_start, false, "end point");
-                    ui.radio_value(&mut self.settings.length_moves_start, true, "start point");
-                });
-                egui::Grid::new("segments").num_columns(4).striped(true).show(ui, |ui| {
-                    if allowances {
-                        ui.label("");
-                        ui.label("Length");
-                        ui.label("Allowance");
-                        ui.end_row();
-                    }
-                    for (seg, &(a, b, len, width, own)) in rows.iter().enumerate() {
-                        let label = format!("{} → {}", a + 1, b + 1);
-                        let selected = self.selected_segments.contains(&(pi, seg));
-                        if ui.selectable_label(selected, label).clicked() {
-                            select = Some(seg);
+        widgets::section_header(ui, "SEGMENTS", Some(&rows.len().to_string()));
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Length edits move").color(theme::MUTED));
+            ui.radio_value(&mut self.settings.length_moves_start, false, "end");
+            ui.radio_value(&mut self.settings.length_moves_start, true, "start");
+        });
+        // Fixed lanes so every row's values line up.
+        const LENGTH_W: f32 = 84.0;
+        const ALLOWANCE_W: f32 = 104.0;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            widgets::column_title(ui, "SEG", widgets::SEG_LANE, egui::Align::Min);
+            widgets::column_title(ui, "LENGTH", LENGTH_W, egui::Align::Min);
+            if allowances {
+                widgets::column_title(ui, "ALLOWANCE", ALLOWANCE_W, egui::Align::Min);
+            }
+            widgets::column_title(ui, "SEAM", ui.available_width(), egui::Align::Max);
+        });
+        // Seams that run along each segment, as (badge text, color).
+        let piece = &self.pattern.pieces[pi];
+        let n = piece.segment_count();
+        let badges: Vec<Vec<(String, Color32)>> = (0..n)
+            .map(|seg| {
+                let mut out = Vec::new();
+                for (si, seam) in self.pattern.seams.iter().enumerate() {
+                    for (side, span) in ["A", "B"].into_iter().zip(seam.spans()) {
+                        if span.piece == pi && span.covers_segment(n, seg) {
+                            out.push((format!("{}{side}", si + 1), theme::seam(si)));
                         }
-                        let mut v = len;
-                        let resp = length_value(ui, &mut v, units, 0.1..=100_000.0);
+                    }
+                }
+                out
+            })
+            .collect();
+        let curved: Vec<bool> = (0..n).map(|seg| piece.segment_is_curved(seg)).collect();
+        for (seg, &(len, width, own)) in rows.iter().enumerate() {
+            let selected = self.selected_segments.contains(&(pi, seg));
+            // Reserve the background so it can be drawn under the row once its size is known.
+            let bg = ui.painter().add(egui::Shape::Noop);
+            let row = ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.set_min_height(widgets::ROW_HEIGHT);
+                if widgets::segment_label(ui, seg, curved[seg], selected)
+                    .on_hover_text("Select (Shift adds)")
+                    .clicked()
+                {
+                    select = Some(seg);
+                }
+                let lane = |w: f32| (egui::vec2(w, widgets::ROW_HEIGHT), egui::Layout::left_to_right(egui::Align::Center));
+                let (size, layout) = lane(LENGTH_W);
+                ui.allocate_ui_with_layout(size, layout, |ui| {
+                    ui.set_min_width(LENGTH_W);
+                    let mut v = len;
+                    let resp = length_value(ui, &mut v, units, 0.1..=100_000.0);
+                    begin_edit |= resp.drag_started() || resp.gained_focus();
+                    if resp.changed() {
+                        change = Some((seg, v));
+                    }
+                });
+                if allowances {
+                    let (size, layout) = lane(ALLOWANCE_W);
+                    ui.allocate_ui_with_layout(size, layout, |ui| {
+                        ui.set_min_width(ALLOWANCE_W);
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let mut w = width;
+                        let resp = length_value(ui, &mut w, units, 0.0..=500.0).on_hover_text(if own {
+                            "This segment's own seam allowance"
+                        } else {
+                            "The piece's seam allowance; edit to give this segment its own"
+                        });
                         begin_edit |= resp.drag_started() || resp.gained_focus();
                         if resp.changed() {
-                            change = Some((seg, v));
+                            allowance_change = Some((seg, Some(w)));
                         }
-                        if allowances {
-                            let mut w = width;
-                            let resp = length_value(ui, &mut w, units, 0.0..=500.0).on_hover_text(if own {
-                                "This segment's own seam allowance"
-                            } else {
-                                "The piece's seam allowance; edit to give this segment its own"
-                            });
-                            begin_edit |= resp.drag_started() || resp.gained_focus();
-                            if resp.changed() {
-                                allowance_change = Some((seg, Some(w)));
-                            }
-                            if own
-                                && ui.small_button("↺").on_hover_text("Use the piece's seam allowance").clicked()
-                            {
+                        // Where the value comes from; the segment's own value can be reset.
+                        if own {
+                            let text = if width > 0.0 { "own ↺" } else { "none ↺" };
+                            let reset = egui::Button::new(egui::RichText::new(text).size(11.0).color(theme::ACCENT)).frame(false);
+                            if ui.add(reset).on_hover_text("Use the piece's seam allowance").clicked() {
                                 begin_edit = true;
                                 allowance_change = Some((seg, None));
                             }
+                        } else {
+                            ui.label(egui::RichText::new("piece").size(11.0).color(theme::MUTED));
                         }
-                        ui.end_row();
+                    });
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    for (text, color) in badges[seg].iter().rev() {
+                        widgets::pill(ui, text, *color);
                     }
                 });
             });
+            let rect = row.response.rect;
+            if selected {
+                let bar = egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height()));
+                ui.painter().set(bg, egui::Shape::rect_filled(rect, 0.0, theme::ACCENT.gamma_multiply(0.08)));
+                ui.painter().rect_filled(bar, 0.0, theme::ACCENT);
+            }
+        }
         let any_curved = self.selected_segments.iter().any(|&(p, s)| self.pattern.pieces[p].segment_is_curved(s));
         if !self.selected_segments.is_empty()
             && ui
@@ -3156,7 +3207,7 @@ impl eframe::App for App {
 
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
-        egui::Panel::left("side").default_size(230.0).show(ui, |ui| {
+        egui::Panel::left("side").default_size(300.0).show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| self.side_panel(ui));
         });
         egui::CentralPanel::no_frame().show(ui, |ui| self.viewports(ui, &frame_start));

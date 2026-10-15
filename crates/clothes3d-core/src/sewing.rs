@@ -70,6 +70,24 @@ impl EdgeSpan {
     pub fn length(&self, pieces: &[Piece]) -> f64 {
         polyline_length(&self.polyline(pieces))
     }
+
+    /// Whether the span runs along part of segment `seg` of its piece, which
+    /// has `segment_count` segments. Touching a segment's end doesn't count.
+    pub fn covers_segment(&self, segment_count: usize, seg: usize) -> bool {
+        const EPS: f64 = 1e-9;
+        if segment_count == 0 {
+            return false;
+        }
+        let n = segment_count as f64;
+        // The covered stretch as a start parameter and a length, walking forward.
+        let (from, to) = if self.forward { (self.start, self.end) } else { (self.end, self.start) };
+        let len = (to.param() - from.param()).rem_euclid(n);
+        // Where the segment starts, measured forward from the stretch's start.
+        let offset = (seg as f64 - from.param()).rem_euclid(n);
+        // Overlap if the segment starts inside the stretch, or starts before
+        // it and runs into it.
+        len > EPS && (offset < len - EPS || offset > n - 1.0 + EPS)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -413,6 +431,30 @@ mod tests {
         }
         p.closed = true;
         p
+    }
+
+    #[test]
+    fn spans_cover_the_segments_they_run_along() {
+        let span = |s: (usize, f64), e: (usize, f64), forward| EdgeSpan {
+            piece: 0,
+            start: OutlinePos::new(s.0, s.1),
+            end: OutlinePos::new(e.0, e.1),
+            forward,
+        };
+        let covered = |sp: EdgeSpan| (0..4).filter(|&seg| sp.covers_segment(4, seg)).collect::<Vec<_>>();
+        // Whole segment 1, either direction.
+        assert_eq!(covered(span((1, 0.0), (2, 0.0), true)), [1]);
+        assert_eq!(covered(span((2, 0.0), (1, 0.0), false)), [1]);
+        // Part of segment 0 into the middle of segment 2.
+        assert_eq!(covered(span((0, 0.5), (2, 0.25), true)), [0, 1, 2]);
+        // Wrapping past the closing segment 3 into segment 0.
+        assert_eq!(covered(span((3, 0.5), (0, 0.5), true)), [0, 3]);
+        // Inside one segment.
+        assert_eq!(covered(span((2, 0.2), (2, 0.8), true)), [2]);
+        // The long way round, backwards from 1 to 2: everything but segment 1.
+        assert_eq!(covered(span((1, 0.0), (2, 0.0), false)), [0, 2, 3]);
+        // Empty spans cover nothing.
+        assert!(covered(span((1, 0.5), (1, 0.5), true)).is_empty());
     }
 
     #[test]

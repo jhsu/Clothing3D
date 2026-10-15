@@ -176,3 +176,49 @@ pub fn seam_row(ui: &mut egui::Ui, row: &SeamRow) -> egui::Response {
     }
     resp
 }
+
+/// Segment name (`s3`) with a small straight or curved glyph, clickable as
+/// one; blue when selected.
+pub fn segment_label(ui: &mut egui::Ui, seg: usize, curved: bool, selected: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(SEG_LANE, ROW_HEIGHT), Sense::click());
+    let painter = ui.painter();
+    let color = if selected { theme::ACCENT } else { theme::MUTED };
+    painter.text(pos2(rect.left() + 2.0, rect.center().y), Align2::LEFT_CENTER, format!("s{seg}"), FontId::monospace(12.0), color);
+    let c = pos2(rect.right() - 12.0, rect.center().y);
+    let stroke = Stroke::new(1.5, color);
+    if curved {
+        painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
+            [c + vec2(-7.0, 4.0), c + vec2(-4.0, -5.0), c + vec2(4.0, -5.0), c + vec2(7.0, 4.0)],
+            false,
+            Color32::TRANSPARENT,
+            stroke,
+        ));
+    } else {
+        painter.line_segment([c + vec2(-7.0, 3.0), c + vec2(7.0, -3.0)], stroke);
+    }
+    resp
+}
+
+/// Width of the segment table's name column, and its row height.
+pub const SEG_LANE: f32 = 50.0;
+pub const ROW_HEIGHT: f32 = 26.0;
+
+/// A small rounded pill, e.g. a seam badge `1B` in the seam's color.
+pub fn pill(ui: &mut egui::Ui, text: &str, fill: Color32) -> egui::Response {
+    let font = FontId::proportional(10.0);
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, theme::on(fill));
+    let (rect, resp) = ui.allocate_exact_size(galley.size() + vec2(10.0, 4.0), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, rect.height() / 2.0, fill);
+    painter.galley(rect.center() - galley.size() / 2.0, galley, theme::on(fill));
+    resp
+}
+
+/// Small caps column title in a fixed-width slot.
+pub fn column_title(ui: &mut egui::Ui, title: &str, width: f32, align: egui::Align) {
+    let layout = egui::Layout::left_to_right(egui::Align::Center).with_main_align(align);
+    ui.allocate_ui_with_layout(vec2(width, 16.0), layout, |ui| {
+        ui.set_min_width(width);
+        ui.label(egui::RichText::new(title).size(10.5).strong().extra_letter_spacing(1.0).color(theme::MUTED));
+    });
+}
