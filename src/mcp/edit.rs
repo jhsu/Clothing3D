@@ -255,6 +255,27 @@ pub struct RenamePiece {
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct ArrangePiece {
+    pub piece: PieceRef,
+    /// Arrangement point to start the piece on for draping; null places it
+    /// automatically, as laid out in 2D.
+    pub point: Option<String>,
+    /// Shift from the point: x around the body towards the piece's right
+    /// (as seen from outside), y up. Default none.
+    #[serde(default)]
+    pub offset: Option<Xy>,
+    /// Turn on the body, degrees counter-clockwise as seen from outside.
+    #[serde(default)]
+    pub rotation: Option<f64>,
+    /// Mirrored, back side out.
+    #[serde(default)]
+    pub flipped: Option<bool>,
+    /// Extra distance out from the arrangement surface.
+    #[serde(default)]
+    pub clearance: Option<Length>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
 pub struct TransformPiece {
     pub piece: PieceRef,
     /// Applied first, about the piece's bounding-box center.
@@ -403,6 +424,7 @@ pub enum Edit {
     RemovePiece(PieceOnly),
     DuplicatePiece(PieceOnly),
     RenamePiece(RenamePiece),
+    ArrangePiece(ArrangePiece),
     TransformPiece(TransformPiece),
     UnfoldPiece(UnfoldPiece),
     MovePoint(MovePoint),
@@ -594,6 +616,29 @@ impl Edit {
             Edit::RenamePiece(e) => {
                 let i = e.piece.resolve(pattern)?;
                 pattern.pieces[i].name = e.name.clone();
+                Ok(Outcome::piece(i))
+            }
+            Edit::ArrangePiece(e) => {
+                let i = e.piece.resolve(pattern)?;
+                let Some(point) = &e.point else {
+                    pattern.pieces[i].arrangement = None;
+                    return Ok(Outcome::piece(i));
+                };
+                if crate::drape::body::arrangement_point(point).is_none() {
+                    let ids: Vec<&str> = crate::drape::body::arrangement_points().iter().map(|p| p.id).collect();
+                    return Err(format!("no arrangement point {point:?}; the form has {}", ids.join(", ")));
+                }
+                if e.rotation.is_some_and(|r| !r.is_finite()) {
+                    return Err("rotation must be a finite number".into());
+                }
+                let a = crate::model::Arrangement {
+                    point: point.clone(),
+                    offset: e.offset.as_ref().map(|o| o.mm(u)).transpose()?.unwrap_or_default(),
+                    rotation: e.rotation.unwrap_or(0.0),
+                    flipped: e.flipped.unwrap_or(false),
+                    clearance: e.clearance.as_ref().map(|c| c.mm(u)).transpose()?.unwrap_or(0.0).max(0.0),
+                };
+                pattern.pieces[i].arrangement = Some(a);
                 Ok(Outcome::piece(i))
             }
             Edit::TransformPiece(e) => {

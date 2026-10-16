@@ -8,6 +8,7 @@ license = "MIT"
 
 [workspace.dependencies]
 clothes3d-core = { path = "crates/clothes3d-core" }
+clothes3d-sim = { path = "crates/clothes3d-sim" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 
@@ -22,7 +23,9 @@ license.workspace = true
 ab_glyph = "0.2.32"
 axum = { version = "0.8.9", default-features = false, features = ["tokio", "http1"] }
 base64 = "0.23.1"
+bytemuck = { version = "1", features = ["derive"] }
 clothes3d-core.workspace = true
+clothes3d-sim.workspace = true
 eframe = { version = "0.36.2", features = ["persistence"] }
 rfd = "0.17.2"
 rmcp = { version = "3.5.1", features = ["server", "macros", "transport-streamable-http-server"] }
@@ -34,3 +37,13 @@ tokio-util = "0.7.20"
 
 [dev-dependencies]
 ron = "0.12"
+
+# The simulation is far too slow unoptimized; keep it fast in debug builds.
+[profile.dev.package.clothes3d-sim]
+opt-level = 3
+[profile.dev.package.clothes3d-core]
+opt-level = 3
+[profile.dev.package.glam]
+opt-level = 3
+[profile.dev.package.spade]
+opt-level = 3

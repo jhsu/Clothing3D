@@ -38,18 +38,19 @@ they're saved to `$XDG_CONFIG_HOME/clothes3d/settings.json`
 | Split view | View → Split view (or the palette) opens another window onto the pattern beside the active one, with its own pan and zoom; selection and tools are shared. View → Close view removes the active one. F and the zoom readout apply to the viewport under the cursor |
 | Select tool | V — drag a point to move it, drag a piece (fill or outline) to move the piece, double-click outline to insert point |
 | Nudge selected piece | arrow keys (one grid step), Shift+arrow (1 mm) |
-| Select a segment | click an edge with the Select tool (or pick it in the side panel's Segments list) |
+| Select a segment | click an edge with the Select tool (or pick it in the piece's Segments table in the inspector) |
 | Box select | with the Select (or Edit curve) tool, drag on empty canvas to select the points inside the rectangle; Ctrl+drag starts a box even over a piece; Shift adds to the selection |
 | Multi-select | Shift+click points or edges (also in the Segments list) to add/remove them. Dragging any selected point moves them all; arrows nudge them; C toggles turn/curve on all; Del deletes them |
 | Set segment length | with a segment selected, type a length + Enter, or edit it in the Segments list. Choose whether edits move the end or start point. Curved segments are solved for arc length |
 | Place point at a length | while drawing, type a length + Enter: the next point goes that far from the last one, toward the cursor |
-| Rotate piece | R (90° clockwise), Shift+R (90° counter-clockwise), or "Rotate by" any angle in the side panel |
+| Rotate piece | R (90° clockwise), Shift+R (90° counter-clockwise), or any angle from the Rotate row in the inspector |
 | Flip piece | H (horizontal), Shift+H (vertical) |
 | Duplicate piece | Ctrl+D |
 | Unfold (mirror) piece | select a straight edge of a closed piece — Shift+click to select several connected, collinear segments — and press U: the piece is mirrored across that line and merged into one symmetric piece (points inside the fold line are dropped) |
 | Draw tool | P — click to place points, click first point / Enter to close, Esc to stop |
 | Add point tool | A — click an outline to insert a point (on curves too) |
-| Free sewing tool | S — click start + end on one edge, then start + end on the matching edge. Starts are marked with a perpendicular notch and are sewn to each other; dotted lines connect the pair. Esc cancels. Flip/delete seams from the side panel |
+| Free sewing tool | S — click start + end on one edge, then start + end on the matching edge. Starts are marked with a perpendicular notch and are sewn to each other; dotted lines connect the pair. Esc cancels. Pick a seam in the seam list to flip or delete it |
+| Match seam lengths | select a segment that runs along a seam: the inspector shows both edge lengths and their difference; Match resizes the segment so its edge is as long as the other |
 | Seam length matching | While placing the second edge, a readout shows A/B lengths and Δ (green within tolerance, amber outside). Green diamonds mark where B's length equals A's; the end click snaps to them (hold Alt to place freely). Seams outside the tolerance (Sewing → Tolerance, default 1 mm) get a ⚠ badge on the canvas and in the seam list |
 | Edit curve tool | E — drag any edge (straight or curved) to bend it through the cursor |
 | Bézier handles | select points or edges (Select or Edit curve tool) to show their handles; drag a handle to shape the curve. Smooth (curve) points mirror their handles; hold Alt to break them into a corner. Dashed handles are automatic and become explicit when dragged. "Clear handles" (point panel) and "Straighten selected" (Segments list) undo curvature |

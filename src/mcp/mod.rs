@@ -144,6 +144,16 @@ struct GetPiece {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+struct DrapeControl {
+    /// "reset", "simulate" or "pause"; omit to only report.
+    #[serde(default)]
+    action: Option<String>,
+    /// Turn gravity on or off; off leaves pieces floating where sewn.
+    #[serde(default)]
+    gravity: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct Render {
     /// Only this piece (index or name); default: the whole pattern.
     #[serde(default)]
@@ -271,6 +281,17 @@ impl Tools {
     #[tool(description = "Rename a piece.")]
     async fn rename_piece(&self, Parameters(p): Parameters<edit::RenamePiece>) -> Result<CallToolResult, ErrorData> {
         self.edit("rename piece", vec![Edit::RenamePiece(p)]).await
+    }
+
+    /// Set where a closed piece starts out on the dress form for draping:
+    /// wrapped around an arrangement point (front, back, left_side,
+    /// right_side, front_hip, back_hip, left_arm, right_arm; the form faces
+    /// the viewer, so its left is the viewer's right) with its middle on the
+    /// point and its top edge at the point's height. Null point = automatic.
+    /// Replaces the whole arrangement; omitted fields go back to defaults.
+    #[tool]
+    async fn arrange_piece(&self, Parameters(p): Parameters<edit::ArrangePiece>) -> Result<CallToolResult, ErrorData> {
+        self.edit("arrange piece", vec![Edit::ArrangePiece(p)]).await
     }
 
     /// Flip, rotate (degrees counter-clockwise, about the piece center) and/or
@@ -403,6 +424,22 @@ impl Tools {
     #[tool]
     async fn batch(&self, Parameters(p): Parameters<Batch>) -> Result<CallToolResult, ErrorData> {
         self.edit("batch edit", p.edits).await
+    }
+
+    /// Control the 3D drape, which runs while a 3D view is open, and report
+    /// its latest state: whether it's paused, simulated time, whether seams
+    /// are still being sewn, and seams still open, each flagged if twisted
+    /// (its sides run opposite ways; flip_seam fixes it) or closing through
+    /// the form. "reset" puts pieces back where they start out and holds
+    /// them there, seams open, until "simulate"; the report reflects the
+    /// last frame, so call again with no action to see a reset take effect.
+    #[tool]
+    async fn drape(&self, Parameters(p): Parameters<DrapeControl>) -> Result<CallToolResult, ErrorData> {
+        self.on_ui(move |app| match app.mcp_drape(p.action.as_deref(), p.gravity) {
+            Ok(v) => ok_json(&v),
+            Err(e) => fail(e),
+        })
+        .await
     }
 
     /// Undo the last change (the agent's or the user's).

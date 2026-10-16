@@ -1,4 +1,5 @@
 mod app;
+mod drape;
 mod mcp;
 mod palette;
 mod settings;

@@ -110,6 +110,15 @@ pub fn piece_detail(f: Fmt, pattern: &Pattern, i: usize) -> Value {
     v["points"] = points.into();
     v["segments"] = segments.into();
     v["seams"] = piece_seams(pattern, i).into();
+    if let Some(a) = &p.arrangement {
+        v["arrangement"] = json!({
+            "point": a.point,
+            "offset": f.xy(a.offset),
+            "rotation": a.rotation,
+            "flipped": a.flipped,
+            "clearance": f.len(a.clearance),
+        });
+    }
     v
 }
 

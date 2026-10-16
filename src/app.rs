@@ -1,12 +1,17 @@
 use std::path::PathBuf;
 
+mod drape_view;
+mod inspector;
+
 use eframe::egui::{
-    self, Align2, Color32, FontId, Key, Modifiers, PointerButton, Pos2, Rect, Sense, Stroke,
+    self, Align2, Color32, FontId, Key, Modifiers, PointerButton, Pos2, Rect, Sense, Stroke, pos2,
 };
+use eframe::egui_wgpu::RenderState;
 
 use serde::{Deserialize, Serialize};
 
 use crate::curves::HandleSide;
+use crate::drape::{DrapeRenderer, DrapeSim, FabricPreset, SimSettings};
 use crate::mcp::{self, McpServer};
 use crate::dxf;
 use crate::palette::{Entry, Palette};
@@ -132,6 +137,10 @@ enum Command {
     Unlink,
     AddAllowance,
     RemoveAllowance,
+    DrapeView,
+    ToggleSimulation,
+    ResetDrape,
+    ToggleGravity,
 }
 
 /// Palette rows: command, label, shortcut. Tools first, since activating a
@@ -152,6 +161,10 @@ const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::ExportDxf, "Export DXF (AAMA/ASTM)…", ""),
     (Command::Fit, "Fit view to pattern", "F"),
     (Command::SplitView, "Split view", ""),
+    (Command::DrapeView, "Show / hide 3D drape view", "D"),
+    (Command::ToggleSimulation, "Pause / resume drape simulation", "Space"),
+    (Command::ResetDrape, "Reset drape", ""),
+    (Command::ToggleGravity, "Toggle gravity", ""),
     (Command::CloseView, "Close view", ""),
     (Command::ToggleGrid, "Toggle grid snapping", "G"),
     (Command::ToggleSnapPoints, "Toggle snap to points", ""),
@@ -220,6 +233,8 @@ struct Session {
     file: Option<PathBuf>,
     viewports: Vec<Viewport>,
     active_viewport: usize,
+    fabric: FabricPreset,
+    sim: SimSettings,
     /// Camera of sessions saved before there were several viewports.
     #[serde(skip_serializing, deserialize_with = "legacy_view")]
     view: Option<View>,
@@ -279,6 +294,19 @@ pub struct App {
     mcp_applied: Option<(bool, u16)>,
     /// For starting the MCP server, which wakes the UI on requests.
     egui_ctx: Option<egui::Context>,
+    /// Drape simulation, running while a viewport shows it.
+    drape: Option<DrapeSim>,
+    drape_renderer: Option<DrapeRenderer>,
+    /// The GPU, for drawing drape viewports; `None` until the first frame.
+    render_state: Option<RenderState>,
+    fabric: FabricPreset,
+    sim_settings: SimSettings,
+    show_strain: bool,
+    show_seam_lines: bool,
+    /// In-progress drag in a drape viewport.
+    drape_drag: Option<drape_view::DrapeDrag>,
+    /// Drape viewports show arrangement points to click.
+    arranging: bool,
 }
 
 impl Default for App {
@@ -311,6 +339,15 @@ impl Default for App {
             mcp_error: None,
             mcp_applied: None,
             egui_ctx: None,
+            drape: None,
+            drape_renderer: None,
+            render_state: None,
+            fabric: FabricPreset::default(),
+            sim_settings: SimSettings::default(),
+            show_strain: true,
+            show_seam_lines: true,
+            drape_drag: None,
+            arranging: false,
         }
     }
 }
@@ -345,6 +382,8 @@ impl App {
             file: self.file.clone(),
             viewports: self.viewports.clone(),
             active_viewport: self.active_viewport,
+            fabric: self.fabric,
+            sim: self.sim_settings,
             view: None,
         }
     }
@@ -359,6 +398,8 @@ impl App {
             _ => vec![Viewport::default()],
         };
         self.active_viewport = s.active_viewport.min(self.viewports.len() - 1);
+        self.fabric = s.fabric;
+        self.sim_settings = s.sim;
         // A stale or hand-edited session must not leave dangling indices.
         self.validate_selection();
     }
@@ -866,7 +907,9 @@ impl App {
     /// Open a second window onto the pattern beside the active one, starting
     /// from the same camera.
     fn split_view(&mut self) {
-        let copy = self.viewports[self.active_viewport].clone();
+        let active = &mut self.viewports[self.active_viewport];
+        active.share /= 2.0;
+        let copy = active.clone();
         self.viewports.insert(self.active_viewport + 1, copy);
         self.active_viewport += 1;
     }
@@ -877,7 +920,9 @@ impl App {
             return;
         }
         let vi = self.active_viewport;
-        self.viewports.remove(vi);
+        // A neighbor takes over its width.
+        let share = self.viewports.remove(vi).share;
+        self.viewports[vi.saturating_sub(1)].share += share;
         if let Some(Drag::Marquee { viewport, .. }) = &mut self.dragging {
             if *viewport == vi {
                 self.dragging = None;
@@ -988,12 +1033,17 @@ impl App {
     /// the start of the frame, for mirroring this frame's edits before painting.
     fn viewports(&mut self, ui: &mut egui::Ui, frame_start: &Pattern) {
         let area = ui.available_rect_before_wrap();
-        let rects = viewport::layout(area, self.viewports.len());
+        let shares: Vec<f32> = self.viewports.iter().map(|v| v.share).collect();
+        let rects = viewport::layout(area, &shares);
         self.cursor_world = None;
         let mut frames = Vec::new();
-        for (vi, rect) in rects.into_iter().enumerate() {
+        let mut drapes = Vec::new();
+        for (vi, &rect) in rects.iter().enumerate() {
             let response = ui.interact(rect, ui.id().with(("viewport", vi)), Sense::click_and_drag());
-            if let Some(proj) = self.viewport_input(vi, &response) {
+            if self.viewports[vi].is_drape() {
+                self.drape_input(vi, &response);
+                drapes.push((vi, rect));
+            } else if let Some(proj) = self.viewport_input(vi, &response) {
                 frames.push((vi, proj, response.hover_pos()));
             }
         }
@@ -1003,7 +1053,38 @@ impl App {
         for (vi, proj, hover) in frames {
             self.paint(vi, &painter, proj, hover);
         }
+        for (vi, rect) in drapes {
+            self.paint_drape(ui, &painter, vi, rect);
+        }
+        self.dividers(ui, &painter, area, &rects);
         self.tool_dock(ui.ctx(), area);
+    }
+
+    /// Draggable dividers between the viewports laid out in `rects`:
+    /// dragging one trades width between its neighbors, double-clicking
+    /// evens them out.
+    fn dividers(&mut self, ui: &egui::Ui, painter: &egui::Painter, area: Rect, rects: &[Rect]) {
+        let width = area.width() - viewport::GAP * (rects.len().saturating_sub(1)) as f32;
+        let mut shares: Vec<f32> = self.viewports.iter().map(|v| v.share).collect();
+        for (i, rect) in rects.iter().enumerate().take(rects.len().saturating_sub(1)) {
+            let handle = viewport::divider(*rect);
+            let response = ui
+                .interact(handle, ui.id().with(("divider", i)), Sense::click_and_drag())
+                .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+            if response.dragged() {
+                viewport::resize(&mut shares, i, response.drag_delta().x, width);
+            }
+            if response.double_clicked() {
+                viewport::even_out(&mut shares, i);
+            }
+            if response.hovered() || response.dragged() {
+                let x = handle.center().x;
+                painter.vline(x, handle.y_range(), Stroke::new(3.0, theme::MUTED));
+            }
+        }
+        for (v, share) in self.viewports.iter_mut().zip(shares) {
+            v.share = share;
+        }
     }
 
     /// Floating tool dock at the bottom center of the canvas `area`.
@@ -1969,7 +2050,7 @@ impl App {
             self.settings.snap_grid = !self.settings.snap_grid;
         }
 
-        let (rotate, flip, unfold, mirrored, duplicate, lengths) = ctx.input_mut(|i| {
+        let (rotate, flip, unfold, mirrored, duplicate, lengths, drape, pause) = ctx.input_mut(|i| {
             let plain = !i.modifiers.command && !i.modifiers.alt;
             (
                 (plain && i.key_pressed(Key::R)).then_some(if i.modifiers.shift { 90.0 } else { -90.0 }),
@@ -1979,8 +2060,16 @@ impl App {
                 i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::D),
                 i.consume_key(Modifiers::COMMAND, Key::D),
                 plain && i.key_pressed(Key::L),
+                plain && i.key_pressed(Key::D),
+                plain && i.key_pressed(Key::Space),
             )
         });
+        if drape {
+            self.toggle_drape_view();
+        }
+        if pause {
+            self.toggle_simulation();
+        }
         if lengths {
             self.settings.show_lengths = !self.settings.show_lengths;
         }
@@ -2050,6 +2139,7 @@ impl App {
             Command::ClosePiece => self.drawing.is_some(),
             Command::Undo => !self.undo.is_empty(),
             Command::CloseView => self.viewports.len() > 1,
+            Command::ToggleSimulation | Command::ResetDrape => self.drape.is_some(),
             Command::Redo => !self.redo.is_empty(),
             Command::Delete => piece || self.selected_seam.is_some(),
             Command::ToggleCurve | Command::ClearHandles => !self.selected_points.is_empty(),
@@ -2084,6 +2174,10 @@ impl App {
             Command::ExportDxf => self.export_dxf(),
             Command::Fit => self.fit_active(),
             Command::SplitView => self.split_view(),
+            Command::DrapeView => self.toggle_drape_view(),
+            Command::ToggleSimulation => self.toggle_simulation(),
+            Command::ResetDrape => self.reset_drape(),
+            Command::ToggleGravity => self.sim_settings.gravity = !self.sim_settings.gravity,
             Command::CloseView => self.close_view(),
             Command::ToggleGrid => self.settings.snap_grid = !self.settings.snap_grid,
             Command::ToggleSnapPoints => self.settings.snap_points = !self.settings.snap_points,
@@ -2243,6 +2337,11 @@ impl App {
                     self.split_view();
                     ui.close();
                 }
+                let mut shown = self.viewports.iter().any(Viewport::is_drape);
+                if widgets::checkbox(ui, &mut shown, "3D drape view  (D)").clicked() {
+                    self.toggle_drape_view();
+                    ui.close();
+                }
                 if ui.add_enabled(self.viewports.len() > 1, egui::Button::new("Close view")).clicked() {
                     self.close_view();
                     ui.close();
@@ -2255,243 +2354,6 @@ impl App {
         });
     }
 
-    fn side_panel(&mut self, ui: &mut egui::Ui) {
-        let units = self.settings.lengths();
-        widgets::section_header(ui, "SNAPPING", None);
-        widgets::checkbox(ui, &mut self.settings.snap_points, "Snap to points");
-        ui.horizontal(|ui| {
-            widgets::checkbox(ui, &mut self.settings.snap_grid, "Grid (G)");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_enabled_ui(self.settings.snap_grid, |ui| {
-                    length_value(ui, &mut self.settings.snap_step, units, 0.1..=1000.0);
-                });
-            });
-        });
-
-        widgets::section_header(ui, "SEWING", None);
-        widgets::checkbox(ui, &mut self.settings.snap_match, "Snap to matching length")
-            .on_hover_text("While sewing the second edge, snap its end to where its length equals the first edge. Hold Alt to bypass.");
-        widgets::prop_row(ui, "Tolerance", |ui| {
-            length_value(ui, &mut self.settings.seam_tolerance, units, 0.0..=50.0)
-                .on_hover_text("Seams whose edge lengths differ by more than this are flagged");
-        });
-
-        widgets::section_header(ui, "PIECES", Some(&self.pattern.pieces.len().to_string()));
-        let mut clicked = None;
-        ui.scope(|ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            for (i, piece) in self.pattern.pieces.iter().enumerate() {
-                let row = widgets::PieceRow {
-                    name: &piece.name,
-                    points: piece.points.len(),
-                    closed: piece.closed,
-                    linked: self.pattern.is_linked(i),
-                    selected: self.selected_piece == Some(i),
-                };
-                if widgets::piece_row(ui, &row).clicked() {
-                    clicked = Some(i);
-                }
-            }
-        });
-        if let Some(i) = clicked {
-            self.clear_selection();
-            self.selected_piece = Some(i);
-        }
-
-        self.seams_panel(ui);
-
-        if let Some(pi) = self.selected_piece {
-            self.piece_panel(ui, pi);
-            self.segments_panel(ui, pi);
-        }
-
-        if self.selected_points.len() > 1 {
-            self.points_panel(ui);
-        }
-        if let Some(r) = self.single_point() {
-            self.point_panel(ui, r);
-        }
-    }
-
-    /// The selected piece: editable name, measurements, symmetry, seam
-    /// allowance and whole-piece transforms, as inspector rows.
-    fn piece_panel(&mut self, ui: &mut egui::Ui, pi: usize) {
-        let units = self.settings.lengths();
-        let piece = &self.pattern.pieces[pi];
-        let summary = format!("{} points · {}", piece.points.len(), if piece.closed { "closed" } else { "open" });
-        widgets::section_header(ui, "PIECE", Some(&summary));
-        let mut name = piece.name.clone();
-        let r = widgets::title_edit(ui, &mut name).on_hover_text("Rename the piece");
-        if r.gained_focus() {
-            self.checkpoint();
-        }
-        let piece = &mut self.pattern.pieces[pi];
-        piece.name = name;
-        ui.add_space(4.0);
-        if piece.closed {
-            let area = self.settings.units.format_area(piece.area().abs());
-            widgets::prop_row(ui, "Area", |ui| widgets::value_text(ui, &area));
-        }
-        let perimeter = units.format(piece.perimeter());
-        widgets::prop_row(ui, "Perimeter", |ui| widgets::value_text(ui, &perimeter));
-        self.symmetry_panel(ui, pi);
-        if self.pattern.pieces[pi].closed {
-            self.allowance_panel(ui, pi);
-        }
-        self.transform_panel(ui);
-    }
-
-    /// Several points selected: set their type or clear their handles.
-    fn points_panel(&mut self, ui: &mut egui::Ui) {
-        widgets::section_header(ui, "POINTS", Some(&format!("{} selected", self.selected_points.len())));
-        let kinds: Vec<PointKind> =
-            self.selected_points.iter().map(|r| self.pattern.pieces[r.piece].points[r.point].kind).collect();
-        let chosen = match kinds[..] {
-            [first, ..] if kinds.iter().all(|&k| k == first) => Some(usize::from(first == PointKind::Curve)),
-            _ => None,
-        };
-        let pick = widgets::prop_row(ui, "Type", |ui| widgets::segmented(ui, &["Turn", "Curve"], chosen));
-        match pick {
-            Some(0) => self.set_point_kind(PointKind::Turn),
-            Some(_) => self.set_point_kind(PointKind::Curve),
-            None => {}
-        }
-        let any_handles =
-            self.selected_points.iter().any(|r| self.pattern.pieces[r.piece].points[r.point].has_handles());
-        let clear = widgets::prop_row(ui, "Handles", |ui| {
-            ui.add_enabled(any_handles, egui::Button::new("Clear"))
-                .on_hover_text("Remove explicit handles (curve points go back to automatic smoothing)")
-                .on_disabled_hover_text("None of the selected points has handles")
-                .clicked()
-        });
-        if clear {
-            self.clear_selected_handles();
-        }
-    }
-
-    /// One point: position, type and handles.
-    fn point_panel(&mut self, ui: &mut egui::Ui, r: PointRef) {
-        let piece_name = &self.pattern.pieces[r.piece].name;
-        widgets::section_header(ui, "POINT", Some(&format!("{piece_name} · p{}", r.point)));
-        let mut p = self.pattern.pieces[r.piece].points[r.point];
-        let mut begin_edit = false;
-        let units = self.settings.lengths();
-        for (label, v) in [("X", &mut p.pos.x), ("Y", &mut p.pos.y)] {
-            widgets::prop_row(ui, label, |ui| {
-                let resp = length_value(ui, v, units, f64::MIN..=f64::MAX);
-                begin_edit |= resp.drag_started() || resp.gained_focus();
-            });
-        }
-        let chosen = usize::from(p.kind == PointKind::Curve);
-        let kind = widgets::prop_row(ui, "Type", |ui| widgets::segmented(ui, &["Turn", "Curve"], Some(chosen)))
-            .filter(|&k| k != chosen)
-            .map(|k| if k == 0 { PointKind::Turn } else { PointKind::Curve });
-        let clear_handles = widgets::prop_row(ui, "Handles", |ui| {
-            if p.has_handles() {
-                ui.button("Clear")
-                    .on_hover_text("Remove explicit handles (curve points go back to automatic smoothing)")
-                    .clicked()
-            } else {
-                let auto = if p.kind == PointKind::Curve { "automatic" } else { "none" };
-                ui.label(egui::RichText::new(auto).color(theme::MUTED));
-                false
-            }
-        });
-        if begin_edit || kind.is_some() || clear_handles {
-            self.checkpoint();
-        }
-        let piece = &mut self.pattern.pieces[r.piece];
-        piece.points[r.point].pos = p.pos;
-        if let Some(kind) = kind {
-            piece.set_point_kind(r.point, kind);
-        }
-        if clear_handles {
-            piece.clear_handles(r.point);
-        }
-    }
-
-    /// What piece `pi` is symmetrically linked with, and a button to unlink it.
-    fn symmetry_panel(&mut self, ui: &mut egui::Ui, pi: usize) {
-        let pieces = &self.pattern.pieces;
-        let links: Vec<String> = (self.pattern.symmetries.iter().filter(|s| s.touches(pi)))
-            .map(|s| {
-                let other = &pieces[if s.a == pi { s.b } else { s.a }].name;
-                match (s.is_halves(), s.axis().is_some()) {
-                    (true, _) => "Linked halves".to_owned(),
-                    (false, true) => format!("Mirrors {other}"),
-                    (false, false) => format!("Copy of {other}"),
-                }
-            })
-            .collect();
-        if links.is_empty() {
-            return;
-        }
-        let unlink = widgets::prop_row(ui, "Symmetry", |ui| {
-            let unlink = ui
-                .add(egui::Button::new(egui::RichText::new("Unlink").color(theme::ACCENT)).frame(false))
-                .on_hover_text("Edit the sides independently from now on")
-                .clicked();
-            ui.add(egui::Label::new(format!("↔ {}", links.join(", "))).truncate())
-                .on_hover_text("Edits to one side are mirrored onto the other");
-            unlink
-        });
-        if unlink {
-            self.unlink_selected();
-        }
-    }
-
-    /// Whole-piece seam allowance: add, edit or remove it, and reset
-    /// per-segment widths back to it.
-    fn allowance_panel(&mut self, ui: &mut egui::Ui, pi: usize) {
-        let units = self.settings.lengths();
-        let piece = &self.pattern.pieces[pi];
-        let overrides = piece.points.iter().filter(|p| p.allowance.is_some()).count();
-        let has = piece.has_allowance();
-        let mut width = piece.seam_allowance;
-        let mut begin_edit = false;
-        let mut changed = false;
-        let mut set = None;
-        let mut reset = false;
-        widgets::prop_row(ui, "Allowance", |ui| {
-            if !has {
-                let label = format!("Add {}", units.format(self.settings.seam_allowance));
-                if ui.button(label).on_hover_text("Add seam allowance around the whole piece").clicked() {
-                    set = Some(self.settings.seam_allowance);
-                }
-                return;
-            }
-            let remove = egui::Button::new(egui::RichText::new("Remove").color(theme::MUTED)).frame(false);
-            if ui.add(remove).on_hover_text("Remove the seam allowance from every segment").clicked() {
-                set = Some(0.0);
-            }
-            let resp = length_value(ui, &mut width, units, 0.0..=500.0)
-                .on_hover_text("Allowance of every segment that doesn't have its own");
-            begin_edit |= resp.drag_started() || resp.gained_focus();
-            changed |= resp.changed();
-        });
-        if overrides > 0 {
-            let text = if overrides == 1 { "1 segment has its own".to_owned() } else { format!("{overrides} segments have their own") };
-            widgets::prop_row(ui, "", |ui| {
-                let button = egui::Button::new(egui::RichText::new("Reset ↺").color(theme::ACCENT)).frame(false);
-                reset = ui.add(button).on_hover_text("Give every segment the piece's seam allowance").clicked();
-                ui.label(egui::RichText::new(text).size(11.5).color(theme::MUTED));
-            });
-        }
-        if begin_edit {
-            self.checkpoint();
-        }
-        if changed {
-            self.pattern.pieces[pi].seam_allowance = width;
-        }
-        if let Some(w) = set {
-            self.set_piece_allowance(pi, w);
-        }
-        if reset {
-            self.checkpoint();
-            self.pattern.pieces[pi].clear_allowance_overrides();
-        }
-    }
-
     /// Give the whole piece seam allowance `width` (0 removes it), dropping
     /// per-segment widths.
     fn set_piece_allowance(&mut self, pi: usize, width: f64) {
@@ -2499,344 +2361,6 @@ impl App {
         let piece = &mut self.pattern.pieces[pi];
         piece.seam_allowance = width;
         piece.clear_allowance_overrides();
-    }
-
-    /// Set (or with `None`, reset to the piece default) the seam allowance
-    /// of every selected segment.
-    fn set_selected_allowance(&mut self, width: Option<f64>) {
-        for &(pi, seg) in &self.selected_segments {
-            self.pattern.pieces[pi].points[seg].allowance = width;
-        }
-    }
-
-    fn transform_panel(&mut self, ui: &mut egui::Ui) {
-        use widgets::Icon;
-        // Right-to-left rows: the last-added part is leftmost.
-        widgets::prop_row(ui, "Rotate", |ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            if widgets::icon_button(ui, Icon::RotateCw, "Rotate 90° clockwise (R)").clicked() {
-                self.rotate_selected(-90.0);
-            }
-            if widgets::icon_button(ui, Icon::RotateCcw, "Rotate 90° counter-clockwise (Shift+R)").clicked() {
-                self.rotate_selected(90.0);
-            }
-            ui.add_space(6.0);
-            if ui.button("Apply").on_hover_text("Rotate by this angle").clicked() {
-                self.rotate_selected(self.rotate_angle);
-            }
-            ui.add_space(4.0);
-            ui.add(egui::DragValue::new(&mut self.rotate_angle).range(-360.0..=360.0).suffix("°"))
-                .on_hover_text("Counter-clockwise; negative is clockwise");
-        });
-        widgets::prop_row(ui, "Flip", |ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            if widgets::icon_button(ui, Icon::FlipV, "Flip vertical (Shift+H)").clicked() {
-                self.flip_selected(false);
-            }
-            if widgets::icon_button(ui, Icon::FlipH, "Flip horizontal (H)").clicked() {
-                self.flip_selected(true);
-            }
-        });
-        widgets::prop_row(ui, "Copy", |ui| {
-            if ui
-                .button("Mirrored")
-                .on_hover_text(
-                    "Duplicate, flip horizontally and link the two pieces: edits to either are mirrored \
-                     onto the other (Ctrl+Shift+D)",
-                )
-                .clicked()
-            {
-                self.duplicate_selected(true);
-            }
-            if ui.button("Duplicate").on_hover_text("Ctrl+D").clicked() {
-                self.duplicate_selected(false);
-            }
-        });
-        let can = self.can_unfold();
-        let disabled = "Select a straight edge of a closed piece first";
-        widgets::prop_row(ui, "Unfold", |ui| {
-            if ui
-                .add_enabled(can, egui::Button::new("Symmetric"))
-                .on_hover_text(
-                    "Unfold and keep the halves linked across the fold: edits to one half are mirrored \
-                     onto the other (Shift+U)",
-                )
-                .on_disabled_hover_text(disabled)
-                .clicked()
-            {
-                self.unfold_selected(true);
-            }
-            if ui
-                .add_enabled(can, egui::Button::new("Unfold"))
-                .on_hover_text("Mirror the piece across the selected straight edge and merge the halves (U)")
-                .on_disabled_hover_text(disabled)
-                .clicked()
-            {
-                self.unfold_selected(false);
-            }
-        });
-    }
-
-    fn segments_panel(&mut self, ui: &mut egui::Ui, pi: usize) {
-        let piece = &self.pattern.pieces[pi];
-        // (length, allowance, has its own allowance)
-        let rows: Vec<(f64, f64, bool)> = (0..piece.segment_count())
-            .map(|seg| {
-                let own = piece.points[seg].allowance.is_some();
-                (piece.segment_length(seg), piece.segment_allowance(seg), own)
-            })
-            .collect();
-        let allowances = piece.closed;
-        if rows.is_empty() {
-            return;
-        }
-        let additive = ui.input(|i| i.modifiers.shift);
-        let units = self.settings.lengths();
-        let mut select = None;
-        let mut begin_edit = false;
-        let mut change = None;
-        let mut allowance_change = None;
-        widgets::section_header(ui, "SEGMENTS", Some(&rows.len().to_string()));
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Length edits move").color(theme::MUTED));
-            widgets::radio_value(ui, &mut self.settings.length_moves_start, false, "end");
-            widgets::radio_value(ui, &mut self.settings.length_moves_start, true, "start");
-        });
-        // Fixed lanes so every row's values line up.
-        const LENGTH_W: f32 = 84.0;
-        const ALLOWANCE_W: f32 = 104.0;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            widgets::column_title(ui, "SEG", widgets::SEG_LANE, egui::Align::Min);
-            widgets::column_title(ui, "LENGTH", LENGTH_W, egui::Align::Min);
-            if allowances {
-                widgets::column_title(ui, "ALLOWANCE", ALLOWANCE_W, egui::Align::Min);
-            }
-            widgets::column_title(ui, "SEAM", ui.available_width(), egui::Align::Max);
-        });
-        // Seams that run along each segment, as (badge text, color).
-        let piece = &self.pattern.pieces[pi];
-        let n = piece.segment_count();
-        let badges: Vec<Vec<(String, Color32)>> = (0..n)
-            .map(|seg| {
-                let mut out = Vec::new();
-                for (si, seam) in self.pattern.seams.iter().enumerate() {
-                    for (side, span) in ["A", "B"].into_iter().zip(seam.spans()) {
-                        if span.piece == pi && span.covers_segment(n, seg) {
-                            out.push((format!("{}{side}", si + 1), theme::seam(si)));
-                        }
-                    }
-                }
-                out
-            })
-            .collect();
-        let curved: Vec<bool> = (0..n).map(|seg| piece.segment_is_curved(seg)).collect();
-        for (seg, &(len, width, own)) in rows.iter().enumerate() {
-            let selected = self.selected_segments.contains(&(pi, seg));
-            // Reserve the background so it can be drawn under the row once its size is known.
-            let bg = ui.painter().add(egui::Shape::Noop);
-            let row = ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                ui.set_min_height(widgets::ROW_HEIGHT);
-                if widgets::segment_label(ui, seg, curved[seg], selected)
-                    .on_hover_text("Select (Shift adds)")
-                    .clicked()
-                {
-                    select = Some(seg);
-                }
-                let lane = |w: f32| (egui::vec2(w, widgets::ROW_HEIGHT), egui::Layout::left_to_right(egui::Align::Center));
-                let (size, layout) = lane(LENGTH_W);
-                ui.allocate_ui_with_layout(size, layout, |ui| {
-                    ui.set_min_width(LENGTH_W);
-                    let mut v = len;
-                    let resp = length_value(ui, &mut v, units, 0.1..=100_000.0);
-                    begin_edit |= resp.drag_started() || resp.gained_focus();
-                    if resp.changed() {
-                        change = Some((seg, v));
-                    }
-                });
-                if allowances {
-                    let (size, layout) = lane(ALLOWANCE_W);
-                    ui.allocate_ui_with_layout(size, layout, |ui| {
-                        ui.set_min_width(ALLOWANCE_W);
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        let mut w = width;
-                        let resp = length_value(ui, &mut w, units, 0.0..=500.0).on_hover_text(if own {
-                            "This segment's own seam allowance"
-                        } else {
-                            "The piece's seam allowance; edit to give this segment its own"
-                        });
-                        begin_edit |= resp.drag_started() || resp.gained_focus();
-                        if resp.changed() {
-                            allowance_change = Some((seg, Some(w)));
-                        }
-                        // Where the value comes from; the segment's own value can be reset.
-                        if own {
-                            let text = if width > 0.0 { "own ↺" } else { "none ↺" };
-                            let reset = egui::Button::new(egui::RichText::new(text).size(11.0).color(theme::ACCENT)).frame(false);
-                            if ui.add(reset).on_hover_text("Use the piece's seam allowance").clicked() {
-                                begin_edit = true;
-                                allowance_change = Some((seg, None));
-                            }
-                        } else {
-                            ui.label(egui::RichText::new("piece").size(11.0).color(theme::MUTED));
-                        }
-                    });
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 3.0;
-                    for (text, color) in badges[seg].iter().rev() {
-                        widgets::pill(ui, text, *color);
-                    }
-                });
-            });
-            let rect = row.response.rect;
-            if selected {
-                let bar = egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height()));
-                ui.painter().set(bg, egui::Shape::rect_filled(rect, 0.0, theme::ACCENT.gamma_multiply(0.08)));
-                ui.painter().rect_filled(bar, 0.0, theme::ACCENT);
-            }
-        }
-        let any_curved = self.selected_segments.iter().any(|&(p, s)| self.pattern.pieces[p].segment_is_curved(s));
-        if !self.selected_segments.is_empty()
-            && ui
-                .add_enabled(any_curved, egui::Button::new("Remove curvature"))
-                .on_hover_text("Make the selected segments straight; neighbors keep their shape (Shift+C)")
-                .on_disabled_hover_text("The selected segments are already straight")
-                .clicked()
-        {
-            self.straighten_selected();
-        }
-        if let Some(seg) = select {
-            self.select_segment(pi, seg, additive);
-        }
-        if begin_edit {
-            self.checkpoint();
-        }
-        if let Some((seg, len)) = change {
-            self.pattern.pieces[pi].set_segment_length(seg, len, self.settings.length_moves_start);
-        }
-        if let Some((seg, width)) = allowance_change {
-            self.pattern.pieces[pi].points[seg].allowance = width;
-        }
-        if allowances {
-            self.selected_allowance_row(ui);
-        }
-    }
-
-    /// Seam allowance for all selected segments at once.
-    fn selected_allowance_row(&mut self, ui: &mut egui::Ui) {
-        let Some(&(p0, s0)) = self.selected_segments.first() else { return };
-        if !self.selected_segments.iter().all(|&(p, _)| self.pattern.pieces[p].closed) {
-            return;
-        }
-        let units = self.settings.lengths();
-        let mut width = self.pattern.pieces[p0].segment_allowance(s0);
-        let any_own = self.selected_segments.iter().any(|&(p, s)| self.pattern.pieces[p].points[s].allowance.is_some());
-        let mut begin_edit = false;
-        let mut set = None;
-        ui.horizontal(|ui| {
-            ui.label(format!("Allowance of {} selected", self.selected_segments.len()));
-            let resp = length_value(ui, &mut width, units, 0.0..=500.0)
-                .on_hover_text("Type or drag to set the seam allowance of every selected segment; 0 for none");
-            begin_edit |= resp.drag_started() || resp.gained_focus();
-            if resp.changed() {
-                set = Some(Some(width));
-            }
-            if ui
-                .add_enabled(any_own, egui::Button::new("Piece default"))
-                .on_hover_text("Use the piece's seam allowance on the selected segments")
-                .clicked()
-            {
-                begin_edit = true;
-                set = Some(None);
-            }
-        });
-        if begin_edit {
-            self.checkpoint();
-        }
-        if let Some(width) = set {
-            self.set_selected_allowance(width);
-        }
-    }
-
-    fn seams_panel(&mut self, ui: &mut egui::Ui) {
-        if self.pattern.seams.is_empty() {
-            return;
-        }
-        let pieces = &self.pattern.pieces;
-        let tol = self.settings.seam_tolerance;
-        let to_check = self
-            .pattern
-            .seams
-            .iter()
-            .filter(|seam| {
-                let [la, lb] = seam.spans().map(|s| s.length(pieces));
-                (la - lb).abs() > tol
-            })
-            .count();
-        let summary = match to_check {
-            0 => self.pattern.seams.len().to_string(),
-            n => format!("{} · {n} to check", self.pattern.seams.len()),
-        };
-        widgets::section_header(ui, "SEAMS", Some(&summary));
-        let mut clicked = None;
-        for (i, seam) in self.pattern.seams.iter().enumerate() {
-            let [la, lb] = seam.spans().map(|s| s.length(pieces));
-            let mismatch = (la - lb).abs() > tol;
-            let label = format!("{} ↔ {}", pieces[seam.a.piece].name, pieces[seam.b.piece].name);
-            let delta = self.settings.lengths().number(la - lb);
-            let resp = widgets::seam_row(
-                ui,
-                &SeamRow {
-                    number: i + 1,
-                    color: theme::seam(i),
-                    label: &label,
-                    delta: &delta,
-                    over_tolerance: mismatch,
-                    selected: self.selected_seam == Some(i),
-                },
-            );
-            if resp.clicked() {
-                clicked = Some(i);
-            }
-            if mismatch {
-                resp.on_hover_text(format!(
-                    "Edge lengths differ by more than the {} tolerance",
-                    self.settings.lengths().format(self.settings.seam_tolerance)
-                ));
-            }
-        }
-        if let Some(i) = clicked {
-            self.clear_selection();
-            self.selected_seam = Some(i);
-        }
-
-        let Some(i) = self.selected_seam else { return };
-        let seam = self.pattern.seams[i];
-        let [la, lb] = seam.spans().map(|s| s.length(&self.pattern.pieces));
-        let u = self.settings.lengths();
-        ui.label(format!("Edge A: {}   Edge B: {}", u.format(la), u.format(lb)));
-        ui.horizontal(|ui| {
-            if ui.button("Flip B").on_hover_text("Reverse direction of edge B").clicked() {
-                self.checkpoint();
-                self.pattern.seams[i].b = seam.b.reversed();
-            }
-            let b_closed = self.pattern.pieces[seam.b.piece].closed;
-            if ui
-                .add_enabled(b_closed, egui::Button::new("Other way"))
-                .on_hover_text("Take the other way around piece B")
-                .clicked()
-            {
-                self.checkpoint();
-                self.pattern.seams[i].b.forward = !seam.b.forward;
-            }
-            if ui.button("Delete").clicked() {
-                self.checkpoint();
-                self.pattern.seams.remove(i);
-                self.selected_seam = None;
-            }
-        });
     }
 
     fn settings_window(&mut self, ctx: &egui::Context) {
@@ -2963,6 +2487,21 @@ impl App {
         if self.length_input_active() && !self.length_input.is_empty() {
             let enter = if self.tool == Tool::Draw { "Place point" } else { "Set length" };
             return vec![("Enter", enter), ("Backspace", "Delete digit"), ("Esc", "Cancel")];
+        }
+        if self.viewports[self.active_viewport].is_drape() {
+            return match self.drape_drag {
+                Some(drape_view::DrapeDrag::Slide { .. }) => vec![("Scroll", "Turn piece"), ("Release", "Drop")],
+                Some(drape_view::DrapeDrag::Pull { .. }) => vec![("Release", "Let go")],
+                _ => vec![
+                    ("Drag cloth", "Tug it"),
+                    ("Alt drag", "Slide piece around body"),
+                    ("Drag", "Orbit"),
+                    ("Shift drag", "Pan"),
+                    ("Scroll", "Zoom"),
+                    ("Click", "Select piece"),
+                    ("Space", "Pause simulation"),
+                ],
+            };
         }
         match self.dragging {
             Some(Drag::Handle { .. }) => return vec![("Alt", "Break smooth point into a corner")],
@@ -3211,6 +2750,41 @@ impl App {
     }
 
     /// Undo (or redo); `false` if there was nothing to do.
+    /// Control the drape (reset, simulate or pause it; gravity on or off)
+    /// and report its latest frame. Fails while no 3D view is open.
+    pub(crate) fn mcp_drape(&mut self, action: Option<&str>, gravity: Option<bool>) -> Result<serde_json::Value, String> {
+        if self.drape.is_none() {
+            return Err("no 3D view is open; the drape runs only while one is".into());
+        }
+        if let Some(on) = gravity {
+            self.sim_settings.gravity = on;
+        }
+        let f = self.mcp_fmt();
+        let sim = self.drape.as_mut().unwrap();
+        match action {
+            None => {}
+            Some("reset") => sim.reset(),
+            Some("simulate") => sim.set_paused(false),
+            Some("pause") => sim.set_paused(true),
+            Some(other) => return Err(format!("unknown action {other:?}: use reset, simulate or pause")),
+        }
+        let frame = sim.frame();
+        Ok(serde_json::json!({
+            "units": f.name(),
+            "paused": sim.paused(),
+            "gravity": self.sim_settings.gravity,
+            "time": frame.sim_time,
+            "sewing": frame.sewing,
+            "settled_after": frame.settled_after,
+            "open_seams": frame.seam_gaps.iter().map(|g| serde_json::json!({
+                "seam": g.seam,
+                "widest": f.len(g.widest as f64 * 1e3),
+                "twisted": g.twisted,
+                "through_body": g.through_body,
+            })).collect::<Vec<_>>(),
+        }))
+    }
+
     pub(crate) fn mcp_undo(&mut self, redo: bool) -> bool {
         let stack = if redo { &self.redo } else { &self.undo };
         if stack.is_empty() {
@@ -3233,12 +2807,18 @@ impl eframe::App for App {
         std::time::Duration::from_secs(5)
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if self.render_state.is_none() {
+            self.render_state = frame.wgpu_render_state().cloned();
+        }
         if ctx.input(|i| i.pointer.any_click()) {
             self.status.clear();
         }
         self.run_mcp_jobs();
+        // New and copied pieces get their ids before anything compares
+        // patterns, so the drape can follow pieces through edits.
+        self.pattern.assign_piece_ids();
         let frame_start = self.pattern.clone();
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K)) {
             if self.palette.is_open() {
@@ -3254,10 +2834,11 @@ impl eframe::App for App {
 
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
-        egui::Panel::left("side").default_size(300.0).show(ui, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| self.side_panel(ui));
+        egui::Panel::right("inspector").default_size(300.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| self.inspector(ui));
         });
         egui::CentralPanel::no_frame().show(ui, |ui| self.viewports(ui, &frame_start));
+        self.retain_drape_targets();
         self.settings_window(&ctx);
         self.sync_mcp_server();
         self.show_palette(&ctx);
@@ -3265,6 +2846,7 @@ impl eframe::App for App {
         if self.mirror_edits(&frame_start) {
             ctx.request_repaint();
         }
+        self.sync_drape(&ctx);
     }
 }
 

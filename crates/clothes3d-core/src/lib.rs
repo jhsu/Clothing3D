@@ -5,6 +5,7 @@
 pub mod allowance;
 pub mod curves;
 pub mod dxf;
+pub mod mesh;
 pub mod model;
 pub mod sewing;
 pub mod symmetry;

@@ -10,7 +10,7 @@ use crate::model::{Pattern, Piece, Point, Vec2, reflect};
 
 /// Samples per curved segment when measuring spans. Finer than display
 /// sampling so lengths agree between the length readout and length matching.
-const SPAN_SAMPLES: usize = 64;
+pub(crate) const SPAN_SAMPLES: usize = 64;
 
 /// A location on a piece outline: segment `seg` at parameter `t` in [0, 1].
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -289,6 +289,44 @@ impl Pattern {
         false
     }
 
+    /// Resize segment `seg`, which runs along side `side` (0 for A, 1 for B)
+    /// of seam `seam`, until that side's edge is as long as the other's. The
+    /// segment's end point moves unless `move_start`. Returns `false`, leaving
+    /// the pattern unchanged, if the segment isn't on that edge or no length
+    /// matches.
+    pub fn match_seam_length(&mut self, seam: usize, side: usize, seg: usize, move_start: bool) -> bool {
+        let spans = self.seams[seam].spans();
+        let (mine, theirs) = (spans[side], spans[1 - side]);
+        let pi = mine.piece;
+        if !mine.covers_segment(self.pieces[pi].segment_count(), seg) {
+            return false;
+        }
+        let original = self.pieces[pi].clone();
+        // Edge length difference with the segment at length `len`.
+        let diff = |pattern: &mut Self, len: f64| -> Option<f64> {
+            pattern.pieces[pi] = original.clone();
+            (pattern.pieces[pi].set_segment_length(seg, len, move_start))
+                .then(|| mine.length(&pattern.pieces) - theirs.length(&pattern.pieces))
+        };
+        // Secant iteration: an edge's length grows with its segment's.
+        let mut l0 = original.segment_length(seg);
+        let Some(mut f0) = diff(self, l0) else { return false };
+        let mut l1 = (l0 - f0).max(1e-3);
+        for _ in 0..30 {
+            let Some(f1) = diff(self, l1) else { break };
+            if f1.abs() < 1e-6 {
+                return true;
+            }
+            if (f1 - f0).abs() < 1e-12 {
+                break;
+            }
+            let next = (l1 - f1 * (l1 - l0) / (f1 - f0)).max(1e-3);
+            (l0, f0, l1) = (l1, f1, next);
+        }
+        self.pieces[pi] = original;
+        false
+    }
+
     /// Copy a piece (without its seams), placed to the right of the original.
     /// Returns the new piece's index.
     pub fn duplicate_piece(&mut self, piece: usize) -> usize {
@@ -431,6 +469,33 @@ mod tests {
         }
         p.closed = true;
         p
+    }
+
+    #[test]
+    fn matching_a_seam_resizes_one_segment() {
+        // Edge A: half of the first square's bottom and its right side, 150
+        // in all. Edge B: the second square's bottom and right side, 200.
+        let pieces = vec![square(0.0), square(200.0)];
+        let a = EdgeSpan { piece: 0, start: OutlinePos::new(0, 0.5), end: OutlinePos::new(2, 0.0), forward: true };
+        let b = EdgeSpan { piece: 1, start: OutlinePos::new(0, 0.0), end: OutlinePos::new(2, 0.0), forward: true };
+        let mut pattern = Pattern { pieces, seams: vec![Seam { a, b }], ..Pattern::default() };
+        let edge = |p: &Pattern, side: usize| p.seams[0].spans()[side].length(&p.pieces);
+
+        // Lengthening the bottom (moving its start), which A covers only half of.
+        assert!(pattern.match_seam_length(0, 0, 0, true));
+        assert!((edge(&pattern, 0) - 200.0).abs() < 1e-5, "{}", edge(&pattern, 0));
+        assert!((pattern.pieces[0].segment_length(0) - 200.0).abs() < 1e-5);
+        assert!((pattern.pieces[0].segment_length(1) - 100.0).abs() < 1e-9, "only segment 0 changes");
+
+        // B catches up after A's right side is lengthened.
+        pattern.pieces[0].set_segment_length(1, 130.0, false);
+        assert!(pattern.match_seam_length(0, 1, 0, true));
+        assert!((edge(&pattern, 1) - edge(&pattern, 0)).abs() < 1e-5);
+
+        // A segment off the edge can't be used, and nothing changes.
+        let before = pattern.clone();
+        assert!(!pattern.match_seam_length(0, 0, 3, false));
+        assert_eq!(pattern.pieces, before.pieces);
     }
 
     #[test]

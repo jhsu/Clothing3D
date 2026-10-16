@@ -174,16 +174,60 @@ impl Point {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Piece {
+    /// Identity that survives edits and reordering, unique in its pattern;
+    /// 0 until [`Pattern::assign_piece_ids`] gives it one.
+    #[serde(default, skip_serializing_if = "is_zero_id")]
+    pub id: u64,
     pub name: String,
     pub points: Vec<Point>,
     pub closed: bool,
     /// Default seam allowance (mm) for segments without their own.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub seam_allowance: f64,
+    /// Where the piece starts out around the body for draping; `None`
+    /// places it automatically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrangement: Option<Arrangement>,
+}
+
+/// A piece's starting place for draping: wrapped around one of the body's
+/// arrangement points, its top edge at the point's height and its middle
+/// on the point, then moved by `offset`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Arrangement {
+    /// Id of the arrangement point, e.g. `"front"` or `"left_arm"`.
+    pub point: String,
+    /// Shift from the point (mm): `x` around the surface, towards the
+    /// piece's right as seen from outside; `y` up.
+    #[serde(default, skip_serializing_if = "is_origin")]
+    pub offset: Vec2,
+    /// Turn in the surface, degrees counter-clockwise.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rotation: f64,
+    /// Mirrored, so the piece's back faces out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub flipped: bool,
+    /// Extra distance out from the arrangement surface (mm).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub clearance: f64,
+}
+
+impl Arrangement {
+    pub fn at(point: impl Into<String>) -> Self {
+        Self { point: point.into(), ..Self::default() }
+    }
 }
 
 fn is_zero(v: &f64) -> bool {
     *v == 0.0
+}
+
+fn is_zero_id(v: &u64) -> bool {
+    *v == 0
+}
+
+fn is_origin(v: &Vec2) -> bool {
+    *v == Vec2::default()
 }
 
 /// Number of samples used to flatten one curved segment.
@@ -191,7 +235,7 @@ const CURVE_SAMPLES: usize = 32;
 
 impl Piece {
     pub fn new(name: impl Into<String>) -> Self {
-        Self { name: name.into(), points: Vec::new(), closed: false, seam_allowance: 0.0 }
+        Self { id: 0, name: name.into(), points: Vec::new(), closed: false, seam_allowance: 0.0, arrangement: None }
     }
 
     pub fn segment_count(&self) -> usize {
@@ -564,6 +608,32 @@ pub struct Pattern {
     /// Pieces and halves of pieces edited as mirror images of each other.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub symmetries: Vec<Symmetry>,
+    /// Next piece id to give out; ids aren't reused, so a new piece is
+    /// never mistaken for a deleted one.
+    #[serde(default, skip_serializing_if = "is_zero_id")]
+    pub next_piece_id: u64,
+}
+
+impl Pattern {
+    /// Give an id to every piece without one, and a new one to every
+    /// piece repeating an earlier piece's id (a copy). Returns whether any
+    /// piece changed.
+    pub fn assign_piece_ids(&mut self) -> bool {
+        let highest = self.pieces.iter().map(|p| p.id).max().unwrap_or(0);
+        let mut next = self.next_piece_id.max(highest + 1);
+        let mut seen = std::collections::HashSet::new();
+        let mut changed = false;
+        for p in &mut self.pieces {
+            if p.id == 0 || !seen.insert(p.id) {
+                p.id = next;
+                seen.insert(next);
+                next += 1;
+                changed = true;
+            }
+        }
+        self.next_piece_id = next;
+        changed
+    }
 }
 
 #[cfg(test)]
@@ -701,5 +771,33 @@ mod tests {
         p.closed = false;
         assert_eq!(p.segment_count(), 3);
         assert_eq!(p.flatten().len(), 4);
+    }
+
+    #[test]
+    fn arrangements_round_trip_and_are_optional() {
+        let mut p = square();
+        let json = serde_json::to_string(&p).unwrap();
+        assert!(!json.contains("arrangement"), "{json}");
+        p.arrangement = Some(Arrangement { offset: Vec2::new(0.0, -50.0), flipped: true, ..Arrangement::at("back") });
+        let json = serde_json::to_string(&p).unwrap();
+        assert!(!json.contains("rotation"), "defaults left out: {json}");
+        assert_eq!(serde_json::from_str::<Piece>(&json).unwrap(), p);
+    }
+
+    #[test]
+    fn piece_ids_are_unique_and_never_reused() {
+        let mut pat = Pattern { pieces: vec![square(), square()], ..Default::default() };
+        assert!(pat.assign_piece_ids());
+        assert_eq!(pat.pieces.iter().map(|p| p.id).collect::<Vec<_>>(), [1, 2]);
+        assert!(!pat.assign_piece_ids());
+        // A copy gets its own id; the original keeps its.
+        pat.pieces.insert(1, pat.pieces[0].clone());
+        pat.assign_piece_ids();
+        assert_eq!(pat.pieces.iter().map(|p| p.id).collect::<Vec<_>>(), [1, 3, 2]);
+        // Deleting the newest doesn't free its id.
+        pat.pieces.remove(1);
+        pat.pieces.push(square());
+        pat.assign_piece_ids();
+        assert_eq!(pat.pieces[2].id, 4);
     }
 }

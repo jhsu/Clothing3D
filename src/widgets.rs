@@ -498,3 +498,45 @@ pub fn paint_length_entry(painter: &egui::Painter, at: Pos2, bounds: Rect, typed
     painter.rect_filled(Rect::from_min_size(note_min, note.size()).expand(2.0), 3.0, theme::PAPER);
     painter.galley(note_min, note, theme::MUTED);
 }
+
+/// Top of the inspector card: small caps kind on the left, the breadcrumb
+/// trail (`Pattern › Back › p2`) on the right. Every crumb but the last is a
+/// link; returns the index of the one clicked.
+pub fn card_header(ui: &mut egui::Ui, kind: &str, crumbs: &[&str]) -> Option<usize> {
+    let mut clicked = None;
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(kind).size(11.0).strong().extra_letter_spacing(1.1).color(theme::MUTED));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (i, crumb) in crumbs.iter().enumerate().rev() {
+                let text = egui::RichText::new(*crumb).size(12.0);
+                if i + 1 == crumbs.len() {
+                    ui.add(egui::Label::new(text.color(theme::MUTED)).truncate());
+                    continue;
+                }
+                ui.label(egui::RichText::new("›").size(12.0).color(theme::MUTED));
+                let link = ui.add(egui::Button::new(text.color(theme::ACCENT)).frame(false));
+                if link.on_hover_text(format!("Back to {crumb}")).clicked() {
+                    clicked = Some(i);
+                }
+            }
+        });
+    });
+    clicked
+}
+
+/// The card's title, e.g. the pattern's file name.
+pub fn title(ui: &mut egui::Ui, text: &str) {
+    ui.add(egui::Label::new(egui::RichText::new(text).size(20.0).color(theme::INK)).truncate());
+}
+
+/// Muted line under a card's title.
+pub fn subtitle(ui: &mut egui::Ui, text: &str) {
+    ui.label(egui::RichText::new(text).color(theme::MUTED));
+    ui.add_space(4.0);
+}
+
+/// The panel's one primary action: graphite with paper text.
+pub fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.add(egui::Button::new(egui::RichText::new(text).color(theme::PAPER)).fill(theme::INK).stroke(Stroke::NONE))
+}
