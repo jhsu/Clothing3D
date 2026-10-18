@@ -391,7 +391,7 @@ impl App {
             // heavy and dark where the seam would close badly (no seam is
             // colored ink, while amber and red are seam colors too).
             for gap in &frame.seam_gaps {
-                let (color, width) = if self.selected_seam == Some(gap.seam) {
+                let (color, width) = if self.selected_seams.contains(&gap.seam) {
                     (theme::ACCENT, GAP_WIDTH)
                 } else if gap.trouble() {
                     (theme::INK, GAP_WIDTH * 2.0)
@@ -542,7 +542,7 @@ impl App {
                     };
                     if ui.add(egui::Label::new(text).sense(Sense::click())).on_hover_text(tip).clicked() {
                         self.clear_selection();
-                        self.selected_seam = Some(gap.seam);
+                        self.selected_seams = vec![gap.seam];
                     }
                 }
             });
@@ -562,6 +562,8 @@ impl App {
             format!("{fabric} · ready")
         } else if paused {
             format!("{fabric} · paused at {t:.1} s")
+        } else if frame.aligning {
+            format!("{fabric} · bringing pieces together {t:.1} s")
         } else if frame.sewing {
             format!("{fabric} · sewing seams {t:.1} s")
         } else if let Some(at) = frame.settled_after {
@@ -701,6 +703,10 @@ impl App {
         widgets::prop_row(ui, "", |ui| {
             widgets::checkbox(ui, &mut s.self_collision, "Self-collision")
                 .on_hover_text("Keep the cloth from passing through itself. Off is faster, for single layers")
+        });
+        widgets::prop_row(ui, "", |ui| {
+            widgets::checkbox(ui, &mut s.align, "Align pieces first")
+                .on_hover_text("Move pieces as solid sheets towards the pieces they're sewn to before closing seams, so they meet without bending into place")
         });
         widgets::prop_row(ui, "", |ui| {
             widgets::checkbox(ui, &mut s.gravity, "Gravity")

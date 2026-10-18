@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Clothes3D
+GenericName=Sewing Pattern Editor
+Comment=Draft sewing patterns and drape them in 3D
+Exec=clothes3d %f
+Icon=clothes3d
+Terminal=false
+Categories=Graphics;2DGraphics;3DGraphics;
+Keywords=sewing;pattern;garment;cloth;drape;
+StartupWMClass=clothes3d

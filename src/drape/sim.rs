@@ -71,6 +71,8 @@ pub struct SimSettings {
     /// Off leaves pieces floating where they're sewn, e.g. to see a bag
     /// take shape without it slumping.
     pub gravity: bool,
+    /// Bring pieces together as solid sheets before closing their seams.
+    pub align: bool,
 }
 
 impl SimSettings {
@@ -89,6 +91,7 @@ impl SimSettings {
             substeps: self.substeps.max(1),
             self_collision: self.self_collision,
             gravity: if self.gravity { SimParams::default().gravity } else { DVec3::ZERO },
+            align_time: if self.align { SimParams::default().align_time } else { 0.0 },
             ..SimParams::default()
         }
     }
@@ -103,6 +106,7 @@ impl Default for SimSettings {
             substeps: p.substeps,
             self_collision: p.self_collision,
             gravity: true,
+            align: true,
         }
     }
 }
@@ -127,6 +131,9 @@ pub struct DrapeFrame {
     pub settled_after: Option<f64>,
     /// Seams are still being drawn shut.
     pub sewing: bool,
+    /// Pieces are still being brought together as solid sheets, before
+    /// their seams close.
+    pub aligning: bool,
     /// Wall-clock time of the last step (ms).
     pub step_ms: f64,
     /// Pieces that couldn't be meshed (open or self-intersecting).
@@ -645,6 +652,7 @@ fn frame(d: &Drape, colliders: &[Collider]) -> DrapeFrame {
         sim_time: d.sim_time,
         settled_after: d.settled_after,
         sewing: d.cloth.closing_seams(),
+        aligning: d.cloth.aligning(),
         step_ms: d.step_ms,
         unmeshed: d.garment.pieces.iter().filter(|p| p.is_err()).count(),
     }
@@ -762,7 +770,7 @@ mod tests {
     #[test]
     fn moving_pieces_in_2d_leaves_the_drape_be() {
         let mut d = build(top(), Fabric::default(), SimSettings::default(), None);
-        for _ in 0..30 {
+        while d.cloth.closing_seams() {
             d.cloth.step(&body::colliders());
         }
         let draped = d.cloth.positions().to_vec();

@@ -16,12 +16,15 @@ pub(super) enum Subject {
     Point(PointRef),
     Points,
     Seam(usize),
+    Seams,
 }
 
 impl App {
     pub(super) fn subject(&self) -> Subject {
-        if let Some(i) = self.selected_seam {
+        if let [i] = self.selected_seams[..] {
             Subject::Seam(i)
+        } else if !self.selected_seams.is_empty() {
+            Subject::Seams
         } else if let Some((pi, seg)) = self.single_segment() {
             Subject::Segment(pi, seg)
         } else if let Some(r) = self.single_point() {
@@ -44,7 +47,9 @@ impl App {
     /// The inspector panel, right of the canvas: the card for the current subject, then snapping and
     /// sewing preferences; the seam list stays pinned at the bottom.
     pub(super) fn inspector(&mut self, ui: &mut egui::Ui) {
-        if !self.pattern.seams.is_empty() {
+        // In sewing mode the seam list leads instead, under the card.
+        let sewing = self.mode() == Mode::Sewing;
+        if !self.pattern.seams.is_empty() && !sewing {
             let fit = 64.0 + 30.0 * self.pattern.seams.len() as f32;
             egui::Panel::bottom("seam list")
                 .resizable(true)
@@ -57,12 +62,23 @@ impl App {
         }
         egui::ScrollArea::vertical().id_salt("card").show(ui, |ui| {
             match self.subject() {
+                Subject::Pattern if sewing => {}
                 Subject::Pattern => self.pattern_card(ui),
                 Subject::Piece(pi) => self.piece_card(ui, pi),
                 Subject::Segment(pi, seg) => self.segment_card(ui, pi, seg),
                 Subject::Point(r) => self.point_card(ui, r),
                 Subject::Points => self.points_card(ui),
                 Subject::Seam(i) => self.seam_card(ui, i),
+                Subject::Seams => self.seams_card(ui),
+            }
+            if sewing {
+                if self.pattern.seams.is_empty() {
+                    widgets::section_header(ui, "SEAMS", None);
+                    ui.label(egui::RichText::new("No seams yet. Sew edges with free sewing (S) or M:N sewing (M).").color(theme::MUTED));
+                } else {
+                    self.seam_list(ui);
+                }
+                ui.add_space(8.0);
             }
             if self.drape.is_some() {
                 self.drape_settings(ui);
@@ -263,7 +279,7 @@ impl App {
         }
         if let Some(si) = open_seam {
             self.clear_selection();
-            self.selected_seam = Some(si);
+            self.selected_seams = vec![si];
         }
         matched
     }
@@ -325,7 +341,62 @@ impl App {
         }
         if delete {
             self.pattern.seams.remove(i);
-            self.selected_seam = None;
+            self.selected_seams.clear();
+        }
+    }
+
+    /// Several seams selected: each, the edge lengths on either side in
+    /// all, and ways to turn or remove them together.
+    fn seams_card(&mut self, ui: &mut egui::Ui) {
+        let n = self.selected_seams.len();
+        if widgets::card_header(ui, "SEAMS", &["Pattern", &format!("{n} seams")]) == Some(0) {
+            return self.clear_selection();
+        }
+        widgets::title(ui, &format!("{n} seams"));
+        let pieces = &self.pattern.pieces;
+        let u = self.settings.lengths();
+        let mut totals = [0.0; 2];
+        for &i in &self.selected_seams {
+            let seam = &self.pattern.seams[i];
+            let [la, lb] = seam.spans().map(|s| s.length(pieces));
+            totals[0] += la;
+            totals[1] += lb;
+            let label = format!("{} ↔ {}", pieces[seam.a.piece].name, pieces[seam.b.piece].name);
+            ui.horizontal(|ui| {
+                ui.set_min_height(widgets::ROW_HEIGHT);
+                widgets::pill(ui, &(i + 1).to_string(), theme::seam(i));
+                ui.label(egui::RichText::new(label).color(theme::INK));
+            });
+        }
+        widgets::prop_row(ui, "Edges A", |ui| widgets::value_text(ui, &u.format(totals[0])));
+        widgets::prop_row(ui, "Edges B", |ui| widgets::value_text(ui, &u.format(totals[1])));
+        let over = (totals[0] - totals[1]).abs() > self.settings.seam_tolerance;
+        widgets::prop_row(ui, "Difference", |ui| {
+            let color = if over { theme::WARN } else { theme::OK };
+            ui.label(egui::RichText::new(u.number(totals[0] - totals[1])).monospace().color(color))
+        });
+        ui.add_space(6.0);
+        let (flip, swap, delete) = ui
+            .horizontal(|ui| {
+                let flip = ui.button("Flip B").on_hover_text("Reverse direction of each seam's edge B").clicked();
+                let swap = ui.button("Swap A/B").on_hover_text("Make each seam's edge B its edge A").clicked();
+                let delete = ui.button(format!("Delete {n} seams")).on_hover_text("Delete (Del)").clicked();
+                (flip, swap, delete)
+            })
+            .inner;
+        if flip || swap {
+            self.checkpoint();
+            for &i in &self.selected_seams {
+                let seam = &mut self.pattern.seams[i];
+                if flip {
+                    seam.b = seam.b.reversed();
+                } else {
+                    std::mem::swap(&mut seam.a, &mut seam.b);
+                }
+            }
+        }
+        if delete {
+            self.delete_selection();
         }
     }
 
@@ -843,11 +914,11 @@ impl App {
                     label: &label,
                     delta: &delta,
                     over_tolerance: mismatch,
-                    selected: self.selected_seam == Some(i),
+                    selected: self.selected_seams.contains(&i),
                 },
             );
             if resp.clicked() {
-                clicked = Some(i);
+                clicked = Some((i, ui.input(|inp| inp.modifiers.shift)));
             }
             if mismatch {
                 resp.on_hover_text(format!(
@@ -856,9 +927,8 @@ impl App {
                 ));
             }
         }
-        if let Some(i) = clicked {
-            self.clear_selection();
-            self.selected_seam = Some(i);
+        if let Some((i, shift)) = clicked {
+            self.select_seam(i, shift);
         }
     }
 }
@@ -893,8 +963,10 @@ mod tests {
         assert_eq!(app.subject(), Subject::Point(p));
         app.selected_points.push(PointRef { piece: 0, point: 3 });
         assert_eq!(app.subject(), Subject::Points);
-        app.selected_seam = Some(1);
+        app.selected_seams = vec![1];
         assert_eq!(app.subject(), Subject::Seam(1));
+        app.selected_seams.push(0);
+        assert_eq!(app.subject(), Subject::Seams);
         app.clear_selection();
         assert_eq!(app.subject(), Subject::Pattern);
     }

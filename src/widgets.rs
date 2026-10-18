@@ -59,7 +59,9 @@ pub enum ToolIcon {
     Draw,
     AddPoint,
     Curve,
+    SelectSeam,
     Sew,
+    SewMany,
 }
 
 /// One tool in the dock: a 40 px square with the tool's glyph and its
@@ -117,10 +119,24 @@ fn paint_tool_icon(painter: &egui::Painter, c: Pos2, icon: ToolIcon, ink: Color3
             ));
             painter.circle(p(9.0, 6.8), 2.0, bg, stroke);
         }
+        ToolIcon::SelectSeam => {
+            // A stitched edge with a small arrow on it.
+            painter.extend(Shape::dashed_line(&[p(1.0, 5.0), p(17.0, 5.0)], stroke, 2.5, 2.0));
+            painter.add(Shape::convex_polygon(vec![p(7.0, 7.0), p(7.0, 17.0), p(9.6, 14.4), p(13.5, 13.8)], ink, Stroke::NONE));
+        }
         ToolIcon::Sew => {
             painter.line_segment([p(2.0, 4.0), p(16.0, 4.0)], stroke);
             painter.line_segment([p(2.0, 14.0), p(16.0, 14.0)], stroke);
             for x in [5.0, 9.0, 13.0] {
+                painter.extend(Shape::dashed_line(&[p(x, 4.0), p(x, 14.0)], stroke, 2.0, 2.0));
+            }
+        }
+        ToolIcon::SewMany => {
+            // Two edges above sewn to one below.
+            painter.line_segment([p(2.0, 4.0), p(8.0, 4.0)], stroke);
+            painter.line_segment([p(10.0, 4.0), p(16.0, 4.0)], stroke);
+            painter.line_segment([p(2.0, 14.0), p(16.0, 14.0)], stroke);
+            for x in [4.0, 9.0, 14.0] {
                 painter.extend(Shape::dashed_line(&[p(x, 4.0), p(x, 14.0)], stroke, 2.0, 2.0));
             }
         }

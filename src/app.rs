@@ -2,6 +2,11 @@ use std::path::PathBuf;
 
 mod drape_view;
 mod inspector;
+mod sew_many;
+mod sewing_mode;
+
+use sew_many::SewMany;
+use sewing_mode::Mode;
 
 use eframe::egui::{
     self, Align2, Color32, FontId, Key, Modifiers, PointerButton, Pos2, Rect, Sense, Stroke, pos2,
@@ -38,17 +43,28 @@ enum Tool {
     Draw,
     AddPoint,
     Curve,
+    SelectSeam,
     Sew,
+    SewMany,
 }
 
 impl Tool {
+    fn mode(self) -> Mode {
+        match self {
+            Tool::SelectSeam | Tool::Sew | Tool::SewMany => Mode::Sewing,
+            _ => Mode::Pattern,
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
             Tool::Select => "Select (V)",
             Tool::Draw => "Draw piece (P)",
             Tool::AddPoint => "Add point (A)",
             Tool::Curve => "Edit curve (E)",
+            Tool::SelectSeam => "Select seam (V)",
             Tool::Sew => "Free sewing (S)",
+            Tool::SewMany => "M:N sewing (M)",
         }
     }
 
@@ -58,7 +74,9 @@ impl Tool {
             Tool::Draw => ToolIcon::Draw,
             Tool::AddPoint => ToolIcon::AddPoint,
             Tool::Curve => ToolIcon::Curve,
+            Tool::SelectSeam => ToolIcon::SelectSeam,
             Tool::Sew => ToolIcon::Sew,
+            Tool::SewMany => ToolIcon::SewMany,
         }
     }
 
@@ -69,11 +87,11 @@ impl Tool {
             Tool::Draw => "P",
             Tool::AddPoint => "A",
             Tool::Curve => "E",
+            Tool::SelectSeam => "V",
             Tool::Sew => "S",
+            Tool::SewMany => "M",
         }
     }
-
-    const ALL: [Tool; 5] = [Tool::Select, Tool::Draw, Tool::AddPoint, Tool::Curve, Tool::Sew];
 
     /// Longer help, shown on the tool's button.
     fn help(self) -> &'static str {
@@ -95,7 +113,16 @@ impl Tool {
                 "Drag an edge to bend it; double-click it to remove the curvature. Select points or \
                  edges to show handles; drag a handle to shape the curve (Alt breaks a smooth point)"
             }
+            Tool::SelectSeam => {
+                "Click a seam's edge or badge to select it (Shift+click for several), or drag a box \
+                 across seams. Delete removes the selected seams"
+            }
             Tool::Sew => "Click a start point on an edge",
+            Tool::SewMany => {
+                "Click whole edges, on any pieces, for one side (each starts at the end nearer the \
+                 click; click again to reverse), Enter, then the edges for the other side and Enter \
+                 to sew them: lengths are shared out in proportion"
+            }
         }
     }
 }
@@ -150,7 +177,9 @@ const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::Tool(Tool::Draw), "Draw piece tool", "P"),
     (Command::Tool(Tool::AddPoint), "Add point tool", "A"),
     (Command::Tool(Tool::Curve), "Edit curve tool", "E"),
+    (Command::Tool(Tool::SelectSeam), "Select seam tool", "V"),
     (Command::Tool(Tool::Sew), "Free sewing tool", "S"),
+    (Command::Tool(Tool::SewMany), "M:N sewing tool", "M"),
     (Command::ClosePiece, "Close piece being drawn", "Enter"),
     (Command::Undo, "Undo", "Ctrl+Z"),
     (Command::Redo, "Redo", "Ctrl+Shift+Z"),
@@ -261,7 +290,8 @@ pub struct App {
     selected_piece: Option<usize>,
     /// Selected points; Shift+click adds or removes.
     selected_points: Vec<PointRef>,
-    selected_seam: Option<usize>,
+    /// Selected seams; Shift+click adds or removes.
+    selected_seams: Vec<usize>,
     /// Selected outline segments `(piece, seg)`; Shift+click adds or removes.
     selected_segments: Vec<(usize, usize)>,
     /// Digits typed for a precise length (draw tool or selected segment).
@@ -269,6 +299,10 @@ pub struct App {
     /// Angle (degrees, counter-clockwise) for the "Rotate by" command.
     rotate_angle: f64,
     sew: SewState,
+    sew_many: SewMany,
+    /// Tool last used in each mode, to return to on switching.
+    pattern_tool: Tool,
+    sewing_tool: Tool,
     /// Piece currently being drawn with the Draw tool.
     drawing: Option<usize>,
     /// Point or piece being dragged with the Select tool.
@@ -318,11 +352,14 @@ impl Default for App {
             tool: Tool::Draw,
             selected_piece: None,
             selected_points: Vec::new(),
-            selected_seam: None,
+            selected_seams: Vec::new(),
             selected_segments: Vec::new(),
             length_input: String::new(),
             rotate_angle: 15.0,
             sew: SewState::Idle,
+            sew_many: SewMany::default(),
+            pattern_tool: Tool::Select,
+            sewing_tool: Tool::SelectSeam,
             drawing: None,
             dragging: None,
             undo: Vec::new(),
@@ -433,6 +470,7 @@ impl App {
         self.drawing = None;
         self.dragging = None;
         self.sew = SewState::Idle;
+        self.sew_many = SewMany::default();
         self.validate_selection();
     }
 
@@ -445,9 +483,8 @@ impl App {
         self.selected_points.retain(|r| pieces.get(r.piece).is_some_and(|p| r.point < p.points.len()));
         self.selected_segments
             .retain(|&(pi, seg)| pieces.get(pi).is_some_and(|p| seg < p.segment_count()));
-        if self.selected_seam.is_some_and(|i| i >= self.pattern.seams.len()) {
-            self.selected_seam = None;
-        }
+        let seams = self.pattern.seams.len();
+        self.selected_seams.retain(|&i| i < seams);
     }
 
     // ----------------------------------------------------------------- files
@@ -541,7 +578,13 @@ impl App {
             self.finish_drawing(false);
         }
         self.tool = tool;
+        match tool.mode() {
+            Mode::Pattern => self.pattern_tool = tool,
+            Mode::Sewing => self.sewing_tool = tool,
+        }
         self.sew = SewState::Idle;
+        self.sew_many = SewMany::default();
+        self.dragging = None;
     }
 
     /// End the piece being drawn. Closes it if requested and it has 3+ points;
@@ -560,9 +603,14 @@ impl App {
     }
 
     fn delete_selection(&mut self) {
-        if let Some(i) = self.selected_seam.take() {
+        if !self.selected_seams.is_empty() {
             self.checkpoint();
-            self.pattern.seams.remove(i);
+            let mut seams = std::mem::take(&mut self.selected_seams);
+            seams.sort_unstable();
+            seams.dedup();
+            for i in seams.into_iter().rev() {
+                self.pattern.seams.remove(i);
+            }
         } else if !self.selected_points.is_empty() {
             self.checkpoint();
             // Mirror images on linked symmetric pieces go too.
@@ -682,8 +730,19 @@ impl App {
         self.selected_piece = None;
         self.selected_points.clear();
         self.selected_segments.clear();
-        self.selected_seam = None;
+        self.selected_seams.clear();
         self.length_input.clear();
+    }
+
+    /// Select a seam; with `additive` (Shift) toggle it in the seam
+    /// selection instead.
+    fn select_seam(&mut self, i: usize, additive: bool) {
+        let seams = std::mem::take(&mut self.selected_seams);
+        self.clear_selection();
+        if additive {
+            self.selected_seams = seams;
+        }
+        toggle_in(&mut self.selected_seams, i, additive);
     }
 
     /// Select a point; with `additive` (Shift) toggle it in the selection instead.
@@ -692,7 +751,7 @@ impl App {
             self.clear_selection();
         }
         self.length_input.clear();
-        self.selected_seam = None;
+        self.selected_seams.clear();
         toggle_in(&mut self.selected_points, r, additive);
         self.selected_piece = Some(r.piece);
     }
@@ -703,7 +762,7 @@ impl App {
             self.clear_selection();
         }
         self.length_input.clear();
-        self.selected_seam = None;
+        self.selected_seams.clear();
         toggle_in(&mut self.selected_segments, (pi, seg), additive);
         self.selected_piece = Some(pi);
     }
@@ -715,7 +774,7 @@ impl App {
             self.clear_selection();
         }
         self.length_input.clear();
-        self.selected_seam = None;
+        self.selected_seams.clear();
         for (pi, piece) in self.pattern.pieces.iter().enumerate() {
             for (i, p) in piece.points.iter().enumerate() {
                 let r = PointRef { piece: pi, point: i };
@@ -1102,7 +1161,11 @@ impl App {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 2.0;
-                            for tool in Tool::ALL {
+                            ui.add_space(4.0);
+                            self.mode_switch(ui);
+                            ui.add_space(4.0);
+                            ui.separator();
+                            for &tool in self.mode().tools() {
                                 let tip = format!("{}\n\n{}", tool.label(), tool.help());
                                 if widgets::tool_button(ui, tool.icon(), tool.key(), self.tool == tool)
                                     .on_hover_text(tip)
@@ -1160,7 +1223,9 @@ impl App {
             Tool::Select | Tool::Curve => self.select_tool(vi, response, proj),
             Tool::Draw => self.draw_tool(response, proj),
             Tool::AddPoint => self.add_point_tool(response, proj),
+            Tool::SelectSeam => self.select_seam_tool(vi, response, proj),
             Tool::Sew => self.sew_tool(response, proj),
+            Tool::SewMany => self.sew_many_tool(response, proj),
         }
 
         if response.secondary_clicked() {
@@ -1194,6 +1259,14 @@ impl App {
             }
             if ui.button("Select segment").clicked() {
                 self.select_segment(pi, seg, false);
+                ui.close();
+            }
+            let seams = self.seams_on_segment(pi, seg);
+            let label = format!("Delete seams on this edge ({})", seams.len());
+            if ui.add_enabled(!seams.is_empty(), egui::Button::new(label)).clicked() {
+                self.clear_selection();
+                self.selected_seams = seams;
+                self.delete_selection();
                 ui.close();
             }
             ui.separator();
@@ -1398,7 +1471,7 @@ impl App {
                 if let SewState::SecondStart(a, ..) = self.sew {
                     self.checkpoint();
                     self.pattern.seams.push(Seam { a, b: span });
-                    self.selected_seam = Some(self.pattern.seams.len() - 1);
+                    self.selected_seams = vec![self.pattern.seams.len() - 1];
                     let [la, lb] = [a, span].map(|s| s.length(&self.pattern.pieces));
                     let u = self.settings.lengths();
                     self.status =
@@ -1463,9 +1536,12 @@ impl App {
 
         let to_screen = |p: Vec2| proj.to_screen(p);
 
+        // Sewing mode dims the pieces and hides their points, leaving the
+        // seams to stand out; pattern mode fades the seams instead.
+        let sewing = self.mode() == Mode::Sewing;
         for (pi, piece) in self.pattern.pieces.iter().enumerate() {
-            let selected = self.selected_piece == Some(pi);
-            let color = theme::INK;
+            let selected = self.selected_piece == Some(pi) && !sewing;
+            let color = if sewing { theme::MUTED } else { theme::INK };
             if self.settings.show_allowance {
                 let mut cut = piece.cut_line();
                 cut.pop(); // closing vertex
@@ -1504,7 +1580,7 @@ impl App {
             // Diamonds are corners, circles are smooth points. Points on the
             // selected piece are drawn in the selection blue, filled when selected.
             let (stroke, size) = if selected { (theme::ACCENT, 4.5) } else { (theme::MUTED, 3.5) };
-            for (i, p) in piece.points.iter().enumerate() {
+            for (i, p) in piece.points.iter().enumerate().filter(|_| !sewing) {
                 let is_sel = self.selected_points.contains(&PointRef { piece: pi, point: i });
                 let fill = if is_sel { theme::ACCENT } else { theme::PAPER };
                 paint_point(&painter, to_screen(p.pos), p.kind, size, fill, Stroke::new(1.5, stroke));
@@ -1551,15 +1627,18 @@ impl App {
         self.paint_symmetry(&painter, proj);
         self.paint_handles(&painter, proj);
 
+        let hovered_seam = hover.filter(|_| self.tool == Tool::SelectSeam).and_then(|h| self.pick_seam(proj, h));
         for (i, seam) in self.pattern.seams.iter().enumerate() {
-            let selected = self.selected_seam == Some(i);
-            self.paint_seam(&painter, proj, seam, theme::seam(i), selected, Some(i + 1));
+            let selected = self.selected_seams.contains(&i);
+            let color = if sewing || selected { theme::seam(i) } else { theme::seam(i).gamma_multiply(0.45) };
+            self.paint_seam(&painter, proj, seam, color, selected || hovered_seam == Some(i), Some(i + 1));
         }
         // After the seams, so their dotted connectors don't cross the labels.
         if self.settings.show_lengths {
             self.paint_segment_lengths(&painter, proj);
         }
         self.paint_sewing_preview(&painter, proj, hover);
+        self.paint_sew_many(&painter, proj, hover);
         if let Some(Drag::Marquee { viewport, start, end, .. }) = self.dragging
             && viewport == vi
         {
@@ -1570,7 +1649,7 @@ impl App {
 
         let Some(hover) = hover else { return };
         match self.tool {
-            Tool::Sew => {}
+            Tool::SelectSeam | Tool::Sew | Tool::SewMany => {}
             Tool::Draw => {
                 let mut w = self.snap(proj, hover, None);
                 let typed = self.settings.units.parse(&self.length_input).filter(|l| *l > 0.0);
@@ -1857,15 +1936,7 @@ impl App {
                 marker(pi, start);
                 if self.settings.snap_match && !no_snap {
                     for end in self.matching_ends(&a, pi, start) {
-                        let s = proj.to_screen(pieces[pi].eval_pos(end.end));
-                        let diamond = [(0.0, -7.0), (7.0, 0.0), (0.0, 7.0), (-7.0, 0.0)]
-                            .map(|(x, y)| s + egui::vec2(x, y))
-                            .to_vec();
-                        painter.add(egui::Shape::convex_polygon(
-                            diamond,
-                            theme::PAPER,
-                            Stroke::new(2.0, theme::OK),
-                        ));
+                        paint_match_mark(painter, proj.to_screen(pieces[pi].eval_pos(end.end)));
                     }
                 }
                 let la = a.length(pieces);
@@ -1950,7 +2021,7 @@ impl App {
         let (redo_shift, undo, redo_y, save, open, tool, del, curve, enter, esc, fit, snap) =
             ctx.input_mut(|i| {
                 let tool = if i.key_pressed(Key::V) {
-                    Some(Tool::Select)
+                    Some(if self.mode() == Mode::Sewing { Tool::SelectSeam } else { Tool::Select })
                 } else if i.key_pressed(Key::P) {
                     Some(Tool::Draw)
                 } else if i.key_pressed(Key::A) {
@@ -1959,6 +2030,8 @@ impl App {
                     Some(Tool::Curve)
                 } else if i.key_pressed(Key::S) && !i.modifiers.command {
                     Some(Tool::Sew)
+                } else if i.key_pressed(Key::M) && !i.modifiers.command {
+                    Some(Tool::SewMany)
                 } else {
                     None
                 };
@@ -1993,13 +2066,21 @@ impl App {
         if let Some(t) = tool {
             self.set_tool(t);
         }
-        if del {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab)) {
+            self.toggle_mode();
+        }
+        if del && self.tool == Tool::SewMany && !self.sew_many.is_empty() {
+            self.sew_many_back();
+        } else if del {
             self.delete_selection();
         }
         match curve {
             Some(true) => self.straighten_selected(),
             Some(false) => self.toggle_curve(),
             None => {}
+        }
+        if enter && self.tool == Tool::SewMany {
+            self.sew_many_next();
         }
         if enter && self.drawing.is_some() {
             self.checkpoint();
@@ -2008,6 +2089,8 @@ impl App {
         if esc {
             if !matches!(self.sew, SewState::Idle) {
                 self.sew = SewState::Idle;
+            } else if !self.sew_many.is_empty() {
+                self.sew_many = SewMany::default();
             } else if self.drawing.is_some() {
                 self.finish_drawing(false);
             } else {
@@ -2141,7 +2224,7 @@ impl App {
             Command::CloseView => self.viewports.len() > 1,
             Command::ToggleSimulation | Command::ResetDrape => self.drape.is_some(),
             Command::Redo => !self.redo.is_empty(),
-            Command::Delete => piece || self.selected_seam.is_some(),
+            Command::Delete => piece || !self.selected_seams.is_empty(),
             Command::ToggleCurve | Command::ClearHandles => !self.selected_points.is_empty(),
             Command::Straighten => !self.selected_segments.is_empty(),
             Command::RotateCw
@@ -2505,11 +2588,20 @@ impl App {
         }
         match self.dragging {
             Some(Drag::Handle { .. }) => return vec![("Alt", "Break smooth point into a corner")],
+            Some(Drag::Marquee { .. }) if self.tool == Tool::SelectSeam => return vec![("Release", "Select seams inside")],
             Some(Drag::Marquee { .. }) => return vec![("Release", "Select points inside")],
             Some(Drag::Points { .. } | Drag::Piece { .. }) => return vec![("G", "Grid snap on/off")],
             Some(Drag::Bend { .. }) | None => {}
         }
         let mut hints = match self.tool {
+            Tool::SelectSeam => {
+                let mut h = vec![("Click seam", "Select"), ("Shift", "Add to selection"), ("Drag", "Select in box")];
+                if !self.selected_seams.is_empty() {
+                    h.push(("Del", "Delete seams"));
+                }
+                h.push(("Tab", "Pattern mode"));
+                h
+            }
             Tool::Select => {
                 let mut h = vec![("Click", "Select"), ("Shift", "Add to selection"), ("Drag", "Move")];
                 if self.single_segment().is_some() {
@@ -2550,6 +2642,24 @@ impl App {
                     h
                 }
             },
+            Tool::SewMany => {
+                let s = &self.sew_many;
+                let side = if s.on_b { "B" } else { "A" };
+                let mut h = vec![("Click edge", if s.on_b { "Add to side B" } else { "Add to side A" })];
+                if !s.is_empty() {
+                    h.push(("Click again", "Reverse"));
+                }
+                match (side, s.a.is_empty(), s.b.is_empty()) {
+                    ("A", false, _) => h.push(("Enter", "On to side B")),
+                    ("B", _, false) => h.push(("Enter", "Sew")),
+                    _ => {}
+                }
+                if !s.is_empty() {
+                    h.push(("Backspace", "Undo pick"));
+                    h.push(("Esc", "Cancel"));
+                }
+                h
+            }
         };
         hints.push(("Ctrl K", "Commands"));
         hints
@@ -2636,6 +2746,12 @@ fn paint_point(painter: &egui::Painter, at: Pos2, kind: PointKind, size: f32, fi
             painter.circle_stroke(at, size, stroke);
         }
     }
+}
+
+/// A green diamond where an edge would match the length it's sewn to.
+fn paint_match_mark(painter: &egui::Painter, at: Pos2) {
+    let diamond = [(0.0, -7.0), (7.0, 0.0), (0.0, 7.0), (-7.0, 0.0)].map(|(x, y)| at + egui::vec2(x, y)).to_vec();
+    painter.add(egui::Shape::convex_polygon(diamond, theme::PAPER, Stroke::new(2.0, theme::OK)));
 }
 
 fn paint_label(painter: &egui::Painter, pos: Pos2, text: &str, color: Color32) {
@@ -2745,7 +2861,7 @@ impl App {
             "piece": self.selected_piece,
             "points": self.selected_points.iter().map(|r| serde_json::json!({"piece": r.piece, "point": r.point})).collect::<Vec<_>>(),
             "segments": self.selected_segments.iter().map(|&(piece, segment)| serde_json::json!({"piece": piece, "segment": segment})).collect::<Vec<_>>(),
-            "seam": self.selected_seam,
+            "seams": self.selected_seams,
         })
     }
 
@@ -2775,6 +2891,7 @@ impl App {
             "gravity": self.sim_settings.gravity,
             "time": frame.sim_time,
             "sewing": frame.sewing,
+            "aligning": frame.aligning,
             "settled_after": frame.settled_after,
             "open_seams": frame.seam_gaps.iter().map(|g| serde_json::json!({
                 "seam": g.seam,

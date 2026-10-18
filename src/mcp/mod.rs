@@ -407,6 +407,17 @@ impl Tools {
         self.edit("add seam", vec![Edit::AddSeam(p)]).await
     }
 
+    /// M:N sewing: sew edges `a`, taken end to end, to edges `b`, likewise,
+    /// sharing any difference in length out in proportion (each point of
+    /// `a` meets the point the same fraction of the way along `b`). Edges are
+    /// specified as in add_seam and may be on any pieces. Makes one seam per
+    /// stretch between consecutive edge ends on either side; returns the
+    /// first.
+    #[tool]
+    async fn sew_many(&self, Parameters(p): Parameters<edit::SewMany>) -> Result<CallToolResult, ErrorData> {
+        self.edit("sew many", vec![Edit::SewMany(p)]).await
+    }
+
     /// Delete a seam. Later seams move down one index.
     #[tool(annotations(destructive_hint = true))]
     async fn remove_seam(&self, Parameters(p): Parameters<edit::SeamOnly>) -> Result<CallToolResult, ErrorData> {
@@ -427,8 +438,9 @@ impl Tools {
     }
 
     /// Control the 3D drape, which runs while a 3D view is open, and report
-    /// its latest state: whether it's paused, simulated time, whether seams
-    /// are still being sewn, and seams still open, each flagged if twisted
+    /// its latest state: whether it's paused, simulated time, whether
+    /// pieces are still being brought together as solid sheets (aligning)
+    /// or their seams sewn, and seams still open, each flagged if twisted
     /// (its sides run opposite ways; flip_seam fixes it) or closing through
     /// the form. "reset" puts pieces back where they start out and holds
     /// them there, seams open, until "simulate"; the report reflects the

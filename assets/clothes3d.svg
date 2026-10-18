@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <rect x="8" y="8" width="112" height="112" rx="24" fill="#F3F3F1"/>
+  <path d="M28 36h72M28 64h72M28 92h72M36 28v72M64 28v72M92 28v72" stroke="#DEDED9" stroke-width="2"/>
+  <!-- cut line -->
+  <path d="M40 26 C52 34 76 34 88 26 L102 38 L92 52 L94 104 L34 104 L36 52 L26 38 Z"
+        fill="none" stroke="#AEB4BF" stroke-width="2.5" stroke-dasharray="5 4" stroke-linejoin="round"/>
+  <!-- sew line -->
+  <path d="M42 32 C53 39 75 39 86 32 L96 40 L87 52 L88 98 L40 98 L41 52 L32 40 Z"
+        fill="#FFFFFF" stroke="#1C1E21" stroke-width="3.5" stroke-linejoin="round"/>
+  <!-- seams -->
+  <path d="M88 60 L88 98" stroke="#D6453A" stroke-width="4" stroke-linecap="round"/>
+  <path d="M40 60 L40 98" stroke="#2A9D8F" stroke-width="4" stroke-linecap="round"/>
+</svg>

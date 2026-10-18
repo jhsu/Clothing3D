@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering::Relaxed;
 
 use clothes3d_core::mesh::GarmentMesh;
 use clothes3d_core::model::Vec2;
-use glam::{DMat3, DVec2, DVec3};
+use glam::{DMat3, DQuat, DVec2, DVec3};
 
 use crate::bending::{self, Bend};
 use crate::collider::Collider;
@@ -44,6 +44,11 @@ pub struct SimParams {
     /// Full-strength springs across a wide gap would snap the pieces
     /// together hard enough to tear through the body.
     pub seam_closing_time: f64,
+    /// Longest time (s) spent first moving pieces with open seams as solid
+    /// sheets towards the pieces they're sewn to, before seams close; 0
+    /// skips it. Closing then starts from pieces already facing each other,
+    /// instead of bending them into place from wherever they started.
+    pub align_time: f64,
     /// Penalty stiffness of collider and cloth-on-cloth contact (N/m).
     pub contact_stiffness: f64,
     /// Keep the cloth from passing through itself.
@@ -73,6 +78,7 @@ impl Default for SimParams {
             gravity: DVec3::new(0.0, -9.81, 0.0),
             stitch_stiffness: 2_000.0,
             seam_closing_time: 0.5,
+            align_time: 1.0,
             contact_stiffness: 10_000.0,
             self_collision: true,
             self_contact_radius: 0.003,
@@ -167,6 +173,14 @@ pub struct Cloth {
     /// Fraction of `stitch_gap` still allowed, falling from 1 to 0 while
     /// seams close.
     closing: f64,
+    /// Time left (s) to move pieces as solid sheets before seams close.
+    aligning: f64,
+    /// While aligning: how far each piece is held out from the colliders
+    /// (m), at least as far as it started (up to a limit) so layers stay
+    /// in order; and the total stitch gap a few steps back, with the step
+    /// count, to stop once pieces no longer come closer.
+    align_clearance: Vec<f64>,
+    align_progress: (f64, u32),
     /// Colliders each vertex could touch this sub-step: vertex `i`'s are
     /// `near[near_start[i]..near_start[i + 1]]`. Most of a body's shapes
     /// are far from any one vertex, so this saves testing them all.
@@ -227,6 +241,24 @@ const NEAR_MARGIN: f64 = 0.01;
 /// Gaps under this (m) are left to the springs, without closing seams.
 const CLOSED_GAP: f64 = 0.005;
 
+/// While aligning: the fraction of its best-fit motion a piece makes per
+/// step, how fast it may slide (m/s) and turn (rad/s), how far it's held
+/// out from colliders (m), and the motion per step (m) under which it's
+/// done.
+const ALIGN_GAIN: f64 = 0.2;
+const ALIGN_SPEED: f64 = 1.5;
+const ALIGN_TURN: f64 = std::f64::consts::PI;
+const ALIGN_CLEARANCE: f64 = 0.01;
+const ALIGN_DONE: f64 = 5e-4;
+/// A piece starting further out than this (m) may come in to it while
+/// aligning; nearer, it keeps its distance, as an outer layer must.
+const ALIGN_LAYER_LIMIT: f64 = 0.05;
+/// Aligning stops when the total stitch gap shrank by less than this
+/// fraction over [`ALIGN_WINDOW`] steps: pieces pressed against the form,
+/// or held apart by another seam, have gone as far as they will.
+const ALIGN_PROGRESS: f64 = 0.01;
+const ALIGN_WINDOW: u32 = 6;
+
 impl Cloth {
     /// Build from a meshed pattern, with one setup per pattern piece.
     pub fn new(garment: &GarmentMesh, setup: &[PieceSetup], params: SimParams) -> Self {
@@ -249,6 +281,9 @@ impl Cloth {
             pieces: Vec::new(),
             stitch_gap: Vec::new(),
             closing: 0.0,
+            aligning: 0.0,
+            align_clearance: Vec::new(),
+            align_progress: (f64::INFINITY, 0),
             near_start: Vec::new(),
             near: Vec::new(),
             edges: Vec::new(),
@@ -565,9 +600,20 @@ impl Cloth {
 
     /// Draw seams shut gradually from where the pieces are now, over
     /// [`SimParams::seam_closing_time`], with gravity held off meanwhile so
-    /// pieces don't fall away before they're sewn. Seams already closed
-    /// are left as they are.
+    /// pieces don't fall away before they're sewn; first, for up to
+    /// [`SimParams::align_time`], move the pieces with open seams as solid
+    /// sheets towards their partners. Seams already closed are left as
+    /// they are.
     pub fn close_seams(&mut self) {
+        let open = self.measure_gaps() > CLOSED_GAP;
+        self.aligning = if open { self.params.align_time.max(0.0) } else { 0.0 };
+        self.align_progress = (f64::INFINITY, 0);
+        self.align_clearance.clear();
+        self.closing = if open && self.params.seam_closing_time > 0.0 { 1.0 } else { 0.0 };
+    }
+
+    /// Record each stitch's gap as where closing starts from; the widest.
+    fn measure_gaps(&mut self) -> f64 {
         let mut widest = 0.0f64;
         for (i, inc) in self.incident.iter().enumerate() {
             for &(j, k) in &inc.stitched {
@@ -576,12 +622,131 @@ impl Cloth {
                 widest = widest.max(gap);
             }
         }
-        self.closing = if widest > CLOSED_GAP && self.params.seam_closing_time > 0.0 { 1.0 } else { 0.0 };
+        widest
     }
 
-    /// Whether seams are still being drawn shut.
+    /// Whether seams are still being drawn shut (or pieces brought
+    /// together first).
     pub fn closing_seams(&self) -> bool {
-        self.closing > 0.0
+        self.closing > 0.0 || self.aligning > 0.0
+    }
+
+    /// Whether pieces are still moving as solid sheets towards each other,
+    /// before their seams close.
+    pub fn aligning(&self) -> bool {
+        self.aligning > 0.0
+    }
+
+    /// One step of moving pieces as solid sheets: each piece with an open
+    /// stitch slides and turns some way towards the best rigid fit of its
+    /// stitches onto their partners (half way where the partner moves too),
+    /// then is pushed back out of any collider it entered. Pieces whose
+    /// stitches are all closed hold still, so one piece arranged anew comes
+    /// to an already sewn garment rather than dragging it along. Returns
+    /// whether every piece has all but stopped.
+    fn align_step(&mut self, dt: f64, colliders: &[Collider]) -> bool {
+        let mut piece_of = vec![u32::MAX; self.x.len()];
+        for (pi, r) in self.pieces.iter().enumerate() {
+            if let Some(r) = r {
+                piece_of[r.start as usize..r.end as usize].fill(pi as u32);
+            }
+        }
+        let mut moving = vec![false; self.pieces.len()];
+        for (i, inc) in self.incident.iter().enumerate() {
+            if inc.stitched.iter().any(|&(j, _)| (self.x[i] - self.x[j as usize]).length() > CLOSED_GAP) {
+                moving[piece_of[i] as usize] = true;
+            }
+        }
+        if self.align_clearance.is_empty() {
+            self.align_clearance = self
+                .pieces
+                .iter()
+                .map(|r| {
+                    let r = r.clone().unwrap_or(0..0);
+                    let start = (self.x[r.start as usize..r.end as usize].iter())
+                        .flat_map(|&p| colliders.iter().map(move |c| c.distance(p).0))
+                        .fold(f64::INFINITY, f64::min);
+                    start.clamp(ALIGN_CLEARANCE, ALIGN_LAYER_LIMIT.max(ALIGN_CLEARANCE))
+                })
+                .collect();
+        }
+        let mut furthest = 0.0f64;
+        let mut motions = Vec::new();
+        for (pi, r) in self.pieces.iter().enumerate() {
+            let Some(r) = r.clone().filter(|_| moving[pi]) else { continue };
+            // Where each stitched vertex should go.
+            let mut pulls = Vec::new();
+            for i in r.clone() {
+                for &(j, _) in &self.incident[i as usize].stitched {
+                    let share = if moving[piece_of[j as usize] as usize] { 0.5 } else { 1.0 };
+                    pulls.push((self.x[i as usize], (self.x[j as usize] - self.x[i as usize]) * share));
+                }
+            }
+            if pulls.is_empty() {
+                continue;
+            }
+            // Best rigid fit, linearized: a shift and a small turn about
+            // the stitches' middle, the turn solved through their inertia
+            // (eased, as a single straight seam has none about its line).
+            let n = pulls.len() as f64;
+            let center = pulls.iter().map(|p| p.0).sum::<DVec3>() / n;
+            let shift = pulls.iter().map(|p| p.1).sum::<DVec3>() / n;
+            let mut inertia = DMat3::ZERO;
+            let mut torque = DVec3::ZERO;
+            for &(p, d) in &pulls {
+                let arm = p - center;
+                inertia += DMat3::from_diagonal(DVec3::splat(arm.length_squared())) - DMat3::from_cols(arm * arm.x, arm * arm.y, arm * arm.z);
+                torque += arm.cross(d - shift);
+            }
+            let ease = 1e-3 * (inertia.x_axis.x + inertia.y_axis.y + inertia.z_axis.z) + 1e-12;
+            inertia += DMat3::from_diagonal(DVec3::splat(ease));
+            let mut turn = inertia.inverse() * torque * ALIGN_GAIN;
+            let mut shift = shift * ALIGN_GAIN;
+            shift = shift.clamp_length_max(ALIGN_SPEED * dt);
+            turn = turn.clamp_length_max(ALIGN_TURN * dt);
+            let reach = pulls.iter().map(|p| (p.0 - center).length()).fold(0.0, f64::max);
+            furthest = furthest.max(shift.length() + turn.length() * reach);
+            motions.push((pi, r, center, shift, turn));
+        }
+        for (pi, r, center, shift, turn) in motions {
+            let clearance = self.align_clearance[pi];
+            let q = DQuat::from_scaled_axis(turn);
+            let range = r.start as usize..r.end as usize;
+            for p in &mut self.x[range.clone()] {
+                *p = center + shift + q * (*p - center);
+            }
+            // Out of whatever it was moved into, deepest point first.
+            for _ in 0..4 {
+                let mut deepest = (0.0, DVec3::ZERO);
+                for &p in &self.x[range.clone()] {
+                    for c in colliders {
+                        let (d, normal) = c.distance(p);
+                        if clearance - d > deepest.0 {
+                            deepest = (clearance - d, normal);
+                        }
+                    }
+                }
+                if deepest.0 <= 0.0 {
+                    break;
+                }
+                for p in &mut self.x[range.clone()] {
+                    *p += deepest.1 * deepest.0;
+                }
+            }
+        }
+        self.v.fill(DVec3::ZERO);
+        self.v_prev.fill(DVec3::ZERO);
+        self.moved_since_detection = true;
+        let total: f64 = (self.incident.iter().enumerate())
+            .flat_map(|(i, inc)| inc.stitched.iter().map(move |&(j, _)| (i, j as usize)))
+            .map(|(i, j)| (self.x[i] - self.x[j]).length())
+            .sum();
+        // Compare against the total a window of steps back.
+        let (before, steps) = self.align_progress;
+        let window_done = before.is_infinite() || steps + 1 >= ALIGN_WINDOW;
+        let stalled = window_done && total > before * (1.0 - ALIGN_PROGRESS);
+        self.align_progress = if window_done { (total, 0) } else { (before, steps + 1) };
+        furthest < ALIGN_DONE || stalled
     }
 
     /// Gravity felt now: none while seams close.
@@ -639,6 +804,15 @@ impl Cloth {
 
     /// Advance by `params.dt`.
     pub fn step(&mut self, colliders: &[Collider]) -> StepStats {
+        if self.aligning > 0.0 {
+            let dt = self.params.dt;
+            let done = self.align_step(dt, colliders);
+            self.aligning = if done { 0.0 } else { (self.aligning - dt).max(0.0) };
+            if self.aligning == 0.0 && self.measure_gaps() <= CLOSED_GAP {
+                self.closing = 0.0;
+            }
+            return StepStats::default();
+        }
         let substeps = self.params.substeps.max(1);
         let h = self.params.dt / substeps as f64;
         let mut stats = StepStats::default();
@@ -1457,7 +1631,9 @@ mod tests {
             ..Default::default()
         };
         let gm = mesh_pattern(&pat, &MeshOptions { edge_length: 20.0 });
-        let mut c = Cloth::new(&gm, &[PieceSetup::default(); 2], SimParams::default());
+        // Closing alone, without bringing the panels together first.
+        let params = SimParams { align_time: 0.0, ..SimParams::default() };
+        let mut c = Cloth::new(&gm, &[PieceSetup::default(); 2], params);
         let gap = |c: &Cloth| {
             gm.stitches
                 .iter()
@@ -1494,6 +1670,82 @@ mod tests {
             c.step(&[]);
         }
         assert!(gap(&c) < 0.003, "seam gap {}", gap(&c));
+    }
+
+    #[test]
+    fn pieces_align_as_solid_sheets_before_closing() {
+        // Two panels in mid-air, the second turned half round and 300 mm
+        // off, sewn edge to edge.
+        let pat = Pattern {
+            pieces: vec![rect(0.0, 0.0, 200.0, 200.0), rect(500.0, 0.0, 200.0, 200.0)],
+            seams: vec![Seam {
+                a: EdgeSpan { piece: 0, start: OutlinePos::new(1, 0.0), end: OutlinePos::new(1, 1.0), forward: true },
+                b: EdgeSpan { piece: 1, start: OutlinePos::new(3, 1.0), end: OutlinePos::new(3, 0.0), forward: false },
+            }],
+            ..Default::default()
+        };
+        let gm = mesh_pattern(&pat, &MeshOptions { edge_length: 20.0 });
+        let mut c = Cloth::new(&gm, &[PieceSetup::default(); 2], SimParams::default());
+        let r = c.piece_vertices(1).unwrap();
+        let turn = DQuat::from_rotation_y(1.2);
+        let pivot = DVec3::new(0.6, 0.1, 0.0);
+        for i in r.start as usize..r.end as usize {
+            let p = c.positions()[i];
+            c.set_position(i, pivot + turn * (p - pivot) + DVec3::new(0.0, 0.0, 0.2));
+        }
+        let rest: Vec<f64> = (r.start as usize + 1..r.end as usize).map(|i| (c.positions()[i] - c.positions()[r.start as usize]).length()).collect();
+        let gap = |c: &Cloth| {
+            gm.stitches
+                .iter()
+                .map(|s| {
+                    let a = c.piece_vertices(s.a.piece).unwrap().start + s.a.vertex;
+                    let b = c.piece_vertices(s.b.piece).unwrap().start + s.b.vertex;
+                    (c.positions()[a as usize] - c.positions()[b as usize]).length()
+                })
+                .fold(0.0f64, f64::max)
+        };
+        let before = gap(&c);
+        c.close_seams();
+        assert!(c.aligning() && c.closing_seams());
+        let mut steps = 0;
+        while c.aligning() {
+            c.step(&[]);
+            steps += 1;
+        }
+        // Brought together within the second, without bending.
+        assert!(steps <= 60, "{steps} steps");
+        assert!(gap(&c) < 0.1 * before, "gap {} from {before}", gap(&c));
+        for (k, i) in (r.start as usize + 1..r.end as usize).enumerate() {
+            assert!(((c.positions()[i] - c.positions()[r.start as usize]).length() - rest[k]).abs() < 1e-9);
+        }
+        // Then whatever is left closes as usual.
+        while c.closing_seams() {
+            c.step(&[]);
+        }
+        assert!(gap(&c) < 0.02, "gap {}", gap(&c));
+        assert_finite(&c);
+    }
+
+    #[test]
+    fn aligning_keeps_pieces_out_of_colliders() {
+        // The same panels either side of a ball in the way.
+        let pat = Pattern {
+            pieces: vec![rect(0.0, 0.0, 200.0, 200.0), rect(500.0, 0.0, 200.0, 200.0)],
+            seams: vec![Seam {
+                a: EdgeSpan { piece: 0, start: OutlinePos::new(1, 0.0), end: OutlinePos::new(1, 1.0), forward: true },
+                b: EdgeSpan { piece: 1, start: OutlinePos::new(3, 1.0), end: OutlinePos::new(3, 0.0), forward: false },
+            }],
+            ..Default::default()
+        };
+        let gm = mesh_pattern(&pat, &MeshOptions { edge_length: 20.0 });
+        let mut c = Cloth::new(&gm, &[PieceSetup::default(); 2], SimParams::default());
+        let ball = [Collider::Sphere { center: DVec3::new(0.35, 0.1, 0.0), radius: 0.08 }];
+        c.close_seams();
+        while c.aligning() {
+            c.step(&ball);
+        }
+        let deepest = c.positions().iter().map(|&p| ball[0].distance(p).0).fold(f64::MAX, f64::min);
+        assert!(deepest > ALIGN_CLEARANCE - 1e-9, "{deepest}");
     }
 
     #[test]

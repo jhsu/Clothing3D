@@ -7,7 +7,7 @@ use serde::Deserialize;
 
 use crate::curves::HandleSide;
 use crate::model::{Isometry, Pattern, Piece, Point, PointKind, Vec2};
-use crate::sewing::{EdgeSpan, OutlinePos, Seam};
+use crate::sewing::{EdgeSpan, OutlinePos, Seam, sew_proportionally};
 use crate::units::Units;
 
 /// A length or coordinate: a number in the user's current units, or a string
@@ -395,6 +395,14 @@ pub struct AddSeam {
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct SewMany {
+    /// Edges of one side, taken end to end (any pieces).
+    pub a: Vec<SpanSpec>,
+    /// Edges of the other side, likewise.
+    pub b: Vec<SpanSpec>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
 pub struct SetSeamAllowance {
     pub piece: PieceRef,
     /// Allowance width; 0 for none. Omit it with `segments` to give those
@@ -439,6 +447,7 @@ pub enum Edit {
     StraightenSegment(SegmentOnly),
     SetSeamAllowance(SetSeamAllowance),
     AddSeam(AddSeam),
+    SewMany(SewMany),
     RemoveSeam(SeamOnly),
     FlipSeam(SeamOnly),
 }
@@ -814,6 +823,22 @@ impl Edit {
                 let mut out = Outcome { created: Some(("seam", pattern.seams.len() - 1)), ..Outcome::default() };
                 out.touched = if a.piece == b.piece { vec![a.piece] } else { vec![a.piece, b.piece] };
                 Ok(out)
+            }
+            Edit::SewMany(e) => {
+                let side = |specs: &[SpanSpec]| specs.iter().map(|s| span(pattern, s)).collect::<Result<Vec<_>, _>>();
+                let (a, b) = (side(&e.a)?, side(&e.b)?);
+                let seams = sew_proportionally(&pattern.pieces, &a, &b);
+                if seams.is_empty() {
+                    return Err("both sides need at least one edge with some length".into());
+                }
+                let first = pattern.seams.len();
+                let mut touched: Vec<usize> = a.iter().chain(&b).map(|s| s.piece).collect();
+                touched.sort_unstable();
+                touched.dedup();
+                pattern.seams.extend(seams);
+                let last = pattern.seams.len() - 1;
+                let notes = vec![format!("seams {first} to {last} created")];
+                Ok(Outcome { created: Some(("seam", first)), touched, notes })
             }
             Edit::RemoveSeam(e) => {
                 check_seam(pattern, e.seam)?;

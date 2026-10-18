@@ -206,6 +206,74 @@ pub fn point_at_fraction(pts: &[Vec2], f: f64) -> Vec2 {
     pts.last().copied().unwrap_or_default()
 }
 
+/// Breaks closer than this (mm) along either side are taken as one, so
+/// edges of equal length don't leave slivers of seam between them.
+const BREAK_MERGE: f64 = 0.5;
+
+impl EdgeSpan {
+    /// The part of the span from `d0` to `d1` mm along it (of `len` in all),
+    /// ends within [`BREAK_MERGE`] of the span's own kept exactly.
+    fn sub_span(&self, pieces: &[Piece], len: f64, d0: f64, d1: f64) -> Option<Self> {
+        let p = &pieces[self.piece];
+        let at = |d: f64| match d {
+            d if d <= BREAK_MERGE => Some(self.start),
+            d if d >= len - BREAK_MERGE => Some(self.end),
+            d => p.pos_at_distance(self.start, d, self.forward),
+        };
+        Some(Self { start: at(d0)?, end: at(d1)?, ..*self })
+    }
+}
+
+/// Sew spans `a`, taken end to end, to spans `b`, likewise (M:N sewing):
+/// each point of `a` meets the point the same fraction of the way along `b`,
+/// so a difference in length is shared out evenly. A seam runs between each
+/// pair of consecutive breaks between spans, on either side. Empty if either
+/// side has no length.
+pub fn sew_proportionally(pieces: &[Piece], a: &[EdgeSpan], b: &[EdgeSpan]) -> Vec<Seam> {
+    let sides = [a, b].map(|spans| {
+        let spans: Vec<(EdgeSpan, f64)> =
+            spans.iter().map(|s| (*s, s.length(pieces))).filter(|(_, l)| *l > 1e-9).collect();
+        let total: f64 = spans.iter().map(|s| s.1).sum();
+        (spans, total)
+    });
+    let longest = sides[0].1.max(sides[1].1);
+    if sides.iter().any(|(spans, total)| spans.is_empty() || *total <= 1e-9) {
+        return Vec::new();
+    }
+    // Where each side's spans meet, as fractions of its length; together.
+    let mut breaks: Vec<f64> = vec![0.0, 1.0];
+    for (spans, total) in &sides {
+        let mut run = 0.0;
+        for (_, len) in &spans[..spans.len() - 1] {
+            run += len;
+            breaks.push(run / total);
+        }
+    }
+    breaks.sort_by(f64::total_cmp);
+    breaks.dedup_by(|later, kept| (*later - *kept) * longest < BREAK_MERGE);
+    if let Some(last) = breaks.last_mut() {
+        *last = 1.0;
+    }
+
+    // The span holding the stretch between fractions `f0` and `f1` on a
+    // side, cut to just that stretch.
+    let cut = |(spans, total): &(Vec<(EdgeSpan, f64)>, f64), f0: f64, f1: f64| {
+        let mid = (f0 + f1) * 0.5 * total;
+        let mut start = 0.0;
+        for (k, (span, len)) in spans.iter().enumerate() {
+            if mid < start + len || k + 1 == spans.len() {
+                return span.sub_span(pieces, *len, f0 * total - start, f1 * total - start);
+            }
+            start += len;
+        }
+        None
+    };
+    breaks
+        .windows(2)
+        .filter_map(|w| Some(Seam { a: cut(&sides[0], w[0], w[1])?, b: cut(&sides[1], w[0], w[1])? }))
+        .collect()
+}
+
 // ------------------------------------------------------------------------
 // Pattern edits that keep seams attached to their outlines.
 
@@ -469,6 +537,71 @@ mod tests {
         }
         p.closed = true;
         p
+    }
+
+    /// Segment `seg` of piece `piece`, walked forward or backward.
+    fn edge(piece: usize, seg: usize, forward: bool) -> EdgeSpan {
+        let span = EdgeSpan { piece, start: OutlinePos::new(seg, 0.0), end: OutlinePos::new(seg, 1.0), forward: true };
+        if forward { span } else { span.reversed() }
+    }
+
+    fn lengths(pieces: &[Piece], seams: &[Seam]) -> Vec<(f64, f64)> {
+        seams.iter().map(|s| (s.a.length(pieces), s.b.length(pieces))).collect()
+    }
+
+    fn close(got: &[(f64, f64)], want: &[(f64, f64)]) -> bool {
+        got.len() == want.len() && got.iter().zip(want).all(|(g, w)| (g.0 - w.0).abs() < 1e-6 && (g.1 - w.1).abs() < 1e-6)
+    }
+
+    #[test]
+    fn one_edge_sews_to_several_in_proportion() {
+        // A 300 mm rectangle's bottom to two 100 mm squares' bottoms: each
+        // takes 150 mm of it, stretched 1.5 times.
+        let mut long = square(0.0);
+        long.points[1].pos.x = 300.0;
+        long.points[2].pos.x = 300.0;
+        let pieces = vec![long, square(400.0), square(600.0)];
+        let seams = sew_proportionally(&pieces, &[edge(0, 0, true)], &[edge(1, 0, true), edge(2, 0, true)]);
+        let got = lengths(&pieces, &seams);
+        assert!(close(&got, &[(150.0, 100.0), (150.0, 100.0)]), "{got:?}");
+        // In order and joined up: the first seam starts at A's start, the
+        // second picks up where it left off.
+        assert_eq!(seams[0].a.start, OutlinePos::new(0, 0.0));
+        assert_eq!(seams[0].a.end, seams[1].a.start);
+        assert_eq!(seams[1].a.end, OutlinePos::new(0, 1.0));
+        assert_eq!((seams[0].b.piece, seams[1].b.piece), (1, 2));
+    }
+
+    #[test]
+    fn breaks_on_both_sides_split_the_seams() {
+        // A: 100 then 200 mm; B: 150 and 150 mm. Breaks at 1/3 and 1/2.
+        let mut long = square(0.0);
+        long.points[2].pos.y = 200.0;
+        long.points[3].pos.y = 200.0;
+        let mut wide = square(300.0);
+        wide.points[1].pos.x = 450.0;
+        wide.points[2].pos.x = 450.0;
+        let pieces = vec![long, wide];
+        // Square bottom (100) then right side (200); wide bottom (150) and
+        // top walked backwards (150).
+        let a = [edge(0, 0, true), edge(0, 1, true)];
+        let b = [edge(1, 0, true), edge(1, 2, false)];
+        let seams = sew_proportionally(&pieces, &a, &b);
+        let got = lengths(&pieces, &seams);
+        assert!(close(&got, &[(100.0, 100.0), (50.0, 50.0), (150.0, 150.0)]), "{got:?}");
+        // Direction carries through: the last seam's B runs backwards.
+        assert!(!seams[2].b.forward && seams[2].b.end == OutlinePos::new(2, 0.0));
+    }
+
+    #[test]
+    fn matching_breaks_leave_no_slivers() {
+        let pieces = vec![square(0.0), square(200.0)];
+        let a = [edge(0, 0, true), edge(0, 1, true)];
+        let b = [edge(1, 2, false), edge(1, 1, false)];
+        let seams = sew_proportionally(&pieces, &a, &b);
+        assert!(close(&lengths(&pieces, &seams), &[(100.0, 100.0), (100.0, 100.0)]));
+        assert_eq!(seams[0].b, b[0]);
+        assert!(sew_proportionally(&pieces, &a, &[]).is_empty());
     }
 
     #[test]
