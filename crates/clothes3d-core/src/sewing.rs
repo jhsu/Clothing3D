@@ -101,7 +101,7 @@ impl Seam {
         [self.a, self.b]
     }
 
-    fn spans_mut(&mut self) -> [&mut EdgeSpan; 2] {
+    pub(crate) fn spans_mut(&mut self) -> [&mut EdgeSpan; 2] {
         [&mut self.a, &mut self.b]
     }
 }

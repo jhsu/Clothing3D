@@ -602,6 +602,29 @@ impl App {
         }
     }
 
+    /// After dragging point `r` on its own: if it's the end of an open line
+    /// and was dropped onto another open end (snapped to the same spot),
+    /// join the two, closing the line if both ends are its own.
+    fn join_dropped_end(&mut self, r: PointRef) {
+        let pieces = &self.pattern.pieces;
+        if !pieces[r.piece].is_open_end(r.point) {
+            return;
+        }
+        let at = pieces[r.piece].points[r.point].pos;
+        let target = pieces.iter().enumerate().find_map(|(pi, p)| {
+            (0..p.points.len())
+                .find(|&i| (pi, i) != (r.piece, r.point) && p.is_open_end(i) && (p.points[i].pos - at).length() < 1e-6)
+                .map(|i| (pi, i))
+        });
+        let Some(target) = target else { return };
+        let closing = target.0 == r.piece;
+        if let Some(joined) = self.pattern.join_ends((r.piece, r.point), target) {
+            self.clear_selection();
+            self.selected_piece = Some(joined);
+            self.status = if closing { "Piece closed" } else { "Lines joined" }.into();
+        }
+    }
+
     fn delete_selection(&mut self) {
         if !self.selected_seams.is_empty() {
             self.checkpoint();
@@ -1370,6 +1393,12 @@ impl App {
         {
             self.select_in_rect(proj, Rect::from_two_pos(start, end), additive);
         }
+        if response.drag_stopped()
+            && let Some(Drag::Points { grabbed, original }) = &self.dragging
+            && original.len() == 1
+        {
+            self.join_dropped_end(*grabbed);
+        }
         if response.drag_stopped() {
             self.dragging = None;
         }
@@ -1410,10 +1439,12 @@ impl App {
             return;
         }
         let Some(pos) = response.interact_pointer_pos() else { return };
+        let hit = self.pick_point(proj, pos);
 
-        // Clicking the first point of the piece being drawn closes it.
         if let Some(idx) = self.drawing {
             let piece = &self.pattern.pieces[idx];
+            let last = piece.points.len() - 1;
+            // Clicking the first point of the piece being drawn closes it.
             let first = proj.to_screen(piece.points[0].pos);
             if piece.points.len() >= 3 && first.distance(pos) <= PICK_PX {
                 self.checkpoint();
@@ -1421,6 +1452,38 @@ impl App {
                 self.status = "Piece closed".into();
                 return;
             }
+            match hit {
+                // A second click on the point just placed does nothing.
+                Some(r) if r == (PointRef { piece: idx, point: last }) => return,
+                // Clicking the end of another open line joins the two.
+                Some(r) if r.piece != idx && self.pattern.pieces[r.piece].is_open_end(r.point) => {
+                    self.checkpoint();
+                    self.drawing = None;
+                    // The existing line keeps its name.
+                    if let Some(joined) = self.pattern.join_ends((r.piece, r.point), (idx, last)) {
+                        self.clear_selection();
+                        self.selected_piece = Some(joined);
+                        self.status = "Lines joined".into();
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        } else if let Some(r) = hit
+            && self.pattern.pieces[r.piece].is_open_end(r.point)
+        {
+            // Clicking the end of an open line continues drawing from it.
+            self.checkpoint();
+            // Drawing adds points the mirror image can't follow.
+            self.pattern.unlink(r.piece);
+            if r.point == 0 {
+                self.pattern.reverse_open(r.piece);
+            }
+            self.drawing = Some(r.piece);
+            let last = self.pattern.pieces[r.piece].points.len() - 1;
+            self.select_point(PointRef { piece: r.piece, point: last }, false);
+            self.status = format!("Continuing {}", self.pattern.pieces[r.piece].name);
+            return;
         }
 
         let w = self.snap(proj, pos, None);
@@ -2617,11 +2680,12 @@ impl App {
             }
             Tool::Draw if self.drawing.is_some() => vec![
                 ("Click", "Place point"),
+                ("Click line end", "Join"),
                 ("0–9", "Type length"),
                 ("Enter", "Close piece"),
                 ("Esc", "Stop"),
             ],
-            Tool::Draw => vec![("Click", "Place first point")],
+            Tool::Draw => vec![("Click", "Place first point"), ("Click line end", "Continue line")],
             Tool::AddPoint => vec![("Click outline", "Insert point")],
             Tool::Curve => vec![
                 ("Drag edge", "Bend"),
