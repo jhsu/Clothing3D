@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
 
 use clothes3d_core::mesh::GarmentMesh;
-use clothes3d_core::model::Vec2;
+use clothes3d_core::model::{LineKind, Vec2};
 use glam::{DMat3, DQuat, DVec2, DVec3};
 
 use crate::bending::{self, Bend};
@@ -26,6 +26,11 @@ enum Guess {
 
 /// Halvings tried before a vertex update is given up.
 const LINE_SEARCH_STEPS: usize = 8;
+
+/// Extra stiffness of a pressed crease along a fold line, per metre of
+/// line, as a multiple of the fabric's bending rigidity (1/m). Per length
+/// rather than per triangle so it holds the same however fine the mesh.
+const CREASE: f64 = 5_000.0;
 
 /// Solver settings.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -341,6 +346,17 @@ impl Cloth {
                 cloth.membranes.push(m);
             }
 
+            // Rest angles of the edges along fold lines.
+            let mut folds: HashMap<(u32, u32), f64> = HashMap::new();
+            for line in &mesh.lines {
+                let LineKind::Fold { angle } = line.kind else { continue };
+                for w in line.vertices.windows(2) {
+                    // The pattern's front faces along the triangles'
+                    // normals; a positive angle folds away from them.
+                    folds.insert((w[0].min(w[1]), w[0].max(w[1])), (angle - 180.0).to_radians());
+                }
+            }
+
             // Pair the two triangles on each interior edge. A triangle
             // (a, b, c) holds the directed edges a→b, b→c, c→a.
             let mut edges: HashMap<(u32, u32), (u32, usize)> = HashMap::new();
@@ -363,8 +379,12 @@ impl Cloth {
                 // A fold along the warp bends the weft yarns, and vice versa.
                 let d = dir / len;
                 let rigidity = s.fabric.bend_weft * d.y * d.y + s.fabric.bend_warp * d.x * d.x;
-                let k = rigidity * bending::shape_factor(len, areas[ta], areas[tb]);
-                cloth.bends.push(Bend { v: [opp_a, opp_b, a, b].map(|i| base + i), k });
+                let mut k = rigidity * bending::shape_factor(len, areas[ta], areas[tb]);
+                let rest = folds.get(&(a, b)).copied();
+                if rest.is_some() {
+                    k += rigidity * CREASE * len;
+                }
+                cloth.bends.push(Bend { v: [opp_a, opp_b, a, b].map(|i| base + i), k, rest: rest.unwrap_or(0.0) });
             }
         }
 
@@ -1385,7 +1405,7 @@ fn stitch_terms(a: DVec3, b: DVec3, rest: f64, k: f64) -> (f64, DVec3, DMat3) {
 mod tests {
     use super::*;
     use clothes3d_core::mesh::{MeshOptions, mesh_pattern};
-    use clothes3d_core::model::{Pattern, Piece, Point};
+    use clothes3d_core::model::{InternalLine, Pattern, Piece, Point};
     use clothes3d_core::sewing::{EdgeSpan, OutlinePos, Seam};
 
     fn rect(x: f64, y: f64, w: f64, h: f64) -> Piece {
@@ -1413,6 +1433,67 @@ mod tests {
             let q = c.positions()[i];
             c.set_position(i, q + DVec3::Z * 0.001 * (q.x * 37.0).sin() * (q.y * 23.0).cos());
         }
+    }
+
+    fn folded_sheet(w: f64, h: f64, fold: [(f64, f64); 2], angle: f64) -> Pattern {
+        let mut p = rect(0.0, 0.0, w, h);
+        let points = fold.iter().map(|&(x, y)| Point::turn(Vec2::new(x, y))).collect();
+        p.internals.push(InternalLine { points, kind: LineKind::Fold { angle }, ..Default::default() });
+        Pattern { pieces: vec![p], ..Default::default() }
+    }
+
+    fn nearest_vertex(c: &Cloth, p: DVec3) -> usize {
+        (0..c.positions().len()).min_by(|&a, &b| (c.positions()[a] - p).length().total_cmp(&(c.positions()[b] - p).length())).unwrap()
+    }
+
+    /// Angle (degrees) at `f` between the directions to `a` and `b`.
+    fn angle_at(c: &Cloth, f: usize, a: usize, b: usize) -> f64 {
+        let x = c.positions();
+        let (u, v) = (x[a] - x[f], x[b] - x[f]);
+        (u.dot(v) / (u.length() * v.length())).acos().to_degrees()
+    }
+
+    #[test]
+    fn fold_lines_crease_to_their_angle() {
+        let params = SimParams { gravity: DVec3::ZERO, self_collision: false, ..SimParams::default() };
+        for angle in [90.0, 135.0, 220.0] {
+            let pat = folded_sheet(200.0, 100.0, [(100.0, 0.0), (100.0, 100.0)], angle);
+            let mut c = build(&pat, 10.0, PieceSetup::default(), params);
+            let [f, l, r] = [(0.1, 0.05), (0.0, 0.05), (0.2, 0.05)].map(|(x, y)| nearest_vertex(&c, DVec3::new(x, y, 0.0)));
+            for _ in 0..240 {
+                c.step(&[]);
+            }
+            assert_finite(&c);
+            // Seen from the side the fold opens to: 360° − angle beyond 180°.
+            let got = angle_at(&c, f, l, r);
+            let want = if angle > 180.0 { 360.0 - angle } else { angle };
+            assert!((got - want).abs() < 5.0, "{angle}° fold settled at {got}°");
+            // Folds below 180° bring the halves round to the front (+Z).
+            let x = c.positions();
+            let forward = (x[l].z + x[r].z) * 0.5 - x[f].z;
+            assert_eq!(forward > 0.0, angle < 180.0, "{angle}°: {forward}");
+        }
+    }
+
+    #[test]
+    fn creases_hold_a_flap_out_against_gravity() {
+        // A 100 mm flap below a 90° fold, the sheet above it held flat.
+        let pat = folded_sheet(200.0, 200.0, [(0.0, 100.0), (200.0, 100.0)], 90.0);
+        let mut c = build(&pat, 10.0, PieceSetup::default(), SimParams { self_collision: false, ..SimParams::default() });
+        for i in 0..c.positions().len() {
+            if c.positions()[i].y > 0.0999 {
+                c.pin(i, Some(c.positions()[i]));
+            }
+        }
+        let [f, top, tip] = [(0.1, 0.1), (0.1, 0.2), (0.1, 0.0)].map(|(x, y)| nearest_vertex(&c, DVec3::new(x, y, 0.0)));
+        for _ in 0..300 {
+            c.step(&[]);
+        }
+        assert_finite(&c);
+        let got = angle_at(&c, f, top, tip);
+        let tip = c.positions()[tip];
+        assert!(got < 120.0, "flap sagged to {got}°");
+        assert!(tip.z > 0.05);
     }
 
     #[test]

@@ -412,6 +412,7 @@ pub struct App {
     sim_settings: SimSettings,
     show_strain: bool,
     show_seam_lines: bool,
+    show_internal_lines: bool,
     /// In-progress drag in a drape viewport.
     drape_drag: Option<drape_view::DrapeDrag>,
     /// Drape viewports show arrangement points to click.
@@ -460,6 +461,7 @@ impl Default for App {
             sim_settings: SimSettings::default(),
             show_strain: true,
             show_seam_lines: true,
+            show_internal_lines: true,
             drape_drag: None,
             arranging: false,
         }

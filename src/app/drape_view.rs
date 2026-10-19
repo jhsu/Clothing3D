@@ -22,6 +22,10 @@ const SEAM_LIFT: f32 = 0.0015;
 /// Width of the lines across a seam still open (m), and how many are drawn
 /// along each seam at most.
 const GAP_WIDTH: f32 = 0.002;
+/// Width of internal lines and drill hole marks on the cloth (m).
+const LINE_WIDTH: f32 = 0.0015;
+/// Drill hole marks' arm length (m).
+const HOLE_SIZE: f32 = 0.004;
 const GAP_LINES: usize = 12;
 /// Camera directions offered as buttons: name and yaw.
 const VIEWS: [(&str, f32); 3] = [("Front", 0.0), ("Side", std::f32::consts::FRAC_PI_2), ("Back", std::f32::consts::PI)];
@@ -359,7 +363,8 @@ impl App {
     }
 
     /// The garment's triangles, colored by strain or plain, with the
-    /// selected piece tinted, and its seams as ribbons facing the camera.
+    /// selected piece tinted, and its seams, internal lines and drill holes
+    /// as ribbons facing the camera.
     fn drape_scene(&self, frame: &DrapeFrame, cam: &OrbitCamera) -> Scene {
         let n = frame.positions.len();
         let mut normals = vec![Vec3::ZERO; n];
@@ -381,9 +386,34 @@ impl App {
         }
         scene.indices.extend(frame.triangles.iter().flatten());
 
+        let eye = cam.eye();
+        let at = |v: u32| frame.positions[v as usize];
+        if self.show_internal_lines {
+            for line in &frame.lines {
+                let selected = self.selected_line == Some((line.piece, line.line));
+                let color = if selected { theme::ACCENT } else { theme::INK };
+                let pts: Vec<Vec3> = line.vertices.iter().map(|&v| at(v)).collect();
+                // Dashes as in the 2D view, in metres along the cloth.
+                let (dash, gap, color) = match line.kind {
+                    LineKind::Mark => (0.008, 0.004, if selected { color } else { color.gamma_multiply(0.55) }),
+                    LineKind::Stitch => (0.004, 0.003, color),
+                    LineKind::Fold { .. } | LineKind::LengthenShorten => (f32::INFINITY, 0.0, color),
+                };
+                for (p, q) in dashes(&pts, dash, gap) {
+                    ribbon(&mut scene, eye, p, q, LINE_WIDTH, color);
+                }
+            }
+            let up = Vec3::Y;
+            for &(piece, h, v) in &frame.drill_holes {
+                let color = if self.selected_hole == Some((piece, h)) { theme::ACCENT } else { theme::INK };
+                let p = at(v);
+                let right = up.cross(eye - p).normalize_or_zero() * HOLE_SIZE;
+                let over = (eye - p).cross(right).normalize_or_zero() * HOLE_SIZE;
+                ribbon(&mut scene, eye, p - right, p + right, LINE_WIDTH, color);
+                ribbon(&mut scene, eye, p - over, p + over, LINE_WIDTH, color);
+            }
+        }
         if self.show_seam_lines {
-            let eye = cam.eye();
-            let at = |v: u32| frame.positions[v as usize];
             for &(seam, a, b) in &frame.seam_edges {
                 ribbon(&mut scene, eye, at(a), at(b), SEAM_WIDTH, theme::seam(seam));
             }
@@ -671,6 +701,7 @@ impl App {
         widgets::section_header(ui, "DRAPE", None);
         widgets::checkbox(ui, &mut self.show_strain, "Strain map");
         widgets::checkbox(ui, &mut self.show_seam_lines, "Seam lines");
+        widgets::checkbox(ui, &mut self.show_internal_lines, "Internal lines");
         ui.horizontal(|ui| {
             if ui.button("Reset").on_hover_text("Put the pieces back where they start out, seams open, ready to simulate").clicked() {
                 self.reset_drape();
@@ -720,6 +751,29 @@ impl App {
 
 /// A flat strip from `p` to `q` facing `eye`, nudged towards it so the
 /// cloth doesn't hide it.
+/// The stretches of polyline `pts` drawn as dashes `dash` long with `gap`
+/// between them, measured along it; an infinite dash draws it whole.
+fn dashes(pts: &[Vec3], dash: f32, gap: f32) -> Vec<(Vec3, Vec3)> {
+    let mut out = Vec::new();
+    // Distance along the current dash-and-gap period.
+    let mut phase = 0.0;
+    for w in pts.windows(2) {
+        let (p, q) = (w[0], w[1]);
+        let len = (q - p).length();
+        let mut s = 0.0;
+        while s < len {
+            let (on, left) = if phase < dash { (true, dash - phase) } else { (false, dash + gap - phase) };
+            let step = left.min(len - s);
+            if on {
+                out.push((p.lerp(q, s / len), p.lerp(q, (s + step) / len)));
+            }
+            s += step;
+            phase = (phase + step) % (dash + gap);
+        }
+    }
+    out
+}
+
 fn ribbon(scene: &mut Scene, eye: Vec3, p: Vec3, q: Vec3, width: f32, color: Color32) {
     let to_eye = (eye - (p + q) * 0.5).normalize();
     let side = (q - p).cross(to_eye).normalize_or_zero() * (width * 0.5);
@@ -880,5 +934,15 @@ mod tests {
         app.arrange_on(0, "back");
         let a = app.pattern.pieces[0].arrangement.clone().unwrap();
         assert_eq!((a.point.as_str(), a.rotation, a.flipped, a.offset), ("back", 30.0, true, Vec2::default()));
+    }
+
+    #[test]
+    fn dashes_run_on_across_corners() {
+        let pts = [Vec3::ZERO, Vec3::X * 0.005, Vec3::new(0.005, 0.005, 0.0)];
+        let d = dashes(&pts, 0.003, 0.001);
+        // On 0–3, off 3–4, on 4–5 | 5–7, off 7–8, on 8–10 (mm).
+        let lens: Vec<f32> = d.iter().map(|(p, q)| ((q - p).length() * 1e4).round()).collect();
+        assert_eq!(lens, [30.0, 10.0, 20.0, 20.0]);
+        assert_eq!(dashes(&pts, f32::INFINITY, 0.0).len(), 2);
     }
 }

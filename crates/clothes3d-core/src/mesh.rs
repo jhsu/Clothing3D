@@ -11,13 +11,17 @@
 //! the ease evenly), and the rest is filled at the target spacing. The
 //! interior is then a constrained Delaunay refinement that never splits the
 //! outline, so stitched vertices stay on the outline where seams put them.
+//!
+//! Internal lines are built into the mesh as chains of triangle edges, so a
+//! fold can crease exactly along one, and drill holes become vertices. Line
+//! ends on the outline get outline vertices of their own.
 
 use std::collections::HashMap;
 
 use spade::handles::FixedVertexHandle;
 use spade::{AngleLimit, ConstrainedDelaunayTriangulation, Point2, RefinementParameters, Triangulation};
 
-use crate::model::{Pattern, Piece, PointKind, Polycurve, Vec2};
+use crate::model::{InternalLine, LineKind, Pattern, Piece, PointKind, Polycurve, Vec2};
 use crate::sewing::{EdgeSpan, OutlinePos, SPAN_SAMPLES};
 
 /// Default target edge length (mm), CLO's default particle distance.
@@ -61,6 +65,24 @@ pub struct PieceMesh {
     /// Where each outline vertex sits on the piece outline; its length is
     /// the number of outline vertices.
     pub boundary: Vec<OutlinePos>,
+    /// The piece's internal lines as chains of mesh vertices joined by
+    /// triangle edges. A line broken where it leaves the piece gives one
+    /// chain per stretch inside it; a closed line's chain ends at its start.
+    pub lines: Vec<MeshLine>,
+    /// The vertex at each of the piece's drill holes, `None` for holes
+    /// outside it or on its outline.
+    pub drill_holes: Vec<Option<u32>>,
+}
+
+/// One stretch of an internal line through a piece's mesh.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeshLine {
+    /// Index of the line on its piece.
+    pub line: usize,
+    pub kind: LineKind,
+    /// Vertices along the line, in its direction; consecutive ones share a
+    /// triangle edge.
+    pub vertices: Vec<u32>,
 }
 
 impl PieceMesh {
@@ -116,6 +138,14 @@ pub fn mesh_pattern(pattern: &Pattern, opts: &MeshOptions) -> GarmentMesh {
             if p.kind == PointKind::Turn || p.has_handles() {
                 let s = arcs[pi].as_ref().unwrap().arc(piece.point_pos(i));
                 required[pi].push(Sample { s, rank: Rank::Corner, slots: Vec::new() });
+            }
+        }
+        for line in piece.internals.iter().filter(|l| !l.closed && l.points.len() >= 2) {
+            for i in [0, line.points.len() - 1] {
+                if let Some(pos) = piece.outline_pos_at(line.points[i].pos) {
+                    let s = arcs[pi].as_ref().unwrap().arc(pos);
+                    required[pi].push(Sample { s, rank: Rank::LineEnd, slots: Vec::new() });
+                }
             }
         }
     }
@@ -176,6 +206,7 @@ pub fn mesh_pattern(pattern: &Pattern, opts: &MeshOptions) -> GarmentMesh {
 enum Rank {
     Fill,
     Seam,
+    LineEnd,
     SeamEnd,
     Corner,
 }
@@ -278,6 +309,63 @@ fn triangulate_piece(
         }
     }
 
+    // Holes go in before lines, so a line through one runs through its vertex.
+    let tol = h * NEAR_OUTLINE;
+    let usable = |p: Vec2| point_in_polygon(&outline, p) && distance_to_polygon(&outline, p) > tol;
+    let hole_handles: Vec<Option<FixedVertexHandle>> = piece
+        .drill_holes
+        .iter()
+        .map(|&p| if usable(p) { cdt.insert(Point2::new(p.x, p.y)).ok() } else { None })
+        .collect();
+    let mut chains: Vec<(usize, Vec<FixedVertexHandle>)> = Vec::new();
+    for (li, line) in piece.internals.iter().enumerate() {
+        if line.points.len() < 2 {
+            continue;
+        }
+        let pts = line_samples(line, h);
+        let last = pts.len() - 1;
+        let at: Vec<Option<FixedVertexHandle>> = pts
+            .iter()
+            .enumerate()
+            .map(|(j, &p)| {
+                if !line.closed && (j == 0 || j == last) && piece.outline_pos_at(p).is_some() {
+                    // Its own outline vertex, which `mesh_pattern` asked for.
+                    let (i, d) = nearest(&outline, p)?;
+                    (d < h * MERGE_FRACTION + 1e-9).then_some(handles[i])
+                } else if usable(p) {
+                    cdt.insert(Point2::new(p.x, p.y)).ok()
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut chain: Vec<FixedVertexHandle> = Vec::new();
+        let pairs = if line.closed { pts.len() } else { last };
+        for j in 0..pairs {
+            let (a, b) = (at[j], at[(j + 1) % pts.len()]);
+            let joined = match (a, b) {
+                (Some(a), Some(b)) if a != b && !crosses_outline(&outline, &handles, &cdt, a, b) => {
+                    cdt.add_constraint_and_split(a, b, |p| p);
+                    true
+                }
+                _ => false,
+            };
+            if joined {
+                if chain.is_empty() {
+                    chain.push(a.unwrap());
+                }
+                chain.push(b.unwrap());
+            } else if chain.len() >= 2 {
+                chains.push((li, std::mem::take(&mut chain)));
+            } else {
+                chain.clear();
+            }
+        }
+        if chain.len() >= 2 {
+            chains.push((li, chain));
+        }
+    }
+
     // Equilateral triangles with edge `h`; a little over that so refined
     // triangles average about `h` per edge.
     let max_area = 3f64.sqrt() / 4.0 * h * h * 1.4;
@@ -285,24 +373,33 @@ fn triangulate_piece(
     if area < 1e-9 {
         return Err(MeshError::Invalid);
     }
+    // Spade tells inside from outside by how many constraints a face is
+    // behind, which would cut a closed line's inside out of the piece; with
+    // closed lines, everything is refined and sorted out below.
+    let loops = piece.internals.iter().any(|l| l.closed);
     let budget = (area / max_area * 8.0) as usize + 4 * nb + 64;
-    let result = cdt.refine(
+    let budget = if loops { budget * 2 } else { budget };
+    cdt.refine(
         RefinementParameters::new()
-            .exclude_outer_faces(true)
+            .exclude_outer_faces(!loops)
             .keep_constraint_edges()
             .with_angle_limit(AngleLimit::from_deg(MIN_ANGLE_DEG))
             .with_max_allowed_area(max_area)
             .with_min_required_area(max_area * 0.05)
             .with_max_additional_vertices(budget),
     );
-    let excluded: std::collections::HashSet<_> = result.excluded_faces.into_iter().collect();
 
-    let mut vertices = outline;
+    let mut vertices = outline.clone();
     let mut index: HashMap<FixedVertexHandle, u32> =
         handles.iter().enumerate().map(|(i, &h)| (h, i as u32)).collect();
     let mut triangles = Vec::new();
     for face in cdt.inner_faces() {
-        if excluded.contains(&face.fix()) {
+        let corners = face.vertices().map(|v| v.position());
+        let centroid = Vec2::new(
+            (corners[0].x + corners[1].x + corners[2].x) / 3.0,
+            (corners[0].y + corners[1].y + corners[2].y) / 3.0,
+        );
+        if !point_in_polygon(&outline, centroid) {
             continue;
         }
         let tri = face.vertices().map(|v| {
@@ -315,7 +412,156 @@ fn triangulate_piece(
         let pts = tri.map(|i| vertices[i as usize]);
         triangles.push(if tri_area(pts) < 0.0 { [tri[0], tri[2], tri[1]] } else { tri });
     }
-    Ok(PieceMesh { vertices, triangles, boundary })
+
+    let lines = chains
+        .into_iter()
+        .filter_map(|(li, chain)| {
+            let walked = walk_constraints(&cdt, &chain)?;
+            let vertices = walked.iter().map(|v| index.get(v).copied()).collect::<Option<Vec<u32>>>()?;
+            Some(MeshLine { line: li, kind: piece.internals[li].kind, vertices })
+        })
+        .collect();
+    let drill_holes = hole_handles.iter().map(|h| h.and_then(|h| index.get(&h).copied())).collect();
+    Ok(PieceMesh { vertices, triangles, boundary, lines, drill_holes })
+}
+
+/// Line samples closer to the outline than this fraction of the edge
+/// length are left out, so no sliver triangles form between the two.
+const NEAR_OUTLINE: f64 = 0.05;
+
+/// Points along `line` about `h` apart, keeping its points. A closed line's
+/// samples don't repeat the first at the end.
+fn line_samples(line: &InternalLine, h: f64) -> Vec<Vec2> {
+    let mut out = vec![line.points[0].pos];
+    for seg in 0..line.segment_count() {
+        let fine = line.flatten_segment(seg);
+        let mut cum = vec![0.0];
+        for w in fine.windows(2) {
+            cum.push(cum.last().unwrap() + (w[1] - w[0]).length());
+        }
+        let len = *cum.last().unwrap();
+        let n = ((len / h).round() as usize).max(1);
+        for k in 1..n {
+            let target = len * k as f64 / n as f64;
+            let i = cum.partition_point(|&c| c < target).clamp(1, fine.len() - 1);
+            let f = if cum[i] > cum[i - 1] { (target - cum[i - 1]) / (cum[i] - cum[i - 1]) } else { 0.0 };
+            out.push(fine[i - 1] + (fine[i] - fine[i - 1]) * f);
+        }
+        out.push(*fine.last().unwrap());
+    }
+    if line.closed {
+        out.pop();
+    }
+    out
+}
+
+/// Whether the straight edge `a`–`b` would cross or touch the outline
+/// anywhere but at its own end vertices.
+fn crosses_outline(
+    outline: &[Vec2],
+    handles: &[FixedVertexHandle],
+    cdt: &ConstrainedDelaunayTriangulation<Point2<f64>>,
+    a: FixedVertexHandle,
+    b: FixedVertexHandle,
+) -> bool {
+    let pos = |v: FixedVertexHandle| {
+        let p = cdt.vertex(v).position();
+        Vec2::new(p.x, p.y)
+    };
+    let (p, q) = (pos(a), pos(b));
+    let n = outline.len();
+    (0..n).any(|i| {
+        let j = (i + 1) % n;
+        let shared = [handles[i], handles[j]].iter().any(|&h| h == a || h == b);
+        !shared && segments_touch(p, q, outline[i], outline[j])
+    })
+}
+
+/// Follow constraint edges from each chain vertex to the next, through any
+/// vertices other lines or holes split the edge at.
+fn walk_constraints(
+    cdt: &ConstrainedDelaunayTriangulation<Point2<f64>>,
+    chain: &[FixedVertexHandle],
+) -> Option<Vec<FixedVertexHandle>> {
+    let pos = |v: FixedVertexHandle| {
+        let p = cdt.vertex(v).position();
+        Vec2::new(p.x, p.y)
+    };
+    let mut out = vec![chain[0]];
+    for w in chain.windows(2) {
+        let (mut at, to) = (w[0], w[1]);
+        let mut steps = 0;
+        while at != to {
+            let dir = pos(to) - pos(at);
+            // Of the constraint edges out of `at`, the one heading most
+            // directly for `to`.
+            let next = cdt
+                .vertex(at)
+                .out_edges()
+                .filter(|e| e.is_constraint_edge())
+                .map(|e| e.to().fix())
+                .max_by(|&x, &y| {
+                    let cos = |v| {
+                        let d: Vec2 = pos(v) - pos(at);
+                        d.dot(dir) / (d.length() * dir.length()).max(1e-300)
+                    };
+                    cos(x).total_cmp(&cos(y))
+                })?;
+            at = next;
+            out.push(at);
+            steps += 1;
+            if steps > 10_000 {
+                return None;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Whether segments `p`–`q` and `a`–`b` intersect, touching included.
+fn segments_touch(p: Vec2, q: Vec2, a: Vec2, b: Vec2) -> bool {
+    let cross = |o: Vec2, u: Vec2, v: Vec2| (u.x - o.x) * (v.y - o.y) - (u.y - o.y) * (v.x - o.x);
+    let (d1, d2) = (cross(a, b, p), cross(a, b, q));
+    let (d3, d4) = (cross(p, q, a), cross(p, q, b));
+    let within = |o: Vec2, u: Vec2, v: Vec2| {
+        v.x >= o.x.min(u.x) && v.x <= o.x.max(u.x) && v.y >= o.y.min(u.y) && v.y <= o.y.max(u.y)
+    };
+    if ((d1 > 0.0) != (d2 > 0.0)) && ((d3 > 0.0) != (d4 > 0.0)) && d1 != 0.0 && d2 != 0.0 && d3 != 0.0 && d4 != 0.0 {
+        return true;
+    }
+    (d1 == 0.0 && within(a, b, p))
+        || (d2 == 0.0 && within(a, b, q))
+        || (d3 == 0.0 && within(p, q, a))
+        || (d4 == 0.0 && within(p, q, b))
+}
+
+/// The polygon vertex nearest `p`, and its distance.
+fn nearest(poly: &[Vec2], p: Vec2) -> Option<(usize, f64)> {
+    poly.iter().map(|&v| (v - p).length()).enumerate().min_by(|a, b| a.1.total_cmp(&b.1))
+}
+
+fn point_in_polygon(poly: &[Vec2], p: Vec2) -> bool {
+    let n = poly.len();
+    let mut inside = false;
+    for i in 0..n {
+        let (a, b) = (poly[i], poly[(i + 1) % n]);
+        if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x) {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+fn distance_to_polygon(poly: &[Vec2], p: Vec2) -> f64 {
+    let n = poly.len();
+    (0..n)
+        .map(|i| {
+            let (a, b) = (poly[i], poly[(i + 1) % n]);
+            let ab = b - a;
+            let t = if ab.dot(ab) > 0.0 { ((p - a).dot(ab) / ab.dot(ab)).clamp(0.0, 1.0) } else { 0.0 };
+            (a + ab * t - p).length()
+        })
+        .fold(f64::INFINITY, f64::min)
 }
 
 /// Signed area of a triangle, positive when counter-clockwise.
@@ -566,6 +812,104 @@ mod tests {
         assert_eq!(gm.pieces[1], Err(MeshError::Invalid));
         assert!(gm.pieces[2].is_ok());
         assert!(gm.stitches.is_empty());
+    }
+
+    fn with_line(piece: &mut Piece, pts: &[(f64, f64)], closed: bool, kind: LineKind) {
+        let points = pts.iter().map(|&(x, y)| Point::turn(Vec2::new(x, y))).collect();
+        piece.internals.push(InternalLine { points, closed, kind, ..Default::default() });
+    }
+
+    /// Consecutive chain vertices share a triangle edge.
+    fn assert_on_edges(m: &PieceMesh, chain: &[u32]) {
+        let e = edges(m);
+        for w in chain.windows(2) {
+            assert!(e.binary_search(&(w[0].min(w[1]), w[0].max(w[1]))).is_ok(), "{w:?} is not an edge");
+        }
+    }
+
+    #[test]
+    fn lines_run_along_triangle_edges() {
+        let mut p = rect("front", 0.0, 200.0, 300.0);
+        // A fold from edge to edge, off the sample grid.
+        with_line(&mut p, &[(0.0, 123.0), (200.0, 123.0)], false, LineKind::DEFAULT_FOLD);
+        // A free dart leg inside.
+        with_line(&mut p, &[(50.0, 200.0), (80.0, 280.0)], false, LineKind::Stitch);
+        let pat = Pattern { pieces: vec![p], ..Default::default() };
+        let gm = mesh_pattern(&pat, &opts(15.0));
+        let m = gm.pieces[0].as_ref().unwrap();
+        assert_valid(m, 60_000.0);
+        assert_eq!(m.lines.len(), 2);
+        let fold = &m.lines[0];
+        assert_eq!((fold.line, fold.kind), (0, LineKind::DEFAULT_FOLD));
+        assert_on_edges(m, &fold.vertices);
+        for &v in &fold.vertices {
+            assert!((m.vertices[v as usize].y - 123.0).abs() < 1e-9);
+        }
+        // Both ends are outline vertices, exactly where the line ends.
+        let nb = m.boundary.len() as u32;
+        let (first, last) = (fold.vertices[0], *fold.vertices.last().unwrap());
+        assert!(first < nb && last < nb);
+        assert!((m.vertices[first as usize] - Vec2::new(0.0, 123.0)).length() < 1e-9);
+        assert!((m.vertices[last as usize] - Vec2::new(200.0, 123.0)).length() < 1e-9);
+        assert!(fold.vertices.len() >= 200 / 15);
+        let leg = &m.lines[1];
+        assert_on_edges(m, &leg.vertices);
+        assert_eq!(m.vertices[leg.vertices[0] as usize], Vec2::new(50.0, 200.0));
+    }
+
+    #[test]
+    fn closed_lines_keep_their_inside() {
+        let mut p = rect("front", 0.0, 200.0, 200.0);
+        with_line(&mut p, &[(50.0, 50.0), (150.0, 50.0), (150.0, 120.0), (50.0, 120.0)], true, LineKind::Stitch);
+        let pat = Pattern { pieces: vec![p], ..Default::default() };
+        let m = mesh_pattern(&pat, &opts(10.0)).pieces.remove(0).unwrap();
+        assert_valid(&m, 40_000.0);
+        let pocket = &m.lines[0].vertices;
+        assert_eq!(pocket.first(), pocket.last());
+        assert_on_edges(&m, pocket);
+        assert!(pocket.len() > 30);
+    }
+
+    #[test]
+    fn crossing_lines_share_a_vertex() {
+        let mut p = rect("front", 0.0, 200.0, 200.0);
+        with_line(&mut p, &[(20.0, 100.0), (180.0, 100.0)], false, LineKind::Mark);
+        with_line(&mut p, &[(100.0, 20.0), (100.0, 180.0)], false, LineKind::Mark);
+        let pat = Pattern { pieces: vec![p], ..Default::default() };
+        let m = mesh_pattern(&pat, &opts(13.0)).pieces.remove(0).unwrap();
+        assert_valid(&m, 40_000.0);
+        let [a, b] = [&m.lines[0].vertices, &m.lines[1].vertices];
+        assert_on_edges(&m, a);
+        assert_on_edges(&m, b);
+        let shared: Vec<_> = a.iter().filter(|v| b.contains(v)).collect();
+        assert_eq!(shared.len(), 1);
+        assert!((m.vertices[*shared[0] as usize] - Vec2::new(100.0, 100.0)).length() < 1e-6);
+    }
+
+    #[test]
+    fn lines_leaving_the_piece_keep_the_inside_stretch() {
+        let mut l = Piece::new("L");
+        for (x, y) in [(0.0, 0.0), (200.0, 0.0), (200.0, 100.0), (100.0, 100.0), (100.0, 200.0), (0.0, 200.0)] {
+            l.points.push(Point::turn(Vec2::new(x, y)));
+        }
+        l.closed = true;
+        // Starts outside the piece, crosses the notch of the L.
+        with_line(&mut l, &[(-50.0, 50.0), (150.0, 150.0)], false, LineKind::Mark);
+        l.drill_holes = vec![Vec2::new(50.0, 150.0), Vec2::new(150.0, 150.0)];
+        let pat = Pattern { pieces: vec![l], ..Default::default() };
+        let m = mesh_pattern(&pat, &opts(10.0)).pieces.remove(0).unwrap();
+        assert_valid(&m, 30_000.0);
+        assert!(!m.lines.is_empty());
+        for line in &m.lines {
+            assert_on_edges(&m, &line.vertices);
+            for &v in &line.vertices {
+                let p = m.vertices[v as usize];
+                assert!(p.x >= 0.0 && !(p.x > 100.0 && p.y > 100.0), "{p:?} outside");
+            }
+        }
+        assert_eq!(m.drill_holes.len(), 2);
+        assert_eq!(m.vertices[m.drill_holes[0].unwrap() as usize], Vec2::new(50.0, 150.0));
+        assert_eq!(m.drill_holes[1], None);
     }
 
     #[test]

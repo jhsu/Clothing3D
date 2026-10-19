@@ -14,7 +14,7 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use clothes3d_core::mesh::{GarmentMesh, MeshOptions, PieceMesh, mesh_pattern};
-use clothes3d_core::model::{Pattern, Piece, Polycurve, Vec2};
+use clothes3d_core::model::{LineKind, Pattern, Piece, Polycurve, Vec2};
 use clothes3d_sim::glam::{DVec3, Vec3};
 use clothes3d_sim::{Cloth, Collider, Fabric, PieceSetup, SimParams, rayon};
 use eframe::egui;
@@ -125,6 +125,11 @@ pub struct DrapeFrame {
     pub seam_edges: Vec<(usize, u32, u32)>,
     /// Seams whose sides are still apart, and how they'd close.
     pub seam_gaps: Vec<SeamGap>,
+    /// Internal lines on the cloth, one entry per stretch of a line inside
+    /// its piece.
+    pub lines: Vec<FrameLine>,
+    /// Drill holes: `(piece, hole, vertex)`.
+    pub drill_holes: Vec<(usize, usize, u32)>,
     /// Simulated time since the last change (s).
     pub sim_time: f64,
     /// When the garment stopped moving, in simulated time.
@@ -138,6 +143,16 @@ pub struct DrapeFrame {
     pub step_ms: f64,
     /// Pieces that couldn't be meshed (open or self-intersecting).
     pub unmeshed: usize,
+}
+
+/// An internal line's vertices on the cloth.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrameLine {
+    pub piece: usize,
+    /// Index of the line on its piece.
+    pub line: usize,
+    pub kind: LineKind,
+    pub vertices: Vec<u32>,
 }
 
 /// A seam whose pieces are still apart: its stitches, and what looks
@@ -369,12 +384,26 @@ fn moved_by(old: &Piece, new: &Piece) -> Option<Vec2> {
         _ => Vec2::default(),
     };
     let mut moved = old.clone();
-    for (p, q) in moved.points.iter_mut().zip(&new.points) {
-        // Dragging adds up offsets, so allow for rounding.
-        if (p.pos + shift - q.pos).length() > 1e-6 {
+    if moved.internals.len() != new.internals.len() || moved.drill_holes.len() != new.drill_holes.len() {
+        return None;
+    }
+    // Dragging adds up offsets, so allow for rounding.
+    let follow = |p: &mut Vec2, q: Vec2| {
+        let close = (*p + shift - q).length() <= 1e-6;
+        *p = q;
+        close
+    };
+    let lines = moved.internals.iter_mut().zip(&new.internals).filter(|(a, b)| a.points.len() == b.points.len());
+    let line_points = lines.flat_map(|(a, b)| a.points.iter_mut().zip(&b.points));
+    for (p, q) in moved.points.iter_mut().zip(&new.points).chain(line_points) {
+        if !follow(&mut p.pos, q.pos) {
             return None;
         }
-        p.pos = q.pos;
+    }
+    for (p, &q) in moved.drill_holes.iter_mut().zip(&new.drill_holes) {
+        if !follow(p, q) {
+            return None;
+        }
     }
     moved.arrangement = new.arrangement.clone();
     (moved == *new).then_some(shift)
@@ -642,6 +671,20 @@ fn frame(d: &Drape, colliders: &[Collider]) -> DrapeFrame {
             }
         }
     }
+    let mut lines = Vec::new();
+    let mut drill_holes = Vec::new();
+    for (pi, mesh) in d.garment.pieces.iter().enumerate() {
+        let (Ok(mesh), Some(range)) = (mesh, cloth.piece_vertices(pi)) else { continue };
+        for l in &mesh.lines {
+            let vertices = l.vertices.iter().map(|v| range.start + v).collect();
+            lines.push(FrameLine { piece: pi, line: l.line, kind: l.kind, vertices });
+        }
+        for (h, v) in mesh.drill_holes.iter().enumerate() {
+            if let Some(v) = v {
+                drill_holes.push((pi, h, range.start + v));
+            }
+        }
+    }
     DrapeFrame {
         positions: cloth.positions().iter().map(|p| p.as_vec3()).collect(),
         triangles,
@@ -649,6 +692,8 @@ fn frame(d: &Drape, colliders: &[Collider]) -> DrapeFrame {
         strain,
         seam_edges,
         seam_gaps: seam_gaps(d, colliders),
+        lines,
+        drill_holes,
         sim_time: d.sim_time,
         settled_after: d.settled_after,
         sewing: d.cloth.closing_seams(),
@@ -661,7 +706,7 @@ fn frame(d: &Drape, colliders: &[Collider]) -> DrapeFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clothes3d_core::model::{Arrangement, Point};
+    use clothes3d_core::model::{Arrangement, InternalLine, Isometry, Point};
 
     fn rect(x: f64, w: f64, h: f64) -> Piece {
         let mut p = Piece::new("r");
@@ -789,6 +834,28 @@ mod tests {
         let middle = |x: &[DVec3]| x.iter().sum::<DVec3>() / x.len() as f64;
         let shift = middle(&e.cloth.positions()[new.start as usize..new.end as usize]) - middle(&draped[old.start as usize..old.end as usize]);
         assert!(shift.length() < 0.01, "moved {shift}");
+    }
+
+    #[test]
+    fn internal_lines_ride_along() {
+        let mut pat = Pattern { pieces: vec![rect(0.0, 200.0, 300.0)], ..Default::default() };
+        let points = [(0.0, 150.0), (200.0, 150.0)].map(|(x, y)| Point::turn(Vec2::new(x, y))).to_vec();
+        pat.pieces[0].internals.push(InternalLine { points, kind: LineKind::DEFAULT_FOLD, ..Default::default() });
+        pat.pieces[0].drill_holes.push(Vec2::new(100.0, 50.0));
+        let mut d = build(pat, Fabric::default(), SimSettings::default(), None);
+        let f = frame(&d, &[]);
+        assert_eq!(f.lines.len(), 1);
+        assert_eq!((f.lines[0].piece, f.lines[0].line, f.lines[0].kind), (0, 0, LineKind::DEFAULT_FOLD));
+        assert_eq!(f.drill_holes.len(), 1);
+        // Moving the piece moves its lines and holes too: no remesh.
+        let mut moved = d.pattern.clone();
+        let shift = Vec2::new(-512.25, 80.5);
+        moved.pieces[0].transform(&Isometry::translation(shift));
+        assert!(d.relayout(&moved));
+        // Editing a line does remesh.
+        let mut edited = moved.clone();
+        edited.pieces[0].internals[0].kind = LineKind::Stitch;
+        assert!(!d.relayout(&edited));
     }
 
     #[test]
