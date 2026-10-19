@@ -18,7 +18,7 @@ use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{Isometry, Pattern, Piece, Point, PointKind, Vec2};
+use crate::model::{Isometry, Pattern, Piece, Point, PointKind, Polycurve, Vec2};
 
 /// Coordinates closer than this (mm) count as equal.
 const EPS: f64 = 1e-9;
@@ -497,6 +497,7 @@ impl Pattern {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::curves::CurveEdit;
 
     fn close(a: Vec2, b: Vec2) -> bool {
         (a - b).length() < 1e-6

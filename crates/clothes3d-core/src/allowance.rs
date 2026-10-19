@@ -10,7 +10,7 @@
 use i_overlay::core::fill_rule::FillRule;
 use i_overlay::float::simplify::SimplifyShape;
 
-use crate::model::{Piece, Vec2};
+use crate::model::{Piece, Polycurve, Vec2};
 
 /// Corners sharper than this (miter length over allowance width) are beveled
 /// instead of extended to a spike.

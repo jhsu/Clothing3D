@@ -24,7 +24,7 @@ use std::fmt::{Display, Write};
 
 use serde::Serialize;
 
-use crate::model::{Pattern, Piece, PointKind, Vec2};
+use crate::model::{Pattern, Piece, PointKind, Polycurve, Vec2};
 
 /// Height of annotation text, in mm.
 const TEXT_HEIGHT: f64 = 5.0;

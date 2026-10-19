@@ -15,7 +15,7 @@ use eframe::egui_wgpu::RenderState;
 
 use serde::{Deserialize, Serialize};
 
-use crate::curves::HandleSide;
+use crate::curves::{CurveEdit, HandleSide};
 use crate::drape::{DrapeRenderer, DrapeSim, FabricPreset, SimSettings};
 use crate::mcp::{self, McpServer};
 use crate::dxf;
@@ -23,7 +23,7 @@ use crate::palette::{Entry, Palette};
 use crate::settings::Settings;
 use crate::theme;
 use crate::units::{InchFormat, Lengths, Units};
-use crate::model::{Isometry, Pattern, Piece, Point, PointKind, Vec2, triangulate};
+use crate::model::{InternalLine, Isometry, LineKind, Pattern, Piece, Point, PointKind, Polycurve, Vec2, triangulate};
 use crate::sewing::{EdgeSpan, OutlinePos, Seam, point_at_fraction};
 use crate::view::{Projection, View};
 use crate::viewport::{self, Viewport};
@@ -41,6 +41,7 @@ const MATCH_SNAP_PX: f32 = 12.0;
 enum Tool {
     Select,
     Draw,
+    Line,
     AddPoint,
     Curve,
     SelectSeam,
@@ -60,6 +61,7 @@ impl Tool {
         match self {
             Tool::Select => "Select (V)",
             Tool::Draw => "Draw piece (P)",
+            Tool::Line => "Internal line (I)",
             Tool::AddPoint => "Add point (A)",
             Tool::Curve => "Edit curve (E)",
             Tool::SelectSeam => "Select seam (V)",
@@ -72,6 +74,7 @@ impl Tool {
         match self {
             Tool::Select => ToolIcon::Select,
             Tool::Draw => ToolIcon::Draw,
+            Tool::Line => ToolIcon::Line,
             Tool::AddPoint => ToolIcon::AddPoint,
             Tool::Curve => ToolIcon::Curve,
             Tool::SelectSeam => ToolIcon::SelectSeam,
@@ -85,6 +88,7 @@ impl Tool {
         match self {
             Tool::Select => "V",
             Tool::Draw => "P",
+            Tool::Line => "I",
             Tool::AddPoint => "A",
             Tool::Curve => "E",
             Tool::SelectSeam => "V",
@@ -106,7 +110,13 @@ impl Tool {
             }
             Tool::Draw => {
                 "Click to place points, or type a length + Enter to place the next point toward the \
-                 cursor. Click the first point or press Enter to close, Esc to stop"
+                 cursor. Click the first point or press Enter to close, Esc to stop. Click the end of \
+                 an open line to continue it, or join it to the line being drawn"
+            }
+            Tool::Line => {
+                "Click on a piece to start a line inside it: dart legs, stitch and placement lines, \
+                 folds, lengthen/shorten lines. Click to add points (they snap to the outline), or type \
+                 a length + Enter. Enter or Esc ends the line; clicking its first point closes it"
             }
             Tool::AddPoint => "Click on an outline to insert a point",
             Tool::Curve => {
@@ -175,6 +185,7 @@ enum Command {
 const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::Tool(Tool::Select), "Select tool", "V"),
     (Command::Tool(Tool::Draw), "Draw piece tool", "P"),
+    (Command::Tool(Tool::Line), "Internal line tool", "I"),
     (Command::Tool(Tool::AddPoint), "Add point tool", "A"),
     (Command::Tool(Tool::Curve), "Edit curve tool", "E"),
     (Command::Tool(Tool::SelectSeam), "Select seam tool", "V"),
@@ -248,10 +259,67 @@ enum SewState {
     SecondStart(EdgeSpan, usize, OutlinePos),
 }
 
+/// A piece's outline (`line: None`) or one of its internal lines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PathRef {
+    piece: usize,
+    line: Option<usize>,
+}
+
+impl PathRef {
+    const fn outline(piece: usize) -> Self {
+        Self { piece, line: None }
+    }
+
+    fn get(self, pattern: &Pattern) -> &dyn Polycurve {
+        let piece = &pattern.pieces[self.piece];
+        match self.line {
+            Some(li) => &piece.internals[li],
+            None => piece,
+        }
+    }
+
+    fn get_mut(self, pattern: &mut Pattern) -> &mut dyn Polycurve {
+        let piece = &mut pattern.pieces[self.piece];
+        match self.line {
+            Some(li) => &mut piece.internals[li],
+            None => piece,
+        }
+    }
+
+    fn exists(self, pattern: &Pattern) -> bool {
+        pattern.pieces.get(self.piece).is_some_and(|p| self.line.is_none_or(|li| li < p.internals.len()))
+    }
+}
+
+/// A point on a piece's outline or on one of its internal lines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PointRef {
     piece: usize,
+    line: Option<usize>,
     point: usize,
+}
+
+impl PointRef {
+    const fn outline(piece: usize, point: usize) -> Self {
+        Self { piece, line: None, point }
+    }
+
+    const fn path(self) -> PathRef {
+        PathRef { piece: self.piece, line: self.line }
+    }
+
+    fn get(self, pattern: &Pattern) -> &Point {
+        &self.path().get(pattern).points()[self.point]
+    }
+
+    fn get_mut(self, pattern: &mut Pattern) -> &mut Point {
+        &mut self.path().get_mut(pattern).points_mut()[self.point]
+    }
+
+    fn exists(self, pattern: &Pattern) -> bool {
+        self.path().exists(pattern) && self.point < self.path().get(pattern).points().len()
+    }
 }
 
 /// Working state restored on the next launch.
@@ -294,6 +362,8 @@ pub struct App {
     selected_seams: Vec<usize>,
     /// Selected outline segments `(piece, seg)`; Shift+click adds or removes.
     selected_segments: Vec<(usize, usize)>,
+    /// Selected internal line `(piece, line)`.
+    selected_line: Option<(usize, usize)>,
     /// Digits typed for a precise length (draw tool or selected segment).
     length_input: String,
     /// Angle (degrees, counter-clockwise) for the "Rotate by" command.
@@ -303,8 +373,8 @@ pub struct App {
     /// Tool last used in each mode, to return to on switching.
     pattern_tool: Tool,
     sewing_tool: Tool,
-    /// Piece currently being drawn with the Draw tool.
-    drawing: Option<usize>,
+    /// Piece outline or internal line being drawn with the Draw or Line tool.
+    drawing: Option<PathRef>,
     /// Point or piece being dragged with the Select tool.
     dragging: Option<Drag>,
     undo: Vec<Pattern>,
@@ -361,6 +431,7 @@ impl Default for App {
             pattern_tool: Tool::Select,
             sewing_tool: Tool::SelectSeam,
             drawing: None,
+            selected_line: None,
             dragging: None,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -480,11 +551,17 @@ impl App {
             self.selected_piece = None;
         }
         let pieces = &self.pattern.pieces;
-        self.selected_points.retain(|r| pieces.get(r.piece).is_some_and(|p| r.point < p.points.len()));
+        self.selected_points.retain(|r| r.exists(&self.pattern));
         self.selected_segments
             .retain(|&(pi, seg)| pieces.get(pi).is_some_and(|p| seg < p.segment_count()));
         let seams = self.pattern.seams.len();
         self.selected_seams.retain(|&i| i < seams);
+        if self.selected_line.is_some_and(|(pi, li)| !PathRef { piece: pi, line: Some(li) }.exists(&self.pattern)) {
+            self.selected_line = None;
+        }
+        if self.drawing.is_some_and(|d| !d.exists(&self.pattern)) {
+            self.drawing = None;
+        }
     }
 
     // ----------------------------------------------------------------- files
@@ -574,7 +651,7 @@ impl App {
     // --------------------------------------------------------------- editing
 
     fn set_tool(&mut self, tool: Tool) {
-        if self.tool == Tool::Draw && tool != Tool::Draw {
+        if tool != self.tool {
             self.finish_drawing(false);
         }
         self.tool = tool;
@@ -590,15 +667,22 @@ impl App {
     /// End the piece being drawn. Closes it if requested and it has 3+ points;
     /// discards it if it has fewer than 2 points.
     fn finish_drawing(&mut self, close: bool) {
-        let Some(idx) = self.drawing.take() else { return };
-        let piece = &mut self.pattern.pieces[idx];
-        if piece.points.len() < 2 {
-            self.pattern.remove_piece(idx);
+        let Some(d) = self.drawing.take() else { return };
+        let n = d.get(&self.pattern).points().len();
+        let piece = &mut self.pattern.pieces[d.piece];
+        if n < 2 {
+            match d.line {
+                Some(li) => drop(piece.internals.remove(li)),
+                None => self.pattern.remove_piece(d.piece),
+            }
             self.clear_selection();
             return;
         }
-        if close && piece.points.len() >= 3 {
-            piece.closed = true;
+        if close && n >= 3 {
+            match d.line {
+                Some(li) => piece.internals[li].closed = true,
+                None => piece.closed = true,
+            }
         }
     }
 
@@ -607,7 +691,7 @@ impl App {
     /// join the two, closing the line if both ends are its own.
     fn join_dropped_end(&mut self, r: PointRef) {
         let pieces = &self.pattern.pieces;
-        if !pieces[r.piece].is_open_end(r.point) {
+        if r.line.is_some() || !pieces[r.piece].is_open_end(r.point) {
             return;
         }
         let at = pieces[r.piece].points[r.point].pos;
@@ -636,14 +720,25 @@ impl App {
             }
         } else if !self.selected_points.is_empty() {
             self.checkpoint();
+            // Internal line points first: removing them never shifts piece indices.
+            let mut on_lines: Vec<PointRef> = self.selected_points.iter().filter(|r| r.line.is_some()).copied().collect();
+            on_lines.sort_by_key(|r| std::cmp::Reverse((r.piece, r.line, r.point)));
+            for r in on_lines {
+                self.remove_line_point(r);
+            }
+            self.selected_points.retain(|r| r.line.is_none());
             // Mirror images on linked symmetric pieces go too.
             let points: Vec<(usize, usize)> = self.selected_points.drain(..).map(|r| (r.piece, r.point)).collect();
             let removed = self.pattern.remove_points(&points);
             // Removing a piece shifts the indices after it.
-            if self.drawing.is_some_and(|d| removed.iter().any(|&p| p <= d)) {
+            if self.drawing.is_some_and(|d| removed.iter().any(|&p| p <= d.piece)) {
                 self.drawing = None;
             }
             self.selected_segments.clear();
+        } else if let Some((pi, li)) = self.selected_line.take() {
+            self.checkpoint();
+            self.pattern.pieces[pi].internals.remove(li);
+            self.drawing = None;
         } else if let Some(i) = self.selected_piece.take() {
             self.checkpoint();
             self.pattern.remove_piece(i);
@@ -653,10 +748,26 @@ impl App {
         self.validate_selection();
     }
 
+    /// Remove point `r` of an internal line, and the line once it has fewer
+    /// than 2 points; a closed line opens below 3.
+    fn remove_line_point(&mut self, r: PointRef) {
+        let Some(li) = r.line else { return };
+        let lines = &mut self.pattern.pieces[r.piece].internals;
+        let line = &mut lines[li];
+        line.points.remove(r.point);
+        if line.points.len() < 3 {
+            line.closed = false;
+        }
+        if line.points.len() < 2 {
+            lines.remove(li);
+            self.drawing = None;
+        }
+    }
+
     /// Toggle the selected points between turn and curve (all follow the first).
     fn toggle_curve(&mut self) {
         let Some(first) = self.selected_points.first() else { return };
-        let kind = match self.pattern.pieces[first.piece].points[first.point].kind {
+        let kind = match first.get(&self.pattern).kind {
             PointKind::Turn => PointKind::Curve,
             PointKind::Curve => PointKind::Turn,
         };
@@ -666,14 +777,14 @@ impl App {
     fn set_point_kind(&mut self, kind: PointKind) {
         self.checkpoint();
         for r in &self.selected_points {
-            self.pattern.pieces[r.piece].set_point_kind(r.point, kind);
+            r.path().get_mut(&mut self.pattern).set_point_kind(r.point, kind);
         }
     }
 
     fn clear_selected_handles(&mut self) {
         self.checkpoint();
         for r in &self.selected_points {
-            self.pattern.pieces[r.piece].clear_handles(r.point);
+            r.path().get_mut(&mut self.pattern).clear_handles(r.point);
         }
     }
 
@@ -696,16 +807,16 @@ impl App {
         for &(pi, seg) in &self.selected_segments {
             let (a, b) = self.pattern.pieces[pi].segment_ends(seg);
             for point in [a, b] {
-                let r = PointRef { piece: pi, point };
+                let r = PointRef::outline(pi, point);
                 if !out.contains(&r) {
                     out.push(r);
                 }
             }
         }
         // Mirror images on linked symmetric pieces show their handles too.
-        for r in out.clone() {
+        for r in out.clone().into_iter().filter(|r| r.line.is_none()) {
             for (piece, point) in self.pattern.mirror_images(r.piece, r.point) {
-                let m = PointRef { piece, point };
+                let m = PointRef::outline(piece, point);
                 if !out.contains(&m) {
                     out.push(m);
                 }
@@ -717,9 +828,9 @@ impl App {
     /// Visible handle under `screen`, if any.
     fn pick_handle(&self, proj: Projection, screen: Pos2) -> Option<(PointRef, HandleSide)> {
         self.handle_points().into_iter().find_map(|r| {
-            let piece = &self.pattern.pieces[r.piece];
-            let pos = piece.points[r.point].pos;
-            let (hin, hout) = piece.visible_handles(r.point);
+            let path = r.path().get(&self.pattern);
+            let pos = path.points()[r.point].pos;
+            let (hin, hout) = path.visible_handles(r.point);
             [(hout, HandleSide::Out), (hin, HandleSide::In)].into_iter().find_map(|(h, side)| {
                 let h = h?;
                 (proj.to_screen(pos + h).distance(screen) <= PICK_PX).then_some((r, side))
@@ -735,7 +846,7 @@ impl App {
             Some(Drag::Handle { point, .. }) => Some(*point),
             _ => self.selected_points.first().copied(),
         }?;
-        Some((r.piece, r.point))
+        r.line.is_none().then_some((r.piece, r.point))
     }
 
     /// Repeat the edits made since `before` on linked symmetric pieces and
@@ -751,6 +862,7 @@ impl App {
 
     fn clear_selection(&mut self) {
         self.selected_piece = None;
+        self.selected_line = None;
         self.selected_points.clear();
         self.selected_segments.clear();
         self.selected_seams.clear();
@@ -790,6 +902,13 @@ impl App {
         self.selected_piece = Some(pi);
     }
 
+    /// Select internal line `li` of piece `pi`.
+    fn select_line(&mut self, pi: usize, li: usize) {
+        self.clear_selection();
+        self.selected_line = Some((pi, li));
+        self.selected_piece = Some(pi);
+    }
+
     /// Select the points inside screen rectangle `area` (added to the
     /// selection when `additive`).
     fn select_in_rect(&mut self, proj: Projection, area: Rect, additive: bool) {
@@ -798,12 +917,9 @@ impl App {
         }
         self.length_input.clear();
         self.selected_seams.clear();
-        for (pi, piece) in self.pattern.pieces.iter().enumerate() {
-            for (i, p) in piece.points.iter().enumerate() {
-                let r = PointRef { piece: pi, point: i };
-                if area.contains(proj.to_screen(p.pos)) && !self.selected_points.contains(&r) {
-                    self.selected_points.push(r);
-                }
+        for (r, p) in all_points(&self.pattern) {
+            if area.contains(proj.to_screen(p.pos)) && !self.selected_points.contains(&r) {
+                self.selected_points.push(r);
             }
         }
         if let Some(r) = self.selected_points.last() {
@@ -829,7 +945,7 @@ impl App {
     /// Whether typed digits currently feed `length_input`.
     fn length_input_active(&self) -> bool {
         match self.tool {
-            Tool::Draw => self.drawing.is_some(),
+            Tool::Draw | Tool::Line => self.drawing.is_some(),
             Tool::Select => self.single_segment().is_some(),
             _ => false,
         }
@@ -861,8 +977,8 @@ impl App {
             }
             return;
         }
-        let Some(idx) = self.drawing else { return };
-        let pts = &self.pattern.pieces[idx].points;
+        let Some(d) = self.drawing else { return };
+        let pts = d.get(&self.pattern).points();
         let Some(last) = pts.last().map(|p| p.pos) else { return };
         // Head toward the cursor; fall back to continuing the previous segment, then +X.
         let toward = self.cursor_world.map(|c| c - last).filter(|d| d.length() > 1e-9);
@@ -870,9 +986,9 @@ impl App {
         let dir = toward.or(previous).filter(|d| d.length() > 1e-9).unwrap_or(Vec2::new(1.0, 0.0));
         let pos = last + dir * (len / dir.length());
         self.checkpoint();
-        let piece = &mut self.pattern.pieces[idx];
-        piece.points.push(Point::turn(pos));
-        self.selected_points = vec![PointRef { piece: idx, point: piece.points.len() - 1 }];
+        let pts = d.get_mut(&mut self.pattern).points_mut();
+        pts.push(Point::turn(pos));
+        self.selected_points = vec![PointRef { piece: d.piece, line: d.line, point: pts.len() - 1 }];
     }
 
     // ------------------------------------------------------ piece transforms
@@ -1019,15 +1135,25 @@ impl App {
 
     fn pick_point(&self, proj: Projection, screen: Pos2) -> Option<PointRef> {
         let mut best: Option<(PointRef, f32)> = None;
-        for (pi, piece) in self.pattern.pieces.iter().enumerate() {
-            for (i, p) in piece.points.iter().enumerate() {
-                let d = proj.to_screen(p.pos).distance(screen);
-                if d <= PICK_PX && best.is_none_or(|b| d < b.1) {
-                    best = Some((PointRef { piece: pi, point: i }, d));
-                }
+        for (r, p) in all_points(&self.pattern) {
+            let d = proj.to_screen(p.pos).distance(screen);
+            if d <= PICK_PX && best.is_none_or(|b| d < b.1) {
+                best = Some((r, d));
             }
         }
         best.map(|b| b.0)
+    }
+
+    /// Closest internal line within pick range: `(piece, line, segment, t)`.
+    fn pick_internal(&self, proj: Projection, screen: Pos2) -> Option<(usize, usize, usize, f64)> {
+        let world = proj.to_world(screen);
+        let max = f64::from(PICK_PX) / proj.zoom();
+        (self.pattern.pieces.iter().enumerate())
+            .flat_map(|(pi, p)| p.internals.iter().enumerate().map(move |(li, line)| (pi, li, line)))
+            .filter_map(|(pi, li, line)| line.closest_on_outline(world).map(|c| (pi, li, c)))
+            .filter(|(.., c)| c.3 <= max)
+            .min_by(|a, b| a.2.3.total_cmp(&b.2.3))
+            .map(|(pi, li, (seg, t, ..))| (pi, li, seg, t))
     }
 
     /// Closest outline location within pick range: `(piece, segment, t, pos)`.
@@ -1081,7 +1207,7 @@ impl App {
         if !self.selected_points.is_empty() {
             self.checkpoint();
             for r in &self.selected_points {
-                let p = &mut self.pattern.pieces[r.piece].points[r.point];
+                let p = r.get_mut(&mut self.pattern);
                 p.pos = p.pos + d;
             }
             return;
@@ -1097,7 +1223,7 @@ impl App {
             && let Some(r) = self.pick_point(proj, screen)
             && Some(r) != skip
         {
-            return self.pattern.pieces[r.piece].points[r.point].pos;
+            return r.get(&self.pattern).pos;
         }
         let w = proj.to_world(screen);
         if self.settings.snap_grid && self.settings.snap_step > 0.0 {
@@ -1106,6 +1232,18 @@ impl App {
         } else {
             w
         }
+    }
+
+    /// Like [`Self::snap`], but with point snapping on a position near an
+    /// outline also snaps onto it, so internal lines can end on the edge.
+    fn snap_line(&self, proj: Projection, screen: Pos2) -> Vec2 {
+        if self.settings.snap_points
+            && self.pick_point(proj, screen).is_none()
+            && let Some((.., pos)) = self.pick_outline(proj, screen)
+        {
+            return pos;
+        }
+        self.snap(proj, screen, None)
     }
 
     // -------------------------------------------------------------- viewport
@@ -1245,6 +1383,7 @@ impl App {
         match self.tool {
             Tool::Select | Tool::Curve => self.select_tool(vi, response, proj),
             Tool::Draw => self.draw_tool(response, proj),
+            Tool::Line => self.line_tool(response, proj),
             Tool::AddPoint => self.add_point_tool(response, proj),
             Tool::SelectSeam => self.select_seam_tool(vi, response, proj),
             Tool::Sew => self.sew_tool(response, proj),
@@ -1277,7 +1416,7 @@ impl App {
             if ui.button("Insert point here").clicked() {
                 self.checkpoint();
                 let idx = self.pattern.insert_point(pi, seg, t);
-                self.select_point(PointRef { piece: pi, point: idx }, false);
+                self.select_point(PointRef::outline(pi, idx), false);
                 ui.close();
             }
             if ui.button("Select segment").clicked() {
@@ -1327,9 +1466,7 @@ impl App {
                     }
                 }
                 self.checkpoint();
-                let pieces = &self.pattern.pieces;
-                let original =
-                    self.selected_points.iter().map(|&q| (q, pieces[q.piece].points[q.point].pos)).collect();
+                let original = self.selected_points.iter().map(|&q| (q, q.get(&self.pattern).pos)).collect();
                 self.dragging = Some(Drag::Points { grabbed: r, original });
             } else if self.tool == Tool::Curve
                 && let Some((pi, seg, t, _)) = self.pick_outline(proj, pos)
@@ -1367,7 +1504,7 @@ impl App {
                     if let Some(start) = start {
                         let d = self.snap(proj, pos, Some(*grabbed)) - start;
                         for &(q, o) in original {
-                            self.pattern.pieces[q.piece].points[q.point].pos = o + d;
+                            q.get_mut(&mut self.pattern).pos = o + d;
                         }
                     }
                 }
@@ -1377,9 +1514,9 @@ impl App {
                     self.dragging = Some(Drag::Piece { piece, start, moved: d });
                 }
                 &Some(Drag::Handle { point, side }) => {
-                    let piece = &mut self.pattern.pieces[point.piece];
-                    let offset = proj.to_world(pos) - piece.points[point.point].pos;
-                    piece.set_handle(point.point, side, offset, !alt);
+                    let path = point.path().get_mut(&mut self.pattern);
+                    let offset = proj.to_world(pos) - path.points()[point.point].pos;
+                    path.set_handle(point.point, side, offset, !alt);
                 }
                 &Some(Drag::Bend { piece, seg, t, grab, start }) => {
                     let delta = proj.to_world(pos) - grab;
@@ -1405,6 +1542,24 @@ impl App {
 
         if response.double_clicked()
             && let Some(pos) = response.interact_pointer_pos()
+            && self.pick_outline(proj, pos).is_none()
+            && let Some((pi, li, seg, t)) = self.pick_internal(proj, pos)
+        {
+            // Double-clicking an internal line adds a point to it.
+            self.checkpoint();
+            let line = &mut self.pattern.pieces[pi].internals[li];
+            let point = if self.tool == Tool::Curve {
+                line.straighten_segment(seg);
+                None
+            } else {
+                Some(line.insert_on_segment(seg, t))
+            };
+            match point {
+                Some(point) => self.select_point(PointRef { piece: pi, line: Some(li), point }, false),
+                None => self.select_line(pi, li),
+            }
+        } else if response.double_clicked()
+            && let Some(pos) = response.interact_pointer_pos()
             && let Some((pi, seg, t, _)) = self.pick_outline(proj, pos)
         {
             self.checkpoint();
@@ -1414,7 +1569,7 @@ impl App {
                 self.select_segment(pi, seg, false);
             } else {
                 let idx = self.pattern.insert_point(pi, seg, t);
-                self.select_point(PointRef { piece: pi, point: idx }, false);
+                self.select_point(PointRef::outline(pi, idx), false);
             }
         } else if response.clicked_by(PointerButton::Primary)
             && let Some(pos) = response.interact_pointer_pos()
@@ -1423,6 +1578,8 @@ impl App {
                 self.select_point(r, shift);
             } else if let Some((pi, seg, ..)) = self.pick_outline(proj, pos) {
                 self.select_segment(pi, seg, shift);
+            } else if let Some((pi, li, ..)) = self.pick_internal(proj, pos) {
+                self.select_line(pi, li);
             } else if let Some(pi) = self.pick_piece(proj, pos) {
                 if !shift {
                     self.clear_selection();
@@ -1441,7 +1598,7 @@ impl App {
         let Some(pos) = response.interact_pointer_pos() else { return };
         let hit = self.pick_point(proj, pos);
 
-        if let Some(idx) = self.drawing {
+        if let Some(idx) = self.drawing.map(|d| d.piece) {
             let piece = &self.pattern.pieces[idx];
             let last = piece.points.len() - 1;
             // Clicking the first point of the piece being drawn closes it.
@@ -1454,9 +1611,9 @@ impl App {
             }
             match hit {
                 // A second click on the point just placed does nothing.
-                Some(r) if r == (PointRef { piece: idx, point: last }) => return,
+                Some(r) if r == (PointRef::outline(idx, last)) => return,
                 // Clicking the end of another open line joins the two.
-                Some(r) if r.piece != idx && self.pattern.pieces[r.piece].is_open_end(r.point) => {
+                Some(r) if r.piece != idx && r.line.is_none() && self.pattern.pieces[r.piece].is_open_end(r.point) => {
                     self.checkpoint();
                     self.drawing = None;
                     // The existing line keeps its name.
@@ -1470,6 +1627,7 @@ impl App {
                 _ => {}
             }
         } else if let Some(r) = hit
+            && r.line.is_none()
             && self.pattern.pieces[r.piece].is_open_end(r.point)
         {
             // Clicking the end of an open line continues drawing from it.
@@ -1479,24 +1637,67 @@ impl App {
             if r.point == 0 {
                 self.pattern.reverse_open(r.piece);
             }
-            self.drawing = Some(r.piece);
+            self.drawing = Some(PathRef::outline(r.piece));
             let last = self.pattern.pieces[r.piece].points.len() - 1;
-            self.select_point(PointRef { piece: r.piece, point: last }, false);
+            self.select_point(PointRef::outline(r.piece, last), false);
             self.status = format!("Continuing {}", self.pattern.pieces[r.piece].name);
             return;
         }
 
         let w = self.snap(proj, pos, None);
         self.checkpoint();
-        let idx = *self.drawing.get_or_insert_with(|| {
-            let n = self.pattern.pieces.len() + 1;
-            self.pattern.pieces.push(Piece::new(format!("Piece {n}")));
-            self.pattern.pieces.len() - 1
-        });
+        let idx = self
+            .drawing
+            .get_or_insert_with(|| {
+                let n = self.pattern.pieces.len() + 1;
+                self.pattern.pieces.push(Piece::new(format!("Piece {n}")));
+                PathRef::outline(self.pattern.pieces.len() - 1)
+            })
+            .piece;
         let piece = &mut self.pattern.pieces[idx];
         piece.points.push(Point::turn(w));
-        let r = PointRef { piece: idx, point: piece.points.len() - 1 };
+        let r = PointRef::outline(idx, piece.points.len() - 1);
         self.select_point(r, false);
+    }
+
+    fn line_tool(&mut self, response: &egui::Response, proj: Projection) {
+        if !response.clicked_by(PointerButton::Primary) {
+            return;
+        }
+        let Some(pos) = response.interact_pointer_pos() else { return };
+        let w = self.snap_line(proj, pos);
+
+        if let Some(d) = self.drawing {
+            let pts = d.get(&self.pattern).points();
+            // Clicking the first point of the line being drawn closes it.
+            if pts.len() >= 3 && proj.to_screen(pts[0].pos).distance(pos) <= PICK_PX {
+                self.checkpoint();
+                self.finish_drawing(true);
+                self.status = "Line closed".into();
+                return;
+            }
+            if pts.last().is_some_and(|p| (p.pos - w).length() < 1e-9) {
+                return;
+            }
+            self.checkpoint();
+            let pts = d.get_mut(&mut self.pattern).points_mut();
+            pts.push(Point::turn(w));
+            let r = PointRef { piece: d.piece, line: d.line, point: pts.len() - 1 };
+            self.select_point(r, false);
+            return;
+        }
+
+        // Start a line inside the piece under the click.
+        let Some(pi) = self.pick_point(proj, pos).map(|r| r.piece).or_else(|| self.pick_piece(proj, pos)) else {
+            self.status = "Click on a piece to start an internal line".into();
+            return;
+        };
+        self.checkpoint();
+        let lines = &mut self.pattern.pieces[pi].internals;
+        lines.push(InternalLine::new(vec![Point::turn(w)]));
+        let d = PathRef { piece: pi, line: Some(lines.len() - 1) };
+        self.drawing = Some(d);
+        self.select_point(PointRef { piece: pi, line: d.line, point: 0 }, false);
     }
 
     fn add_point_tool(&mut self, response: &egui::Response, proj: Projection) {
@@ -1506,7 +1707,7 @@ impl App {
         {
             self.checkpoint();
             let idx = self.pattern.insert_point(pi, seg, t);
-            self.select_point(PointRef { piece: pi, point: idx }, false);
+            self.select_point(PointRef::outline(pi, idx), false);
         }
     }
 
@@ -1640,12 +1841,24 @@ impl App {
                 painter.line(line, Stroke::new(if selected { 2.0 } else { 1.5 }, color));
             }
 
+            for (li, line) in piece.internals.iter().enumerate() {
+                let pts: Vec<Pos2> = line.flatten().into_iter().map(to_screen).collect();
+                let color = if self.selected_line == Some((pi, li)) { theme::ACCENT } else { color };
+                paint_internal_line(&painter, &pts, line.kind, color);
+            }
+
             // Diamonds are corners, circles are smooth points. Points on the
-            // selected piece are drawn in the selection blue, filled when selected.
+            // selected piece are drawn in the selection blue, filled when
+            // selected; internal lines' points are smaller.
             let (stroke, size) = if selected { (theme::ACCENT, 4.5) } else { (theme::MUTED, 3.5) };
-            for (i, p) in piece.points.iter().enumerate().filter(|_| !sewing) {
-                let is_sel = self.selected_points.contains(&PointRef { piece: pi, point: i });
-                let fill = if is_sel { theme::ACCENT } else { theme::PAPER };
+            let points = (piece.points.iter().enumerate().map(|(i, p)| (PointRef::outline(pi, i), p)))
+                .chain(piece.internals.iter().enumerate().flat_map(|(li, line)| {
+                    let at = move |(i, p)| (PointRef { piece: pi, line: Some(li), point: i }, p);
+                    line.points.iter().enumerate().map(at)
+                }));
+            for (r, p) in points.filter(|_| !sewing) {
+                let fill = if self.selected_points.contains(&r) { theme::ACCENT } else { theme::PAPER };
+                let size = if r.line.is_some() { size * 0.75 } else { size };
                 paint_point(&painter, to_screen(p.pos), p.kind, size, fill, Stroke::new(1.5, stroke));
             }
 
@@ -1713,21 +1926,19 @@ impl App {
         let Some(hover) = hover else { return };
         match self.tool {
             Tool::SelectSeam | Tool::Sew | Tool::SewMany => {}
-            Tool::Draw => {
-                let mut w = self.snap(proj, hover, None);
+            Tool::Draw | Tool::Line => {
+                let mut w =
+                    if self.tool == Tool::Line { self.snap_line(proj, hover) } else { self.snap(proj, hover, None) };
                 let typed = self.settings.units.parse(&self.length_input).filter(|l| *l > 0.0);
-                if let (Some(len), Some(idx)) = (typed, self.drawing)
-                    && let Some(last) = self.pattern.pieces[idx].points.last()
-                {
+                let last = self.drawing.and_then(|d| d.get(&self.pattern).points().last().copied());
+                if let (Some(len), Some(last)) = (typed, last) {
                     let cursor = proj.to_world(hover) - last.pos;
                     if cursor.length() > 1e-9 {
                         w = last.pos + cursor * (len / cursor.length());
                     }
                 }
                 let s = to_screen(w);
-                if let Some(idx) = self.drawing
-                    && let Some(last) = self.pattern.pieces[idx].points.last()
-                {
+                if let Some(last) = last {
                     let dashed = egui::Shape::dashed_line(
                         &[to_screen(last.pos), s],
                         Stroke::new(1.0, theme::ACCENT),
@@ -1828,7 +2039,7 @@ impl App {
         }
         for r in &self.selected_points {
             for (piece, point) in self.pattern.mirror_images(r.piece, r.point) {
-                if !self.selected_points.contains(&PointRef { piece, point }) {
+                if !self.selected_points.contains(&PointRef::outline(piece, point)) {
                     let s = proj.to_screen(pieces[piece].points[point].pos);
                     painter.circle_stroke(s, 7.0, Stroke::new(1.5, theme::ACCENT));
                 }
@@ -1841,10 +2052,10 @@ impl App {
     fn paint_handles(&self, painter: &egui::Painter, proj: Projection) {
         let color = theme::ACCENT;
         for r in self.handle_points() {
-            let piece = &self.pattern.pieces[r.piece];
-            let point = &piece.points[r.point];
+            let path = r.path().get(&self.pattern);
+            let point = &path.points()[r.point];
             let base = proj.to_screen(point.pos);
-            let (hin, hout) = piece.visible_handles(r.point);
+            let (hin, hout) = path.visible_handles(r.point);
             for (h, explicit) in [(hin, point.handle_in.is_some()), (hout, point.handle_out.is_some())] {
                 let Some(h) = h else { continue };
                 let tip = proj.to_screen(point.pos + h);
@@ -2087,6 +2298,8 @@ impl App {
                     Some(if self.mode() == Mode::Sewing { Tool::SelectSeam } else { Tool::Select })
                 } else if i.key_pressed(Key::P) {
                     Some(Tool::Draw)
+                } else if i.key_pressed(Key::I) {
+                    Some(Tool::Line)
                 } else if i.key_pressed(Key::A) {
                     Some(Tool::AddPoint)
                 } else if i.key_pressed(Key::E) {
@@ -2631,7 +2844,7 @@ impl App {
     /// What clicks and keys do right now, for the hint bar: `(keys, action)`.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         if self.length_input_active() && !self.length_input.is_empty() {
-            let enter = if self.tool == Tool::Draw { "Place point" } else { "Set length" };
+            let enter = if matches!(self.tool, Tool::Draw | Tool::Line) { "Place point" } else { "Set length" };
             return vec![("Enter", enter), ("Backspace", "Delete digit"), ("Esc", "Cancel")];
         }
         if self.viewports[self.active_viewport].is_drape() {
@@ -2686,6 +2899,13 @@ impl App {
                 ("Esc", "Stop"),
             ],
             Tool::Draw => vec![("Click", "Place first point"), ("Click line end", "Continue line")],
+            Tool::Line if self.drawing.is_some() => vec![
+                ("Click", "Place point"),
+                ("0–9", "Type length"),
+                ("Click first point", "Close"),
+                ("Enter", "End line"),
+            ],
+            Tool::Line => vec![("Click on a piece", "Start line")],
             Tool::AddPoint => vec![("Click outline", "Insert point")],
             Tool::Curve => vec![
                 ("Drag edge", "Bend"),
@@ -2798,6 +3018,60 @@ fn toggle_in<T: PartialEq>(list: &mut Vec<T>, item: T, toggle: bool) {
 
 /// Text on a translucent white plate, readable over the grid and fills.
 /// A point marker: a diamond for a corner, a circle for a smooth point.
+/// Every point of the pattern: outlines and internal lines.
+fn all_points(pattern: &Pattern) -> impl Iterator<Item = (PointRef, &Point)> {
+    pattern.pieces.iter().enumerate().flat_map(|(pi, piece)| {
+        let outline = piece.points.iter().enumerate().map(move |(i, p)| (PointRef::outline(pi, i), p));
+        let lines = piece.internals.iter().enumerate().flat_map(move |(li, line)| {
+            line.points.iter().enumerate().map(move |(i, p)| (PointRef { piece: pi, line: Some(li), point: i }, p))
+        });
+        outline.chain(lines)
+    })
+}
+
+/// An internal line in the traditional style for its kind: marks thin and
+/// dashed, stitch lines in short dashes, folds dash-dotted, and
+/// lengthen/shorten lines as a solid double line.
+fn paint_internal_line(painter: &egui::Painter, pts: &[Pos2], kind: LineKind, color: Color32) {
+    if pts.len() < 2 {
+        return;
+    }
+    let stroke = Stroke::new(1.25, color);
+    match kind {
+        LineKind::Mark => {
+            painter.extend(egui::Shape::dashed_line(pts, Stroke::new(1.0, color.gamma_multiply(0.55)), 8.0, 4.0));
+        }
+        LineKind::Stitch => painter.extend(egui::Shape::dashed_line(pts, stroke, 4.0, 3.0)),
+        LineKind::Fold { .. } => {
+            painter.extend(egui::Shape::dashed_line_with_offset(pts, stroke, &[12.0, 2.0], &[3.0, 3.0], 0.0));
+        }
+        LineKind::LengthenShorten => {
+            for side in [-2.0, 2.0] {
+                painter.line(offset_polyline(pts, side), stroke);
+            }
+        }
+    }
+}
+
+/// `pts` moved sideways by `d` screen pixels (to the left of its direction).
+fn offset_polyline(pts: &[Pos2], d: f32) -> Vec<Pos2> {
+    let normal = |a: Pos2, b: Pos2| {
+        let v = (b - a).normalized();
+        egui::vec2(-v.y, v.x)
+    };
+    (0..pts.len())
+        .map(|i| {
+            let before = (i > 0).then(|| normal(pts[i - 1], pts[i]));
+            let after = (i + 1 < pts.len()).then(|| normal(pts[i], pts[i + 1]));
+            let n = match (before, after) {
+                (Some(a), Some(b)) => (a + b).normalized(),
+                (a, b) => a.or(b).unwrap_or_default(),
+            };
+            pts[i] + n * d
+        })
+        .collect()
+}
+
 fn paint_point(painter: &egui::Painter, at: Pos2, kind: PointKind, size: f32, fill: Color32, stroke: Stroke) {
     match kind {
         PointKind::Turn => {

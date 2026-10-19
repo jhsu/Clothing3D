@@ -4,7 +4,7 @@
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, PremultipliedColorU8, Stroke, Transform};
 
-use crate::model::{Pattern, PointKind, Vec2};
+use crate::model::{Pattern, PointKind, Polycurve, Vec2};
 use crate::theme;
 use crate::units::Units;
 

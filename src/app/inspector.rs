@@ -13,6 +13,8 @@ pub(super) enum Subject {
     Piece(usize),
     /// Exactly one segment (and no points).
     Segment(usize, usize),
+    /// An internal line `(piece, line)`.
+    Line(usize, usize),
     Point(PointRef),
     Points,
     Seam(usize),
@@ -27,6 +29,8 @@ impl App {
             Subject::Seams
         } else if let Some((pi, seg)) = self.single_segment() {
             Subject::Segment(pi, seg)
+        } else if let Some((pi, li)) = self.selected_line {
+            Subject::Line(pi, li)
         } else if let Some(r) = self.single_point() {
             Subject::Point(r)
         } else if self.selected_points.len() > 1 {
@@ -66,6 +70,7 @@ impl App {
                 Subject::Pattern => self.pattern_card(ui),
                 Subject::Piece(pi) => self.piece_card(ui, pi),
                 Subject::Segment(pi, seg) => self.segment_card(ui, pi, seg),
+                Subject::Line(pi, li) => self.line_card(ui, pi, li),
                 Subject::Point(r) => self.point_card(ui, r),
                 Subject::Points => self.points_card(ui),
                 Subject::Seam(i) => self.seam_card(ui, i),
@@ -457,6 +462,60 @@ impl App {
         self.segments_panel(ui, pi);
     }
 
+    /// One internal line: what it marks, a fold's angle, and its length.
+    fn line_card(&mut self, ui: &mut egui::Ui, pi: usize, li: usize) {
+        let piece = &self.pattern.pieces[pi];
+        let name = piece.name.clone();
+        let title = format!("Line {}", li + 1);
+        match widgets::card_header(ui, "INTERNAL LINE", &["Pattern", &name, &title]) {
+            Some(0) => return self.clear_selection(),
+            Some(_) => return self.select_piece(pi),
+            None => {}
+        }
+        let line = &piece.internals[li];
+        let shape = if line.closed { "closed" } else { "open" };
+        widgets::title(ui, &title);
+        widgets::subtitle(ui, &format!("{name} · {} points · {shape}", line.points.len()));
+        let length = self.settings.lengths().format(line.perimeter());
+        widgets::prop_row(ui, "Length", |ui| widgets::value_text(ui, &length));
+
+        let current = line.kind;
+        let mut kind = current;
+        widgets::prop_row(ui, "Marks", |ui| {
+            egui::ComboBox::from_id_salt(("line kind", pi, li)).selected_text(current.label()).show_ui(ui, |ui| {
+                let kinds = [
+                    (LineKind::Mark, "A reference marking; no effect on the garment"),
+                    (LineKind::Stitch, "Where to stitch or place something: dart legs, topstitching, a pocket"),
+                    (LineKind::DEFAULT_FOLD, "A crease pressed into the fabric"),
+                    (LineKind::LengthenShorten, "Where to cut and spread or overlap to change the length"),
+                ];
+                for (k, tip) in kinds {
+                    let same = std::mem::discriminant(&k) == std::mem::discriminant(&current);
+                    if ui.selectable_label(same, k.label()).on_hover_text(tip).clicked() && !same {
+                        kind = k;
+                    }
+                }
+            });
+        });
+        let mut begin_edit = kind != current;
+        if let LineKind::Fold { angle } = &mut kind {
+            widgets::prop_row(ui, "Fold angle", |ui| {
+                let r = ui
+                    .add(egui::DragValue::new(angle).range(0.0..=360.0).suffix("°"))
+                    .on_hover_text("Angle between the two sides: 180° is flat, below folds towards the front, above towards the back");
+                begin_edit |= r.drag_started() || r.gained_focus();
+            });
+        }
+        if begin_edit {
+            self.checkpoint();
+        }
+        self.pattern.pieces[pi].internals[li].kind = kind;
+        let delete = widgets::prop_row(ui, "", |ui| ui.button("Delete line").clicked());
+        if delete {
+            self.delete_selection();
+        }
+    }
+
     /// Several points selected: set their type or clear their handles.
     fn points_card(&mut self, ui: &mut egui::Ui) {
         let count = format!("{} points", self.selected_points.len());
@@ -472,7 +531,7 @@ impl App {
         widgets::title(ui, &count);
         widgets::subtitle(ui, if one_piece { &name } else { "on several pieces" });
         let kinds: Vec<PointKind> =
-            self.selected_points.iter().map(|r| self.pattern.pieces[r.piece].points[r.point].kind).collect();
+            self.selected_points.iter().map(|r| r.get(&self.pattern).kind).collect();
         let chosen = match kinds[..] {
             [first, ..] if kinds.iter().all(|&k| k == first) => Some(usize::from(first == PointKind::Curve)),
             _ => None,
@@ -484,7 +543,7 @@ impl App {
             None => {}
         }
         let any_handles =
-            self.selected_points.iter().any(|r| self.pattern.pieces[r.piece].points[r.point].has_handles());
+            self.selected_points.iter().any(|r| r.get(&self.pattern).has_handles());
         let clear = widgets::prop_row(ui, "Handles", |ui| {
             ui.add_enabled(any_handles, egui::Button::new("Clear"))
                 .on_hover_text("Remove explicit handles (curve points go back to automatic smoothing)")
@@ -504,13 +563,17 @@ impl App {
             Some(_) => return self.select_piece(r.piece),
             None => {}
         }
-        let kind = match self.pattern.pieces[r.piece].points[r.point].kind {
+        let kind = match r.get(&self.pattern).kind {
             PointKind::Turn => "corner",
             PointKind::Curve => "curve point",
         };
         widgets::title(ui, &format!("p{}", r.point));
-        widgets::subtitle(ui, &format!("A {kind} of {name}"));
-        let mut p = self.pattern.pieces[r.piece].points[r.point];
+        let on = match r.line {
+            Some(li) => format!("internal line {} of {name}", li + 1),
+            None => name.clone(),
+        };
+        widgets::subtitle(ui, &format!("A {kind} of {on}"));
+        let mut p = *r.get(&self.pattern);
         let mut begin_edit = false;
         let units = self.settings.lengths();
         for (label, v) in [("X", &mut p.pos.x), ("Y", &mut p.pos.y)] {
@@ -537,13 +600,13 @@ impl App {
         if begin_edit || kind.is_some() || clear_handles {
             self.checkpoint();
         }
-        let piece = &mut self.pattern.pieces[r.piece];
-        piece.points[r.point].pos = p.pos;
+        let path = r.path().get_mut(&mut self.pattern);
+        path.points_mut()[r.point].pos = p.pos;
         if let Some(kind) = kind {
-            piece.set_point_kind(r.point, kind);
+            path.set_point_kind(r.point, kind);
         }
         if clear_handles {
-            piece.clear_handles(r.point);
+            path.clear_handles(r.point);
         }
     }
 
@@ -958,10 +1021,10 @@ mod tests {
         assert_eq!(app.subject(), Subject::Segment(0, 1));
         app.selected_segments.push((0, 2));
         assert_eq!(app.subject(), Subject::Piece(0));
-        let p = PointRef { piece: 0, point: 2 };
+        let p = PointRef::outline(0, 2);
         app.selected_points = vec![p];
         assert_eq!(app.subject(), Subject::Point(p));
-        app.selected_points.push(PointRef { piece: 0, point: 3 });
+        app.selected_points.push(PointRef::outline(0, 3));
         assert_eq!(app.subject(), Subject::Points);
         app.selected_seams = vec![1];
         assert_eq!(app.subject(), Subject::Seam(1));

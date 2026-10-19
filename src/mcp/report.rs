@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 
-use crate::model::{Pattern, Piece, PointKind, Vec2};
+use crate::model::{Pattern, Piece, PointKind, Polycurve, Vec2};
 use crate::sewing::EdgeSpan;
 use crate::units::Units;
 

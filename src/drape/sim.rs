@@ -14,7 +14,7 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use clothes3d_core::mesh::{GarmentMesh, MeshOptions, PieceMesh, mesh_pattern};
-use clothes3d_core::model::{Pattern, Piece, Vec2};
+use clothes3d_core::model::{Pattern, Piece, Polycurve, Vec2};
 use clothes3d_sim::glam::{DVec3, Vec3};
 use clothes3d_sim::{Cloth, Collider, Fabric, PieceSetup, SimParams, rayon};
 use eframe::egui;

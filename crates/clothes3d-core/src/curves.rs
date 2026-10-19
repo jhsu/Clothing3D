@@ -1,7 +1,7 @@
 //! Editing Bézier handles: dragging handles (mirrored for smooth points),
 //! bending a segment through a dragged point, straightening and smoothing.
 
-use crate::model::{Piece, PointKind, Vec2};
+use crate::model::{PointKind, Polycurve, Vec2};
 
 /// Which of a point's two handles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,7 +15,8 @@ fn normalized(v: Vec2) -> Option<Vec2> {
     (len > 1e-12).then(|| v * (1.0 / len))
 }
 
-impl Piece {
+/// Handle and curve editing, for outlines and internal lines alike.
+pub trait CurveEdit: Polycurve {
     /// Whether point `i` has a segment arriving at it.
     fn has_in_segment(&self, i: usize) -> bool {
         self.prev(i).is_some()
@@ -28,8 +29,8 @@ impl Piece {
 
     /// Handles drawn for editing point `i`: explicit handles, plus automatic
     /// ones on curve points. Sides without a segment are `None`.
-    pub fn visible_handles(&self, i: usize) -> (Option<Vec2>, Option<Vec2>) {
-        let p = &self.points[i];
+    fn visible_handles(&self, i: usize) -> (Option<Vec2>, Option<Vec2>) {
+        let p = &self.points()[i];
         let show = |explicit: Option<Vec2>, auto: Vec2, has_seg: bool| {
             has_seg
                 .then(|| explicit.or((p.kind == PointKind::Curve).then_some(auto)))
@@ -43,15 +44,15 @@ impl Piece {
 
     /// Replace a curve point's automatic handles with explicit ones of the
     /// same shape, so later edits to neighbors don't change its curve.
-    pub fn materialize_handles(&mut self, i: usize) {
-        if self.points[i].kind != PointKind::Curve {
+    fn materialize_handles(&mut self, i: usize) {
+        if self.points()[i].kind != PointKind::Curve {
             return;
         }
-        if self.points[i].handle_in.is_none() && self.has_in_segment(i) {
-            self.points[i].handle_in = Some(self.in_handle(i));
+        if self.points()[i].handle_in.is_none() && self.has_in_segment(i) {
+            self.points_mut()[i].handle_in = Some(self.in_handle(i));
         }
-        if self.points[i].handle_out.is_none() && self.has_out_segment(i) {
-            self.points[i].handle_out = Some(self.out_handle(i));
+        if self.points()[i].handle_out.is_none() && self.has_out_segment(i) {
+            self.points_mut()[i].handle_out = Some(self.out_handle(i));
         }
     }
 
@@ -59,13 +60,13 @@ impl Piece {
     /// opposite handle mirrors it (same length, opposite direction) when
     /// `mirror`; without `mirror` the handles are broken apart and the point
     /// becomes a turn point (corner). Turn points' handles move independently.
-    pub fn set_handle(&mut self, i: usize, side: HandleSide, offset: Vec2, mirror: bool) {
+    fn set_handle(&mut self, i: usize, side: HandleSide, offset: Vec2, mirror: bool) {
         self.materialize_handles(i);
         let has_other = match side {
             HandleSide::In => self.has_out_segment(i),
             HandleSide::Out => self.has_in_segment(i),
         };
-        let p = &mut self.points[i];
+        let p = &mut self.points_mut()[i];
         let smooth = p.kind == PointKind::Curve;
         match side {
             HandleSide::In => p.handle_in = Some(offset),
@@ -85,10 +86,10 @@ impl Piece {
     /// Control handles `(out of start, into end)` of segment `seg`, as offsets.
     /// Straight segments get handles a third of the way along the chord, so
     /// bending one starts from an evenly parameterized straight line.
-    pub fn segment_handles(&self, seg: usize) -> (Vec2, Vec2) {
+    fn segment_handles(&self, seg: usize) -> (Vec2, Vec2) {
         let (a, b) = self.segment_ends(seg);
         if !self.segment_is_curved(seg) {
-            let chord = self.points[b].pos - self.points[a].pos;
+            let chord = self.points()[b].pos - self.points()[a].pos;
             return (chord * (1.0 / 3.0), chord * (-1.0 / 3.0));
         }
         (self.out_handle(a), self.in_handle(b))
@@ -97,21 +98,21 @@ impl Piece {
     /// Set the handles of segment `seg` (see [`Self::segment_handles`]). The
     /// far handle of a smooth end point is turned to stay collinear, keeping
     /// its length, so the neighboring segment stays smoothly joined.
-    pub fn set_segment_handles(&mut self, seg: usize, out_a: Vec2, in_b: Vec2) {
+    fn set_segment_handles(&mut self, seg: usize, out_a: Vec2, in_b: Vec2) {
         let (a, b) = self.segment_ends(seg);
         self.materialize_handles(a);
         self.materialize_handles(b);
-        self.points[a].handle_out = Some(out_a);
-        self.points[b].handle_in = Some(in_b);
+        self.points_mut()[a].handle_out = Some(out_a);
+        self.points_mut()[b].handle_in = Some(in_b);
         let keep_collinear = |far: Option<Vec2>, near: Vec2| -> Option<Vec2> {
             let far = far?;
             Some(normalized(near).map_or(far, |d| d * -far.length()))
         };
-        if self.points[a].kind == PointKind::Curve {
-            self.points[a].handle_in = keep_collinear(self.points[a].handle_in, out_a);
+        if self.points()[a].kind == PointKind::Curve {
+            self.points_mut()[a].handle_in = keep_collinear(self.points()[a].handle_in, out_a);
         }
-        if self.points[b].kind == PointKind::Curve {
-            self.points[b].handle_out = keep_collinear(self.points[b].handle_out, in_b);
+        if self.points()[b].kind == PointKind::Curve {
+            self.points_mut()[b].handle_out = keep_collinear(self.points()[b].handle_out, in_b);
         }
     }
 
@@ -119,7 +120,7 @@ impl Piece {
     /// `delta`, starting from handles `start` (as returned by
     /// [`Self::segment_handles`] when the drag began). Both handles move by
     /// the same amount, which moves `B(t)` by exactly `delta`.
-    pub fn bend_segment(&mut self, seg: usize, t: f64, start: (Vec2, Vec2), delta: Vec2) {
+    fn bend_segment(&mut self, seg: usize, t: f64, start: (Vec2, Vec2), delta: Vec2) {
         let t = t.clamp(0.05, 0.95);
         let k = 1.0 / (3.0 * t * (1.0 - t));
         let d = delta * k;
@@ -128,20 +129,20 @@ impl Piece {
 
     /// Make segment `seg` straight. Its end points become turn points; their
     /// handles on the neighboring segments are kept, so neighbors don't change.
-    pub fn straighten_segment(&mut self, seg: usize) {
+    fn straighten_segment(&mut self, seg: usize) {
         let (a, b) = self.segment_ends(seg);
         self.materialize_handles(a);
         self.materialize_handles(b);
-        self.points[a].handle_out = None;
-        self.points[b].handle_in = None;
-        self.points[a].kind = PointKind::Turn;
-        self.points[b].kind = PointKind::Turn;
+        self.points_mut()[a].handle_out = None;
+        self.points_mut()[b].handle_in = None;
+        self.points_mut()[a].kind = PointKind::Turn;
+        self.points_mut()[b].kind = PointKind::Turn;
     }
 
     /// Change point `i`'s kind. Becoming a curve point lines up existing
     /// explicit handles so the point is actually smooth.
-    pub fn set_point_kind(&mut self, i: usize, kind: PointKind) {
-        let p = &mut self.points[i];
+    fn set_point_kind(&mut self, i: usize, kind: PointKind) {
+        let p = &mut self.points_mut()[i];
         p.kind = kind;
         if kind == PointKind::Curve
             && let (Some(hin), Some(hout)) = (p.handle_in, p.handle_out)
@@ -153,16 +154,18 @@ impl Piece {
     }
 
     /// Remove point `i`'s explicit handles (curve points fall back to automatic smoothing).
-    pub fn clear_handles(&mut self, i: usize) {
-        self.points[i].handle_in = None;
-        self.points[i].handle_out = None;
+    fn clear_handles(&mut self, i: usize) {
+        self.points_mut()[i].handle_in = None;
+        self.points_mut()[i].handle_out = None;
     }
 }
+
+impl<T: Polycurve + ?Sized> CurveEdit for T {}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Point;
+    use crate::model::{Piece, Point};
 
     fn square() -> Piece {
         let mut p = Piece::new("sq");

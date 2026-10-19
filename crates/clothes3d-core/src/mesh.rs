@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use spade::handles::FixedVertexHandle;
 use spade::{AngleLimit, ConstrainedDelaunayTriangulation, Point2, RefinementParameters, Triangulation};
 
-use crate::model::{Pattern, Piece, PointKind, Vec2};
+use crate::model::{Pattern, Piece, PointKind, Polycurve, Vec2};
 use crate::sewing::{EdgeSpan, OutlinePos, SPAN_SAMPLES};
 
 /// Default target edge length (mm), CLO's default particle distance.

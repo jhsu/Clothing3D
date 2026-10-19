@@ -6,8 +6,8 @@
 //! - a `Piece` boundary is a closed polyline (AAMA layer 1)
 //! - each boundary point is either a turn point (layer 2) or a curve point
 //!   (layer 3); curve points are smoothly interpolated by readers
-//! - internal lines, notches, grain lines, etc. will be added as extra
-//!   collections on `Piece`.
+//! - internal lines (layer 8) are stored on their `Piece`; notches, grain
+//!   lines, etc. will be added as further collections.
 //!
 //! Curved segments are cubic Béziers. A point's optional handles set the
 //! control points explicitly; where a handle is absent, curve points get an
@@ -16,6 +16,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::curves::CurveEdit;
 use crate::sewing::Seam;
 use crate::symmetry::Symmetry;
 
@@ -188,6 +189,76 @@ pub struct Piece {
     /// places it automatically.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arrangement: Option<Arrangement>,
+    /// Lines drawn inside the piece, in the same coordinates as `points`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub internals: Vec<InternalLine>,
+}
+
+/// A line drawn inside a piece: a marking such as a dart leg, a placement
+/// or stitch line, a fold, or a lengthen/shorten line.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct InternalLine {
+    pub points: Vec<Point>,
+    /// Closed into a shape (e.g. a pocket outline or a cutout).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub closed: bool,
+    #[serde(default)]
+    pub kind: LineKind,
+}
+
+/// What an internal line marks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "type")]
+pub enum LineKind {
+    /// A reference marking with no effect on the garment.
+    #[default]
+    Mark,
+    /// A stitch or placement line: darts, topstitching, where a pocket or
+    /// zipper goes.
+    Stitch,
+    /// A crease the fabric is pressed along. `angle` is the fold angle in
+    /// degrees between the two sides: 180 is flat, below 180 folds towards
+    /// the front, above towards the back.
+    Fold { angle: f64 },
+    /// Where to cut and spread or overlap the piece to adjust its length.
+    LengthenShorten,
+}
+
+impl LineKind {
+    pub const DEFAULT_FOLD: Self = Self::Fold { angle: 90.0 };
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Mark => "Mark",
+            Self::Stitch => "Stitch line",
+            Self::Fold { .. } => "Fold line",
+            Self::LengthenShorten => "Lengthen/shorten",
+        }
+    }
+}
+
+impl InternalLine {
+    pub fn new(points: Vec<Point>) -> Self {
+        Self { points, ..Self::default() }
+    }
+}
+
+impl Polycurve for InternalLine {
+    fn points(&self) -> &[Point] {
+        &self.points
+    }
+
+    fn points_mut(&mut self) -> &mut Vec<Point> {
+        &mut self.points
+    }
+
+    fn closed(&self) -> bool {
+        self.closed
+    }
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// A piece's starting place for draping: wrapped around one of the body's
@@ -235,171 +306,15 @@ const CURVE_SAMPLES: usize = 32;
 
 impl Piece {
     pub fn new(name: impl Into<String>) -> Self {
-        Self { id: 0, name: name.into(), points: Vec::new(), closed: false, seam_allowance: 0.0, arrangement: None }
-    }
-
-    pub fn segment_count(&self) -> usize {
-        match (self.points.len(), self.closed) {
-            (0 | 1, _) => 0,
-            (n, true) => n,
-            (n, false) => n - 1,
+        Self {
+            id: 0,
+            name: name.into(),
+            points: Vec::new(),
+            closed: false,
+            seam_allowance: 0.0,
+            arrangement: None,
+            internals: Vec::new(),
         }
-    }
-
-    /// Index of the point following `i`, honoring closure.
-    pub fn next(&self, i: usize) -> Option<usize> {
-        let n = self.points.len();
-        if i + 1 < n {
-            Some(i + 1)
-        } else if self.closed && n > 1 {
-            Some(0)
-        } else {
-            None
-        }
-    }
-
-    pub fn prev(&self, i: usize) -> Option<usize> {
-        let n = self.points.len();
-        if i > 0 {
-            Some(i - 1)
-        } else if self.closed && n > 1 {
-            Some(n - 1)
-        } else {
-            None
-        }
-    }
-
-    /// Automatic tangent at point `i` (Catmull-Rom). Turn points have a zero
-    /// tangent, so a segment between two turn points is a straight line.
-    pub(crate) fn auto_tangent(&self, i: usize) -> Vec2 {
-        let p = &self.points[i];
-        if p.kind == PointKind::Turn {
-            return Vec2::default();
-        }
-        let prev = self.prev(i).map_or(p.pos, |j| self.points[j].pos);
-        let next = self.next(i).map_or(p.pos, |j| self.points[j].pos);
-        (next - prev) * 0.5
-    }
-
-    pub fn segment_is_curved(&self, seg: usize) -> bool {
-        let Some(b) = self.next(seg) else { return false };
-        let (pa, pb) = (&self.points[seg], &self.points[b]);
-        pa.kind == PointKind::Curve
-            || pb.kind == PointKind::Curve
-            || pa.handle_out.is_some()
-            || pb.handle_in.is_some()
-    }
-
-    /// Effective outgoing handle of point `i`: explicit, else the automatic
-    /// one for curve points (a third of the tangent, Hermite-equivalent).
-    pub fn out_handle(&self, i: usize) -> Vec2 {
-        self.points[i].handle_out.unwrap_or_else(|| self.auto_tangent(i) * (1.0 / 3.0))
-    }
-
-    /// Effective incoming handle of point `i` (see [`Self::out_handle`]).
-    pub fn in_handle(&self, i: usize) -> Vec2 {
-        self.points[i].handle_in.unwrap_or_else(|| self.auto_tangent(i) * (-1.0 / 3.0))
-    }
-
-    /// Absolute Bézier points `[p0, c0, c1, p1]` of segment `seg`.
-    pub fn segment_bezier(&self, seg: usize) -> [Vec2; 4] {
-        let b = self.next(seg).expect("segment index out of range");
-        let (p0, p1) = (self.points[seg].pos, self.points[b].pos);
-        [p0, p0 + self.out_handle(seg), p1 + self.in_handle(b), p1]
-    }
-
-    /// Evaluate segment `seg` (from point `seg` to the next) at `t` in [0, 1].
-    pub fn eval_segment(&self, seg: usize, t: f64) -> Vec2 {
-        let b = self.next(seg).expect("segment index out of range");
-        let (p0, p1) = (self.points[seg].pos, self.points[b].pos);
-        if !self.segment_is_curved(seg) {
-            return p0.lerp(p1, t);
-        }
-        let [_, c0, c1, _] = self.segment_bezier(seg);
-        let u = 1.0 - t;
-        p0 * (u * u * u) + c0 * (3.0 * u * u * t) + c1 * (3.0 * u * t * t) + p1 * (t * t * t)
-    }
-
-    /// Sampled polyline for one segment, including both endpoints.
-    pub fn flatten_segment(&self, seg: usize) -> Vec<Vec2> {
-        if !self.segment_is_curved(seg) {
-            let b = self.next(seg).unwrap();
-            return vec![self.points[seg].pos, self.points[b].pos];
-        }
-        (0..=CURVE_SAMPLES)
-            .map(|k| self.eval_segment(seg, k as f64 / CURVE_SAMPLES as f64))
-            .collect()
-    }
-
-    /// Full outline as a polyline (closed outlines repeat the first point).
-    pub fn flatten(&self) -> Vec<Vec2> {
-        let mut out = Vec::new();
-        for seg in 0..self.segment_count() {
-            let pts = self.flatten_segment(seg);
-            let skip = usize::from(!out.is_empty());
-            out.extend(pts.into_iter().skip(skip));
-        }
-        if out.is_empty() {
-            out.extend(self.points.iter().map(|p| p.pos));
-        }
-        out
-    }
-
-    /// Closest point on the outline to `p`: `(segment, t, position, distance)`.
-    pub fn closest_on_outline(&self, p: Vec2) -> Option<(usize, f64, Vec2, f64)> {
-        let mut best: Option<(usize, f64, Vec2, f64)> = None;
-        for seg in 0..self.segment_count() {
-            let pts = self.flatten_segment(seg);
-            let n = (pts.len() - 1) as f64;
-            for (k, w) in pts.windows(2).enumerate() {
-                let (q, local_t) = closest_on_line(w[0], w[1], p);
-                let d = (q - p).length();
-                if best.is_none_or(|b| d < b.3) {
-                    best = Some((seg, (k as f64 + local_t) / n, q, d));
-                }
-            }
-        }
-        best
-    }
-
-    /// Insert a point on segment `seg` at parameter `t`. Returns its index.
-    /// A segment with handles is split exactly (de Casteljau), so its shape
-    /// is unchanged; the halves keep the original parameterization.
-    pub fn insert_on_segment(&mut self, seg: usize, t: f64) -> usize {
-        let pos = self.eval_segment(seg, t);
-        let idx = seg + 1;
-        let (a, b) = self.segment_ends(seg);
-        // Both halves keep the split segment's allowance.
-        let allowance = self.points[a].allowance;
-        if self.points[a].handle_out.is_none() && self.points[b].handle_in.is_none() {
-            let kind = if self.segment_is_curved(seg) { PointKind::Curve } else { PointKind::Turn };
-            self.points.insert(idx, Point { pos, kind, allowance, ..Point::default() });
-            return idx;
-        }
-        // Freeze automatic handles at both ends: their tangents depend on the
-        // neighbors, which are about to change.
-        self.materialize_handles(a);
-        self.materialize_handles(b);
-        let [p0, c0, c1, p1] = self.segment_bezier(seg);
-        let (q0, q1, q2) = (p0.lerp(c0, t), c0.lerp(c1, t), c1.lerp(p1, t));
-        let (r0, r1) = (q0.lerp(q1, t), q1.lerp(q2, t));
-        self.points[a].handle_out = Some(q0 - p0);
-        self.points[b].handle_in = Some(q2 - p1);
-        let mid = Point {
-            pos,
-            kind: PointKind::Curve,
-            handle_in: Some(r0 - pos),
-            handle_out: Some(r1 - pos),
-            allowance,
-        };
-        self.points.insert(idx, mid);
-        idx
-    }
-
-    /// Signed area (positive = counter-clockwise). Only meaningful when closed.
-    pub fn area(&self) -> f64 {
-        let pts = self.flatten();
-        pts.windows(2).map(|w| w[0].x * w[1].y - w[1].x * w[0].y).sum::<f64>() * 0.5
     }
 
     /// Outline polygon (without the repeated closing point) and its fill
@@ -416,31 +331,6 @@ impl Piece {
         (poly, tris)
     }
 
-    /// Whether `p` lies inside the closed outline (even-odd rule).
-    pub fn contains(&self, p: Vec2) -> bool {
-        if !self.closed {
-            return false;
-        }
-        let pts = self.flatten();
-        let mut inside = false;
-        for w in pts.windows(2) {
-            let (a, b) = (w[0], w[1]);
-            if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x) {
-                inside = !inside;
-            }
-        }
-        inside
-    }
-
-    /// Axis-aligned bounds of the outline as `(min, max)`.
-    pub fn bounds(&self) -> Option<(Vec2, Vec2)> {
-        let mut pts = self.flatten().into_iter();
-        let first = pts.next()?;
-        Some(pts.fold((first, first), |(lo, hi), p| {
-            (Vec2::new(lo.x.min(p.x), lo.y.min(p.y)), Vec2::new(hi.x.max(p.x), hi.y.max(p.y)))
-        }))
-    }
-
     /// Center of the bounding box (the pivot for rotating and flipping).
     pub fn center(&self) -> Vec2 {
         self.bounds().map_or_else(Vec2::default, |(lo, hi)| lo.lerp(hi, 0.5))
@@ -448,10 +338,9 @@ impl Piece {
 
     /// Move every point (and turn its handles) by `iso`.
     pub fn transform(&mut self, iso: &Isometry) {
-        for p in &mut self.points {
-            p.pos = iso.apply(p.pos);
-            p.handle_in = p.handle_in.map(|h| iso.linear(h));
-            p.handle_out = p.handle_out.map(|h| iso.linear(h));
+        self.transform_points(iso);
+        for line in &mut self.internals {
+            line.transform_points(iso);
         }
     }
 
@@ -477,12 +366,214 @@ impl Piece {
         self.transform(&self.flipping(horizontal));
     }
 
+    pub fn translate(&mut self, d: Vec2) {
+        self.transform(&Isometry::translation(d));
+    }
+}
+
+/// A chain of points joined by straight or curved segments: a piece's
+/// outline or an internal line. Segment `i` runs from point `i` to the next.
+pub trait Polycurve {
+    fn points(&self) -> &[Point];
+    fn points_mut(&mut self) -> &mut Vec<Point>;
+    /// Whether a last segment joins the last point back to the first.
+    fn closed(&self) -> bool;
+
+    fn segment_count(&self) -> usize {
+        match (self.points().len(), self.closed()) {
+            (0 | 1, _) => 0,
+            (n, true) => n,
+            (n, false) => n - 1,
+        }
+    }
+
+    /// Index of the point following `i`, honoring closure.
+    fn next(&self, i: usize) -> Option<usize> {
+        let n = self.points().len();
+        if i + 1 < n {
+            Some(i + 1)
+        } else if self.closed() && n > 1 {
+            Some(0)
+        } else {
+            None
+        }
+    }
+
+    fn prev(&self, i: usize) -> Option<usize> {
+        let n = self.points().len();
+        if i > 0 {
+            Some(i - 1)
+        } else if self.closed() && n > 1 {
+            Some(n - 1)
+        } else {
+            None
+        }
+    }
+
+    /// Automatic tangent at point `i` (Catmull-Rom). Turn points have a zero
+    /// tangent, so a segment between two turn points is a straight line.
+    fn auto_tangent(&self, i: usize) -> Vec2 {
+        let p = &self.points()[i];
+        if p.kind == PointKind::Turn {
+            return Vec2::default();
+        }
+        let prev = self.prev(i).map_or(p.pos, |j| self.points()[j].pos);
+        let next = self.next(i).map_or(p.pos, |j| self.points()[j].pos);
+        (next - prev) * 0.5
+    }
+
+    fn segment_is_curved(&self, seg: usize) -> bool {
+        let Some(b) = self.next(seg) else { return false };
+        let (pa, pb) = (&self.points()[seg], &self.points()[b]);
+        pa.kind == PointKind::Curve
+            || pb.kind == PointKind::Curve
+            || pa.handle_out.is_some()
+            || pb.handle_in.is_some()
+    }
+
+    /// Effective outgoing handle of point `i`: explicit, else the automatic
+    /// one for curve points (a third of the tangent, Hermite-equivalent).
+    fn out_handle(&self, i: usize) -> Vec2 {
+        self.points()[i].handle_out.unwrap_or_else(|| self.auto_tangent(i) * (1.0 / 3.0))
+    }
+
+    /// Effective incoming handle of point `i` (see [`Self::out_handle`]).
+    fn in_handle(&self, i: usize) -> Vec2 {
+        self.points()[i].handle_in.unwrap_or_else(|| self.auto_tangent(i) * (-1.0 / 3.0))
+    }
+
+    /// Absolute Bézier points `[p0, c0, c1, p1]` of segment `seg`.
+    fn segment_bezier(&self, seg: usize) -> [Vec2; 4] {
+        let b = self.next(seg).expect("segment index out of range");
+        let (p0, p1) = (self.points()[seg].pos, self.points()[b].pos);
+        [p0, p0 + self.out_handle(seg), p1 + self.in_handle(b), p1]
+    }
+
+    /// Evaluate segment `seg` (from point `seg` to the next) at `t` in [0, 1].
+    fn eval_segment(&self, seg: usize, t: f64) -> Vec2 {
+        let b = self.next(seg).expect("segment index out of range");
+        let (p0, p1) = (self.points()[seg].pos, self.points()[b].pos);
+        if !self.segment_is_curved(seg) {
+            return p0.lerp(p1, t);
+        }
+        let [_, c0, c1, _] = self.segment_bezier(seg);
+        let u = 1.0 - t;
+        p0 * (u * u * u) + c0 * (3.0 * u * u * t) + c1 * (3.0 * u * t * t) + p1 * (t * t * t)
+    }
+
+    /// Sampled polyline for one segment, including both endpoints.
+    fn flatten_segment(&self, seg: usize) -> Vec<Vec2> {
+        if !self.segment_is_curved(seg) {
+            let b = self.next(seg).unwrap();
+            return vec![self.points()[seg].pos, self.points()[b].pos];
+        }
+        (0..=CURVE_SAMPLES)
+            .map(|k| self.eval_segment(seg, k as f64 / CURVE_SAMPLES as f64))
+            .collect()
+    }
+
+    /// Full outline as a polyline (closed outlines repeat the first point).
+    fn flatten(&self) -> Vec<Vec2> {
+        let mut out = Vec::new();
+        for seg in 0..self.segment_count() {
+            let pts = self.flatten_segment(seg);
+            let skip = usize::from(!out.is_empty());
+            out.extend(pts.into_iter().skip(skip));
+        }
+        if out.is_empty() {
+            out.extend(self.points().iter().map(|p| p.pos));
+        }
+        out
+    }
+
+    /// Closest point on the outline to `p`: `(segment, t, position, distance)`.
+    fn closest_on_outline(&self, p: Vec2) -> Option<(usize, f64, Vec2, f64)> {
+        let mut best: Option<(usize, f64, Vec2, f64)> = None;
+        for seg in 0..self.segment_count() {
+            let pts = self.flatten_segment(seg);
+            let n = (pts.len() - 1) as f64;
+            for (k, w) in pts.windows(2).enumerate() {
+                let (q, local_t) = closest_on_line(w[0], w[1], p);
+                let d = (q - p).length();
+                if best.is_none_or(|b| d < b.3) {
+                    best = Some((seg, (k as f64 + local_t) / n, q, d));
+                }
+            }
+        }
+        best
+    }
+
+    /// Insert a point on segment `seg` at parameter `t`. Returns its index.
+    /// A segment with handles is split exactly (de Casteljau), so its shape
+    /// is unchanged; the halves keep the original parameterization.
+    fn insert_on_segment(&mut self, seg: usize, t: f64) -> usize {
+        let pos = self.eval_segment(seg, t);
+        let idx = seg + 1;
+        let (a, b) = self.segment_ends(seg);
+        // Both halves keep the split segment's allowance.
+        let allowance = self.points()[a].allowance;
+        if self.points()[a].handle_out.is_none() && self.points()[b].handle_in.is_none() {
+            let kind = if self.segment_is_curved(seg) { PointKind::Curve } else { PointKind::Turn };
+            self.points_mut().insert(idx, Point { pos, kind, allowance, ..Point::default() });
+            return idx;
+        }
+        // Freeze automatic handles at both ends: their tangents depend on the
+        // neighbors, which are about to change.
+        self.materialize_handles(a);
+        self.materialize_handles(b);
+        let [p0, c0, c1, p1] = self.segment_bezier(seg);
+        let (q0, q1, q2) = (p0.lerp(c0, t), c0.lerp(c1, t), c1.lerp(p1, t));
+        let (r0, r1) = (q0.lerp(q1, t), q1.lerp(q2, t));
+        self.points_mut()[a].handle_out = Some(q0 - p0);
+        self.points_mut()[b].handle_in = Some(q2 - p1);
+        let mid = Point {
+            pos,
+            kind: PointKind::Curve,
+            handle_in: Some(r0 - pos),
+            handle_out: Some(r1 - pos),
+            allowance,
+        };
+        self.points_mut().insert(idx, mid);
+        idx
+    }
+
+    /// Signed area (positive = counter-clockwise). Only meaningful when closed.
+    fn area(&self) -> f64 {
+        let pts = self.flatten();
+        pts.windows(2).map(|w| w[0].x * w[1].y - w[1].x * w[0].y).sum::<f64>() * 0.5
+    }
+
+    /// Whether `p` lies inside the closed outline (even-odd rule).
+    fn contains(&self, p: Vec2) -> bool {
+        if !self.closed() {
+            return false;
+        }
+        let pts = self.flatten();
+        let mut inside = false;
+        for w in pts.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x) {
+                inside = !inside;
+            }
+        }
+        inside
+    }
+
+    /// Axis-aligned bounds of the outline as `(min, max)`.
+    fn bounds(&self) -> Option<(Vec2, Vec2)> {
+        let mut pts = self.flatten().into_iter();
+        let first = pts.next()?;
+        Some(pts.fold((first, first), |(lo, hi), p| {
+            (Vec2::new(lo.x.min(p.x), lo.y.min(p.y)), Vec2::new(hi.x.max(p.x), hi.y.max(p.y)))
+        }))
+    }
+
     /// End point indices `(start, end)` of segment `seg`.
-    pub fn segment_ends(&self, seg: usize) -> (usize, usize) {
+    fn segment_ends(&self, seg: usize) -> (usize, usize) {
         (seg, self.next(seg).expect("segment index out of range"))
     }
 
-    pub fn segment_length(&self, seg: usize) -> f64 {
+    fn segment_length(&self, seg: usize) -> f64 {
         self.flatten_segment(seg).windows(2).map(|w| (w[1] - w[0]).length()).sum()
     }
 
@@ -490,18 +581,18 @@ impl Piece {
     /// line between the ends; the end point moves unless `move_start`. Curved
     /// segments are solved for their arc length. Returns `false` if the
     /// segment is degenerate and has no direction.
-    pub fn set_segment_length(&mut self, seg: usize, target: f64, move_start: bool) -> bool {
+    fn set_segment_length(&mut self, seg: usize, target: f64, move_start: bool) -> bool {
         let (a, b) = self.segment_ends(seg);
         let (fixed, moving) = if move_start { (b, a) } else { (a, b) };
-        let origin = self.points[fixed].pos;
-        let chord = self.points[moving].pos - origin;
+        let origin = self.points()[fixed].pos;
+        let chord = self.points()[moving].pos - origin;
         let chord_len = chord.length();
         if chord_len < 1e-9 || target <= 0.0 {
             return false;
         }
         let dir = chord * (1.0 / chord_len);
         let place = |p: &mut Self, s: f64| {
-            p.points[moving].pos = origin + dir * s;
+            p.points_mut()[moving].pos = origin + dir * s;
             p.segment_length(seg)
         };
         if !self.segment_is_curved(seg) {
@@ -522,14 +613,31 @@ impl Piece {
         true
     }
 
-    pub fn translate(&mut self, d: Vec2) {
-        for p in &mut self.points {
-            p.pos = p.pos + d;
-        }
+    fn perimeter(&self) -> f64 {
+        self.flatten().windows(2).map(|w| (w[1] - w[0]).length()).sum()
     }
 
-    pub fn perimeter(&self) -> f64 {
-        self.flatten().windows(2).map(|w| (w[1] - w[0]).length()).sum()
+    /// Move every point (and turn its handles) by `iso`.
+    fn transform_points(&mut self, iso: &Isometry) {
+        for p in self.points_mut() {
+            p.pos = iso.apply(p.pos);
+            p.handle_in = p.handle_in.map(|h| iso.linear(h));
+            p.handle_out = p.handle_out.map(|h| iso.linear(h));
+        }
+    }
+}
+
+impl Polycurve for Piece {
+    fn points(&self) -> &[Point] {
+        &self.points
+    }
+
+    fn points_mut(&mut self) -> &mut Vec<Point> {
+        &mut self.points
+    }
+
+    fn closed(&self) -> bool {
+        self.closed
     }
 }
 
@@ -647,6 +755,31 @@ mod tests {
         }
         p.closed = true;
         p
+    }
+
+    #[test]
+    fn internal_lines_move_with_their_piece() {
+        let mut p = square();
+        p.internals.push(InternalLine::new(vec![Point::turn(Vec2::new(10.0, 10.0)), Point::turn(Vec2::new(90.0, 10.0))]));
+        p.translate(Vec2::new(5.0, 0.0));
+        p.rotate(90.0);
+        let line = &p.internals[0];
+        // Rotated about the square's center (55, 50).
+        assert!((line.points[0].pos - Vec2::new(95.0, 10.0)).length() < 1e-9);
+        assert!((line.points[1].pos - Vec2::new(95.0, 90.0)).length() < 1e-9);
+        assert!((line.perimeter() - 80.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn internal_lines_round_trip_and_stay_out_of_plain_pieces() {
+        let plain = serde_json::to_string(&square()).unwrap();
+        assert!(!plain.contains("internals"));
+        let mut p = square();
+        let mut line = InternalLine::new(vec![Point::turn(Vec2::new(0.0, 0.0)), Point::turn(Vec2::new(1.0, 1.0))]);
+        line.kind = LineKind::Fold { angle: 135.0 };
+        p.internals.push(line);
+        let back: Piece = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert_eq!(back, p);
     }
 
     #[test]

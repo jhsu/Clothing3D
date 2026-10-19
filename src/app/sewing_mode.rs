@@ -23,7 +23,7 @@ impl Mode {
 
     pub fn tools(self) -> &'static [Tool] {
         match self {
-            Mode::Pattern => &[Tool::Select, Tool::Draw, Tool::AddPoint, Tool::Curve],
+            Mode::Pattern => &[Tool::Select, Tool::Draw, Tool::Line, Tool::AddPoint, Tool::Curve],
             Mode::Sewing => &[Tool::SelectSeam, Tool::Sew, Tool::SewMany],
         }
     }

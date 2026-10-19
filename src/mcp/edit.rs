@@ -5,8 +5,8 @@
 use rmcp::schemars::{self, JsonSchema};
 use serde::Deserialize;
 
-use crate::curves::HandleSide;
-use crate::model::{Isometry, Pattern, Piece, Point, PointKind, Vec2};
+use crate::curves::{CurveEdit, HandleSide};
+use crate::model::{Isometry, Pattern, Piece, Point, PointKind, Polycurve, Vec2};
 use crate::sewing::{EdgeSpan, OutlinePos, Seam, sew_proportionally};
 use crate::units::Units;
 

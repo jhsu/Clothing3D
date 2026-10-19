@@ -57,6 +57,7 @@ pub fn section_header(ui: &mut egui::Ui, title: &str, trailing: Option<&str>) {
 pub enum ToolIcon {
     Select,
     Draw,
+    Line,
     AddPoint,
     Curve,
     SelectSeam,
@@ -99,6 +100,12 @@ fn paint_tool_icon(painter: &egui::Painter, c: Pos2, icon: ToolIcon, ink: Color3
             let pen = [(3.0, 15.0), (5.0, 9.0), (12.0, 2.0), (16.0, 6.0), (9.0, 13.0)];
             painter.add(Shape::closed_line(pen.iter().map(|&(x, y)| p(x, y)).collect(), stroke));
             painter.line_segment([p(3.0, 15.0), p(7.0, 11.0)], stroke);
+        }
+        ToolIcon::Line => {
+            // A piece with a dashed line across it.
+            let piece = [(2.0, 3.0), (16.0, 3.0), (16.0, 15.0), (2.0, 15.0)];
+            painter.add(Shape::closed_line(piece.iter().map(|&(x, y)| p(x, y)).collect(), stroke));
+            painter.extend(Shape::dashed_line(&[p(5.0, 12.0), p(13.0, 6.0)], stroke, 2.5, 2.0));
         }
         ToolIcon::AddPoint => {
             painter.add(egui::epaint::QuadraticBezierShape::from_points_stroke(

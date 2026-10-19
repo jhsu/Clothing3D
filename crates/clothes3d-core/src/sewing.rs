@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{Pattern, Piece, Point, Vec2, reflect};
+use crate::model::{Pattern, Piece, Point, Polycurve, Vec2, reflect};
 
 /// Samples per curved segment when measuring spans. Finer than display
 /// sampling so lengths agree between the length readout and length matching.
@@ -528,6 +528,7 @@ impl Pattern {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::curves::CurveEdit;
     use crate::model::{Point, PointKind};
 
     fn square(x: f64) -> Piece {

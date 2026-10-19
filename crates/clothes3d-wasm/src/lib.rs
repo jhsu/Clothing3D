@@ -6,8 +6,8 @@
 //! (seams, spans, the whole pattern) as plain JS objects shaped like the
 //! JSON file format.
 
-use clothes3d_core::curves::HandleSide;
-use clothes3d_core::model::{Isometry, Pattern, Piece, Point, PointKind, Vec2};
+use clothes3d_core::curves::{CurveEdit, HandleSide};
+use clothes3d_core::model::{Isometry, Pattern, Piece, Point, PointKind, Polycurve, Vec2};
 use clothes3d_core::sewing::{EdgeSpan, OutlinePos, Seam};
 use wasm_bindgen::prelude::*;
 
