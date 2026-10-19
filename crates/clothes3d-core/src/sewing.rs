@@ -278,7 +278,9 @@ pub fn sew_proportionally(pieces: &[Piece], a: &[EdgeSpan], b: &[EdgeSpan]) -> V
 // Pattern edits that keep seams attached to their outlines.
 
 impl Pattern {
-    fn remap_positions(&mut self, piece: usize, f: impl Fn(OutlinePos) -> OutlinePos) {
+    /// Change the outline positions on `piece` (seam ends and internal
+    /// line anchors) with `f`.
+    pub(crate) fn remap_positions(&mut self, piece: usize, f: impl Fn(OutlinePos) -> OutlinePos) {
         for seam in &mut self.seams {
             for span in seam.spans_mut() {
                 if span.piece == piece {
@@ -287,6 +289,7 @@ impl Pattern {
                 }
             }
         }
+        self.remap_anchors(piece, f);
     }
 
     /// Insert a point on an outline segment, ignoring symmetry links.
@@ -326,8 +329,11 @@ impl Pattern {
         }
 
         if was_closed && !self.pieces[piece].closed {
-            // Closing segment vanished; seams on this piece can't be kept.
+            // Closing segment vanished; seams and anchors on this piece can't be kept.
             self.seams.retain(|s| s.spans().iter().all(|sp| sp.piece != piece));
+            for line in &mut self.pieces[piece].internals {
+                line.anchors = [None, None];
+            }
         } else if i == 0 && !was_closed {
             self.remap_positions(piece, |p| {
                 if p.seg == 0 { OutlinePos::new(0, 0.0) } else { OutlinePos::new(p.seg - 1, p.t) }
@@ -412,7 +418,8 @@ impl Pattern {
 
     /// Unfold a closed piece across a fold line made of the straight,
     /// contiguous, collinear segments `segs`: the piece is mirrored over that
-    /// line and both halves merge into one symmetric outline. Points inside
+    /// line and both halves merge into one symmetric outline, internal lines
+    /// and drill holes included. Points inside
     /// the fold line are dropped. Seams on the original half are kept; seams
     /// on the fold are dropped, and so are symmetry links on the piece.
     pub fn unfold(&mut self, piece: usize, segs: &[usize]) -> Result<(), &'static str> {
@@ -487,9 +494,18 @@ impl Pattern {
                 .iter()
                 .all(|sp| sp.piece != piece || (!in_fold(sp.start.seg) && !in_fold(sp.end.seg)))
         });
+        // Lines ending on the fold now end inside the piece.
+        for line in &mut self.pieces[piece].internals {
+            for a in &mut line.anchors {
+                if a.is_some_and(|a| in_fold(a.seg)) {
+                    *a = None;
+                }
+            }
+        }
         // Original segment j now starts at index (j - b) mod n.
         self.remap_positions(piece, |pos| OutlinePos::new((pos.seg + n - b) % n, pos.t));
         self.pieces[piece].points = points;
+        self.mirror_internals_across(piece, fa, fb);
         self.validate_symmetries();
         Ok((fa, fb))
     }

@@ -5,6 +5,7 @@
 pub mod allowance;
 pub mod curves;
 pub mod dxf;
+pub mod internal;
 pub mod join;
 pub mod mesh;
 pub mod model;

@@ -5,6 +5,8 @@
 //! - layer 1: boundary POLYLINE, plus "Piece Name" / "Quantity" TEXT
 //! - layer 2: turn points (POINT)
 //! - layer 3: curve points (POINT)
+//! - layer 8: internal lines, as open or closed POLYLINEs
+//! - layer 13: drill holes (POINT)
 //! - layer 14: sew line POLYLINE, for pieces with seam allowance
 //!
 //! Without seam allowance the boundary is the outline. With it, the boundary
@@ -17,7 +19,7 @@
 //! Y up) and declared with `Units: METRIC`.
 //!
 //! Not yet exported: seams (AAMA has no seam concept), notches, grain lines,
-//! internal lines, grading.
+//! grading. Internal lines all go on layer 8 whatever they mark.
 
 use std::collections::HashSet;
 use std::fmt::{Display, Write};
@@ -31,7 +33,7 @@ const TEXT_HEIGHT: f64 = 5.0;
 /// A cut-line vertex turning by more than this is exported as a turn point.
 const CORNER_DEGREES: f64 = 10.0;
 /// Layers declared in the LAYER table.
-const LAYERS: [u8; 4] = [1, 2, 3, 14];
+const LAYERS: [u8; 6] = [1, 2, 3, 8, 13, 14];
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct DxfExport {
@@ -209,11 +211,15 @@ impl DxfWriter {
 
     /// A closed POLYLINE on `layer`.
     fn polyline(&mut self, layer: u8, pts: impl Iterator<Item = Vec2>) {
+        self.polyline_closed(layer, pts, true);
+    }
+
+    fn polyline_closed(&mut self, layer: u8, pts: impl Iterator<Item = Vec2>, closed: bool) {
         self.pair(0, "POLYLINE");
         self.pair(8, layer);
         self.pair(66, 1);
         self.point(10, Vec2::default());
-        self.pair(70, 1); // closed
+        self.pair(70, u8::from(closed));
         for p in pts {
             self.pair(0, "VERTEX");
             self.pair(8, layer);
@@ -238,12 +244,19 @@ impl DxfWriter {
             self.polyline(14, boundary(piece).into_iter().map(|(p, _)| p));
         }
 
-        for &(p, kind) in &verts {
-            let layer = match kind {
-                Some(PointKind::Turn) => 2,
-                Some(PointKind::Curve) => 3,
-                None => continue,
-            };
+        for line in &piece.internals {
+            let mut pts = line.flatten();
+            if line.closed {
+                pts.pop(); // closing vertex
+            }
+            self.polyline_closed(8, pts.into_iter(), line.closed);
+        }
+
+        let marks = verts.iter().filter_map(|&(p, kind)| match kind? {
+            PointKind::Turn => Some((2, p)),
+            PointKind::Curve => Some((3, p)),
+        });
+        for (layer, p) in marks.chain(piece.drill_holes.iter().map(|&p| (13, p))) {
             self.pair(0, "POINT");
             self.pair(8, layer);
             self.point(10, p);
@@ -364,6 +377,26 @@ mod tests {
         let points = entities(&p, "POINT");
         assert_eq!(points.len(), 4);
         assert!(points.iter().all(|e| value(e, 8) == "2" && value(e, 10).parse::<f64>().unwrap().abs() > 1.0));
+    }
+
+    #[test]
+    fn internal_lines_and_drill_holes() {
+        use crate::model::InternalLine;
+        let mut piece = square("Front", 0.0);
+        let pts = |v: &[(f64, f64)]| v.iter().map(|&(x, y)| Point::turn(Vec2::new(x, y))).collect();
+        piece.internals.push(InternalLine::new(pts(&[(30.0, 0.0), (50.0, 60.0), (70.0, 0.0)])));
+        let mut pocket = InternalLine::new(pts(&[(10.0, 70.0), (40.0, 70.0), (40.0, 90.0)]));
+        pocket.closed = true;
+        piece.internals.push(pocket);
+        piece.drill_holes.push(Vec2::new(50.0, 55.0));
+        let pattern = Pattern { pieces: vec![piece], ..Default::default() };
+        let p = pairs(&export_aama(&pattern, "S").text);
+        let lines: Vec<_> = entities(&p, "POLYLINE").into_iter().filter(|e| value(e, 8) == "8").collect();
+        assert_eq!(lines.iter().map(|e| value(e, 70)).collect::<Vec<_>>(), ["0", "1"]);
+        assert_eq!(entities(&p, "VERTEX").iter().filter(|e| value(e, 8) == "8").count(), 6);
+        let drills: Vec<_> = entities(&p, "POINT").into_iter().filter(|e| value(e, 8) == "13").collect();
+        assert_eq!(drills.len(), 1);
+        assert_eq!((value(drills[0], 10), value(drills[0], 20)), ("50", "55"));
     }
 
     #[test]

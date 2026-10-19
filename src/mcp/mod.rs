@@ -430,6 +430,48 @@ impl Tools {
         self.edit("flip seam", vec![Edit::FlipSeam(p)]).await
     }
 
+    /// Draw an internal line inside a piece: a dart leg or stitch line
+    /// (`stitch`), a fold (`fold`, with `fold_angle`), a lengthen/shorten line,
+    /// or a plain marking (`mark`, the default). Ends placed exactly on the
+    /// outline stay attached to it. On symmetric pieces the mirror image is
+    /// added too. Returns the line's index on the piece.
+    #[tool]
+    async fn add_internal_line(&self, Parameters(p): Parameters<edit::AddLine>) -> Result<CallToolResult, ErrorData> {
+        self.edit("add internal line", vec![Edit::AddInternalLine(p)]).await
+    }
+
+    /// Change an internal line's points, closure, kind or fold angle;
+    /// omitted fields stay as they are.
+    #[tool]
+    async fn set_internal_line(&self, Parameters(p): Parameters<edit::SetLine>) -> Result<CallToolResult, ErrorData> {
+        self.edit("set internal line", vec![Edit::SetInternalLine(p)]).await
+    }
+
+    /// Delete an internal line. Later lines on the piece move down one index.
+    #[tool(annotations(destructive_hint = true))]
+    async fn remove_internal_line(
+        &self,
+        Parameters(p): Parameters<edit::LineOnly>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.edit("remove internal line", vec![Edit::RemoveInternalLine(p)]).await
+    }
+
+    /// Mark a drill hole: a dot inside a piece, e.g. a dart's tip or a
+    /// pocket's corners. Returns its index on the piece.
+    #[tool]
+    async fn add_drill_hole(&self, Parameters(p): Parameters<edit::AddDrillHole>) -> Result<CallToolResult, ErrorData> {
+        self.edit("add drill hole", vec![Edit::AddDrillHole(p)]).await
+    }
+
+    /// Delete a drill hole. Later holes on the piece move down one index.
+    #[tool(annotations(destructive_hint = true))]
+    async fn remove_drill_hole(
+        &self,
+        Parameters(p): Parameters<edit::DrillHoleOnly>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.edit("remove drill hole", vec![Edit::RemoveDrillHole(p)]).await
+    }
+
     /// Apply several edits as one undo step; if any fails, none apply.
     /// Indices in later edits see the effect of earlier ones.
     #[tool]

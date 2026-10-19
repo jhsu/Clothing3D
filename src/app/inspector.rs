@@ -15,6 +15,8 @@ pub(super) enum Subject {
     Segment(usize, usize),
     /// An internal line `(piece, line)`.
     Line(usize, usize),
+    /// A drill hole `(piece, hole)`.
+    Hole(usize, usize),
     Point(PointRef),
     Points,
     Seam(usize),
@@ -31,6 +33,8 @@ impl App {
             Subject::Segment(pi, seg)
         } else if let Some((pi, li)) = self.selected_line {
             Subject::Line(pi, li)
+        } else if let Some((pi, h)) = self.selected_hole {
+            Subject::Hole(pi, h)
         } else if let Some(r) = self.single_point() {
             Subject::Point(r)
         } else if self.selected_points.len() > 1 {
@@ -71,6 +75,7 @@ impl App {
                 Subject::Piece(pi) => self.piece_card(ui, pi),
                 Subject::Segment(pi, seg) => self.segment_card(ui, pi, seg),
                 Subject::Line(pi, li) => self.line_card(ui, pi, li),
+                Subject::Hole(pi, h) => self.hole_card(ui, pi, h),
                 Subject::Point(r) => self.point_card(ui, r),
                 Subject::Points => self.points_card(ui),
                 Subject::Seam(i) => self.seam_card(ui, i),
@@ -478,6 +483,18 @@ impl App {
         widgets::subtitle(ui, &format!("{name} · {} points · {shape}", line.points.len()));
         let length = self.settings.lengths().format(line.perimeter());
         widgets::prop_row(ui, "Length", |ui| widgets::value_text(ui, &length));
+        if !line.closed {
+            let ends = match line.anchors {
+                [Some(_), Some(_)] => "both on the outline",
+                [Some(_), None] => "start on the outline",
+                [None, Some(_)] => "end on the outline",
+                [None, None] => "free",
+            };
+            widgets::prop_row(ui, "Ends", |ui| {
+                ui.label(egui::RichText::new(ends).color(theme::MUTED))
+                    .on_hover_text("Ends on the outline stay attached to it when the outline changes")
+            });
+        }
 
         let current = line.kind;
         let mut kind = current;
@@ -497,7 +514,15 @@ impl App {
                 }
             });
         });
-        let mut begin_edit = kind != current;
+        let mut closed = line.closed;
+        let can_close = line.points.len() >= 3;
+        widgets::prop_row(ui, "Shape", |ui| {
+            ui.add_enabled_ui(can_close, |ui| widgets::checkbox(ui, &mut closed, "Closed"))
+                .inner
+                .on_hover_text("Join the last point back to the first, e.g. for a pocket outline")
+                .on_disabled_hover_text("A closed line needs at least 3 points")
+        });
+        let mut begin_edit = kind != current || closed != line.closed;
         if let LineKind::Fold { angle } = &mut kind {
             widgets::prop_row(ui, "Fold angle", |ui| {
                 let r = ui
@@ -509,9 +534,39 @@ impl App {
         if begin_edit {
             self.checkpoint();
         }
-        self.pattern.pieces[pi].internals[li].kind = kind;
+        let line = &mut self.pattern.pieces[pi].internals[li];
+        line.kind = kind;
+        line.closed = closed;
         let delete = widgets::prop_row(ui, "", |ui| ui.button("Delete line").clicked());
         if delete {
+            self.delete_selection();
+        }
+    }
+
+    /// One drill hole: its position.
+    fn hole_card(&mut self, ui: &mut egui::Ui, pi: usize, h: usize) {
+        let name = self.pattern.pieces[pi].name.clone();
+        match widgets::card_header(ui, "DRILL HOLE", &["Pattern", &name, &format!("Hole {}", h + 1)]) {
+            Some(0) => return self.clear_selection(),
+            Some(_) => return self.select_piece(pi),
+            None => {}
+        }
+        widgets::title(ui, &format!("Hole {}", h + 1));
+        widgets::subtitle(ui, &format!("A drill hole in {name}"));
+        let mut at = self.pattern.pieces[pi].drill_holes[h];
+        let mut begin_edit = false;
+        let units = self.settings.lengths();
+        for (label, v) in [("X", &mut at.x), ("Y", &mut at.y)] {
+            widgets::prop_row(ui, label, |ui| {
+                let resp = length_value(ui, v, units, f64::MIN..=f64::MAX);
+                begin_edit |= resp.drag_started() || resp.gained_focus();
+            });
+        }
+        if begin_edit {
+            self.checkpoint();
+        }
+        self.pattern.pieces[pi].drill_holes[h] = at;
+        if widgets::prop_row(ui, "", |ui| ui.button("Delete hole").clicked()) {
             self.delete_selection();
         }
     }

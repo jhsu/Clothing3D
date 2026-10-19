@@ -240,7 +240,7 @@ impl Pattern {
             Some(_) => 2,
             None => 0,
         });
-        let mut changed = false;
+        let mut changed = self.mirror_internals(before);
         for (src, old) in points {
             changed |= self.spread_shape(src, old);
         }

@@ -193,6 +193,34 @@ pub fn render_png(pattern: &Pattern, opts: &RenderOptions) -> Result<Vec<u8>, St
         }
     }
 
+    // Internal lines dashed, drill holes as crossed circles.
+    for &i in &shown {
+        let piece = &pattern.pieces[i];
+        for (li, line) in piece.internals.iter().enumerate() {
+            let pts = line.flatten();
+            if let Some(path) = c.path(&pts, false) {
+                c.stroke(&path, seg_ink, 1.25, true);
+            }
+            if opts.point_labels {
+                let (x, y) = c.to_px(crate::sewing::point_at_fraction(&pts, 0.5));
+                c.label(&format!("L{li}"), (x, y), seg_ink, FONT_PX - 1.0);
+            }
+        }
+        for (h, &at) in piece.drill_holes.iter().enumerate() {
+            let (x, y) = c.to_px(at);
+            let mut pb = PathBuilder::new();
+            pb.push_circle(x, y, 4.0);
+            if let Some(path) = pb.finish() {
+                c.stroke(&path, ink, 1.25, false);
+            }
+            c.line((x - 6.0, y), (x + 6.0, y), ink, 1.25);
+            c.line((x, y - 6.0), (x, y + 6.0), ink, 1.25);
+            if opts.point_labels {
+                c.label(&format!("h{h}"), (x + 10.0, y - 10.0), ink, FONT_PX - 1.0);
+            }
+        }
+    }
+
     if opts.seams {
         for (si, seam) in pattern.seams.iter().enumerate() {
             let spans = seam.spans();

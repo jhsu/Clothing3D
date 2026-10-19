@@ -6,7 +6,7 @@ use rmcp::schemars::{self, JsonSchema};
 use serde::Deserialize;
 
 use crate::curves::{CurveEdit, HandleSide};
-use crate::model::{Isometry, Pattern, Piece, Point, PointKind, Polycurve, Vec2};
+use crate::model::{InternalLine, Isometry, LineKind, Pattern, Piece, Point, PointKind, Polycurve, Vec2};
 use crate::sewing::{EdgeSpan, OutlinePos, Seam, sew_proportionally};
 use crate::units::Units;
 
@@ -423,6 +423,94 @@ pub struct SeamOnly {
     pub seam: usize,
 }
 
+/// What an internal line marks.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LineKindSpec {
+    /// A reference marking with no effect on the garment.
+    Mark,
+    /// A stitch or placement line: dart legs, topstitching, where a pocket
+    /// or zipper goes.
+    Stitch,
+    /// A crease the fabric is pressed along (see `fold_angle`).
+    Fold,
+    /// Where to cut and spread or overlap to change the length.
+    LengthenShorten,
+}
+
+/// The line kind for `spec`, with a fold's angle from `angle` or `keep`
+/// (the line's current kind), else the default.
+fn line_kind(spec: LineKindSpec, angle: Option<f64>, keep: LineKind) -> Result<LineKind, String> {
+    if let Some(a) = angle
+        && !(0.0..=360.0).contains(&a)
+    {
+        return Err(format!("fold_angle must be between 0 and 360 degrees, got {a}"));
+    }
+    Ok(match spec {
+        LineKindSpec::Mark => LineKind::Mark,
+        LineKindSpec::Stitch => LineKind::Stitch,
+        LineKindSpec::LengthenShorten => LineKind::LengthenShorten,
+        LineKindSpec::Fold => match (angle, keep) {
+            (Some(angle), _) => LineKind::Fold { angle },
+            (None, k @ LineKind::Fold { .. }) => k,
+            (None, _) => LineKind::DEFAULT_FOLD,
+        },
+    })
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct AddLine {
+    pub piece: PieceRef,
+    /// The line's points in order (at least 2). Points on the piece's
+    /// outline stay attached to it when the outline changes.
+    pub points: Vec<PointSpec>,
+    /// Closed into a shape, e.g. a pocket outline (default false; needs 3+ points).
+    #[serde(default)]
+    pub closed: bool,
+    /// Default `mark`.
+    #[serde(default)]
+    pub kind: Option<LineKindSpec>,
+    /// For folds: degrees between the two sides; 180 is flat, below 180
+    /// folds towards the front, above towards the back (default 90).
+    #[serde(default)]
+    pub fold_angle: Option<f64>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct SetLine {
+    pub piece: PieceRef,
+    /// Index of the internal line on the piece.
+    pub line: usize,
+    /// Replace the points. Omit to keep them.
+    #[serde(default)]
+    pub points: Option<Vec<PointSpec>>,
+    #[serde(default)]
+    pub closed: Option<bool>,
+    #[serde(default)]
+    pub kind: Option<LineKindSpec>,
+    /// For folds; setting it on another kind makes the line a fold.
+    #[serde(default)]
+    pub fold_angle: Option<f64>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct LineOnly {
+    pub piece: PieceRef,
+    pub line: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct AddDrillHole {
+    pub piece: PieceRef,
+    pub at: Xy,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct DrillHoleOnly {
+    pub piece: PieceRef,
+    pub hole: usize,
+}
+
 /// One pattern edit, tagged by `op`.
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -450,6 +538,11 @@ pub enum Edit {
     SewMany(SewMany),
     RemoveSeam(SeamOnly),
     FlipSeam(SeamOnly),
+    AddInternalLine(AddLine),
+    SetInternalLine(SetLine),
+    RemoveInternalLine(LineOnly),
+    AddDrillHole(AddDrillHole),
+    RemoveDrillHole(DrillHoleOnly),
 }
 
 /// What an edit did, for the reply.
@@ -498,6 +591,24 @@ fn check_segment(piece: &Piece, seg: usize) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("segment {seg} doesn't exist ({:?} has {} segments)", piece.name, piece.segment_count()))
+    }
+}
+
+fn check_line(piece: &Piece, i: usize) -> Result<(), String> {
+    if i < piece.internals.len() {
+        Ok(())
+    } else {
+        Err(format!("internal line {i} doesn't exist ({:?} has {} lines)", piece.name, piece.internals.len()))
+    }
+}
+
+/// Points for an internal line, checking there are enough for `closed`.
+fn line_points(specs: &[PointSpec], closed: bool, u: Units) -> Result<Vec<Point>, String> {
+    let pts = points(specs, u)?;
+    match (pts.len(), closed) {
+        (0 | 1, _) => Err("an internal line needs at least 2 points".into()),
+        (2, true) => Err("a closed internal line needs at least 3 points".into()),
+        _ => Ok(pts),
     }
 }
 
@@ -845,6 +956,68 @@ impl Edit {
                 pattern.seams.remove(e.seam);
                 Ok(Outcome::default())
             }
+            Edit::AddInternalLine(e) => {
+                let i = e.piece.resolve(pattern)?;
+                let mut line = InternalLine::new(line_points(&e.points, e.closed, u)?);
+                line.closed = e.closed;
+                // A fold angle alone makes it a fold.
+                let fold = e.fold_angle.map(|_| LineKindSpec::Fold);
+                let spec = e.kind.or(fold).unwrap_or(LineKindSpec::Mark);
+                line.kind = line_kind(spec, e.fold_angle, LineKind::Mark)?;
+                let lines = &mut pattern.pieces[i].internals;
+                lines.push(line);
+                Ok(Outcome { created: Some(("internal_line", lines.len() - 1)), ..Outcome::piece(i) })
+            }
+            Edit::SetInternalLine(e) => {
+                let i = e.piece.resolve(pattern)?;
+                check_line(&pattern.pieces[i], e.line)?;
+                let line = &pattern.pieces[i].internals[e.line];
+                let closed = e.closed.unwrap_or(line.closed);
+                let pts = match &e.points {
+                    Some(specs) => line_points(specs, closed, u)?,
+                    None if closed && line.points.len() < 3 => {
+                        return Err("a closed internal line needs at least 3 points".into());
+                    }
+                    None => line.points.clone(),
+                };
+                let spec = e.kind.or(e.fold_angle.map(|_| LineKindSpec::Fold));
+                let kind = spec.map(|k| line_kind(k, e.fold_angle, line.kind)).transpose()?;
+                let line = &mut pattern.pieces[i].internals[e.line];
+                line.points = pts;
+                line.closed = closed;
+                if let Some(kind) = kind {
+                    line.kind = kind;
+                }
+                Ok(Outcome::piece(i))
+            }
+            Edit::RemoveInternalLine(e) => {
+                let i = e.piece.resolve(pattern)?;
+                check_line(&pattern.pieces[i], e.line)?;
+                let lines = &mut pattern.pieces[i].internals;
+                lines.remove(e.line);
+                let mut out = Outcome::piece(i);
+                if e.line < lines.len() {
+                    out.notes.push(format!("internal lines after {} moved down one index", e.line));
+                }
+                Ok(out)
+            }
+            Edit::AddDrillHole(e) => {
+                let i = e.piece.resolve(pattern)?;
+                let at = e.at.mm(u)?;
+                let holes = &mut pattern.pieces[i].drill_holes;
+                holes.push(at);
+                Ok(Outcome { created: Some(("drill_hole", holes.len() - 1)), ..Outcome::piece(i) })
+            }
+            Edit::RemoveDrillHole(e) => {
+                let i = e.piece.resolve(pattern)?;
+                let piece = &mut pattern.pieces[i];
+                if e.hole >= piece.drill_holes.len() {
+                    let n = piece.drill_holes.len();
+                    return Err(format!("drill hole {} doesn't exist ({:?} has {n})", e.hole, piece.name));
+                }
+                piece.drill_holes.remove(e.hole);
+                Ok(Outcome::piece(i))
+            }
             Edit::FlipSeam(e) => {
                 check_seam(pattern, e.seam)?;
                 let seam = &mut pattern.seams[e.seam];
@@ -870,6 +1043,7 @@ pub fn apply_all(edits: &[Edit], pattern: &mut Pattern, env: &EditEnv) -> Result
             let linked: Vec<usize> = linked.flat_map(|s| [s.a, s.b]).collect();
             step.merge(Outcome { touched: linked, ..Outcome::default() });
         }
+        pattern.follow_anchors(&before);
         // Removing pieces invalidates earlier touched indices.
         out.touched.retain(|&i| i < pattern.pieces.len());
         out.merge(step);
@@ -911,6 +1085,44 @@ mod tests {
         assert_eq!(Length::Text("-1 1/2".into()).mm(inch), Ok(-1.5 * 25.4));
         assert_eq!(Length::Text("12".into()).mm(mm), Ok(12.0));
         assert!(Length::Text("wide".into()).mm(mm).is_err());
+    }
+
+    #[test]
+    fn internal_lines_and_drill_holes() {
+        let mut p = square_pattern();
+        let e = env(Units::Millimeters);
+        let edits: Vec<Edit> = json(serde_json::json!([
+            {"op": "add_internal_line", "piece": "sq", "kind": "stitch",
+             "points": [{"x": 40, "y": 0}, {"x": 50, "y": 60}, {"x": 60, "y": 0}]},
+            {"op": "add_internal_line", "piece": 0, "fold_angle": 120,
+             "points": [{"x": 80, "y": 0}, {"x": 80, "y": 100}]},
+            {"op": "add_drill_hole", "piece": 0, "at": {"x": 50, "y": 55}},
+            {"op": "set_internal_line", "piece": 0, "line": 0, "kind": "fold"},
+        ]));
+        let out = apply_all(&edits, &mut p, &e).unwrap();
+        assert_eq!(out.touched, [0]);
+        let piece = &p.pieces[0];
+        assert_eq!(piece.internals.len(), 2);
+        assert_eq!(piece.internals[0].kind, LineKind::DEFAULT_FOLD);
+        assert_eq!(piece.internals[1].kind, LineKind::Fold { angle: 120.0 });
+        // Both ends of the vertical fold sit on the outline.
+        assert!(piece.internals[1].anchors.iter().all(Option::is_some));
+        assert_eq!(piece.drill_holes, [Vec2::new(50.0, 55.0)]);
+
+        for bad in [
+            serde_json::json!({"op": "add_internal_line", "piece": 0, "points": [{"x": 1, "y": 1}]}),
+            serde_json::json!({"op": "add_internal_line", "piece": 0, "closed": true,
+                               "points": [{"x": 1, "y": 1}, {"x": 2, "y": 2}]}),
+            serde_json::json!({"op": "add_internal_line", "piece": 0, "fold_angle": 400,
+                               "points": [{"x": 1, "y": 1}, {"x": 2, "y": 2}]}),
+            serde_json::json!({"op": "set_internal_line", "piece": 0, "line": 5}),
+            serde_json::json!({"op": "remove_drill_hole", "piece": 0, "hole": 3}),
+        ] {
+            assert!(json::<Edit>(bad).apply(&mut p, &e).is_err());
+        }
+        let rm: Edit = json(serde_json::json!({"op": "remove_internal_line", "piece": 0, "line": 0}));
+        rm.apply(&mut p, &e).unwrap();
+        assert_eq!(p.pieces[0].internals.len(), 1);
     }
 
     #[test]

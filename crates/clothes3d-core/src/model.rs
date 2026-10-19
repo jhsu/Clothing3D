@@ -6,8 +6,8 @@
 //! - a `Piece` boundary is a closed polyline (AAMA layer 1)
 //! - each boundary point is either a turn point (layer 2) or a curve point
 //!   (layer 3); curve points are smoothly interpolated by readers
-//! - internal lines (layer 8) are stored on their `Piece`; notches, grain
-//!   lines, etc. will be added as further collections.
+//! - internal lines (layer 8) and drill holes (layer 13) are stored on their
+//!   `Piece`; notches, grain lines, etc. will be added as further collections.
 //!
 //! Curved segments are cubic Béziers. A point's optional handles set the
 //! control points explicitly; where a handle is absent, curve points get an
@@ -17,7 +17,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::curves::CurveEdit;
-use crate::sewing::Seam;
+use crate::sewing::{OutlinePos, Seam};
 use crate::symmetry::Symmetry;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -192,6 +192,10 @@ pub struct Piece {
     /// Lines drawn inside the piece, in the same coordinates as `points`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub internals: Vec<InternalLine>,
+    /// Drill holes: dots marking points inside the piece, such as a dart's
+    /// tip or a pocket's corners (AAMA layer 13).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drill_holes: Vec<Vec2>,
 }
 
 /// A line drawn inside a piece: a marking such as a dart leg, a placement
@@ -204,6 +208,14 @@ pub struct InternalLine {
     pub closed: bool,
     #[serde(default)]
     pub kind: LineKind,
+    /// Where the first and last points sit on the piece's outline, for an
+    /// open line ending on it (see [`crate::internal`]).
+    #[serde(default, skip_serializing_if = "no_anchors")]
+    pub anchors: [Option<OutlinePos>; 2],
+}
+
+fn no_anchors(a: &[Option<OutlinePos>; 2]) -> bool {
+    a.iter().all(Option::is_none)
 }
 
 /// What an internal line marks.
@@ -314,6 +326,7 @@ impl Piece {
             seam_allowance: 0.0,
             arrangement: None,
             internals: Vec::new(),
+            drill_holes: Vec::new(),
         }
     }
 
@@ -341,6 +354,9 @@ impl Piece {
         self.transform_points(iso);
         for line in &mut self.internals {
             line.transform_points(iso);
+        }
+        for d in &mut self.drill_holes {
+            *d = iso.apply(*d);
         }
     }
 

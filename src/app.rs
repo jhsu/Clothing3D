@@ -116,7 +116,8 @@ impl Tool {
             Tool::Line => {
                 "Click on a piece to start a line inside it: dart legs, stitch and placement lines, \
                  folds, lengthen/shorten lines. Click to add points (they snap to the outline), or type \
-                 a length + Enter. Enter or Esc ends the line; clicking its first point closes it"
+                 a length + Enter. Enter or Esc ends the line; clicking its first point closes it. \
+                 Double-click to place a drill hole"
             }
             Tool::AddPoint => "Click on an outline to insert a point",
             Tool::Curve => {
@@ -191,7 +192,7 @@ const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::Tool(Tool::SelectSeam), "Select seam tool", "V"),
     (Command::Tool(Tool::Sew), "Free sewing tool", "S"),
     (Command::Tool(Tool::SewMany), "M:N sewing tool", "M"),
-    (Command::ClosePiece, "Close piece being drawn", "Enter"),
+    (Command::ClosePiece, "Close piece or line being drawn", "Enter"),
     (Command::Undo, "Undo", "Ctrl+Z"),
     (Command::Redo, "Redo", "Ctrl+Shift+Z"),
     (Command::New, "New pattern", ""),
@@ -239,6 +240,8 @@ enum Drag {
     Piece { piece: usize, start: Vec2, moved: Vec2 },
     /// One Bézier handle of a point.
     Handle { point: PointRef, side: HandleSide },
+    /// A drill hole `(piece, hole)`.
+    Hole { hole: (usize, usize) },
     /// Bending a segment: the curve point at `t` follows the cursor, starting
     /// from the segment's handles when the drag began.
     Bend { piece: usize, seg: usize, t: f64, grab: Vec2, start: (Vec2, Vec2) },
@@ -364,6 +367,8 @@ pub struct App {
     selected_segments: Vec<(usize, usize)>,
     /// Selected internal line `(piece, line)`.
     selected_line: Option<(usize, usize)>,
+    /// Selected drill hole `(piece, hole)`.
+    selected_hole: Option<(usize, usize)>,
     /// Digits typed for a precise length (draw tool or selected segment).
     length_input: String,
     /// Angle (degrees, counter-clockwise) for the "Rotate by" command.
@@ -432,6 +437,7 @@ impl Default for App {
             sewing_tool: Tool::SelectSeam,
             drawing: None,
             selected_line: None,
+            selected_hole: None,
             dragging: None,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -558,6 +564,9 @@ impl App {
         self.selected_seams.retain(|&i| i < seams);
         if self.selected_line.is_some_and(|(pi, li)| !PathRef { piece: pi, line: Some(li) }.exists(&self.pattern)) {
             self.selected_line = None;
+        }
+        if self.selected_hole.is_some_and(|(pi, h)| self.pattern.pieces.get(pi).is_none_or(|p| h >= p.drill_holes.len())) {
+            self.selected_hole = None;
         }
         if self.drawing.is_some_and(|d| !d.exists(&self.pattern)) {
             self.drawing = None;
@@ -735,6 +744,9 @@ impl App {
                 self.drawing = None;
             }
             self.selected_segments.clear();
+        } else if let Some((pi, h)) = self.selected_hole.take() {
+            self.checkpoint();
+            self.pattern.pieces[pi].drill_holes.remove(h);
         } else if let Some((pi, li)) = self.selected_line.take() {
             self.checkpoint();
             self.pattern.pieces[pi].internals.remove(li);
@@ -852,10 +864,11 @@ impl App {
     /// Repeat the edits made since `before` on linked symmetric pieces and
     /// halves. Edits are made to one side only and mirrored here, once per
     /// frame before painting, so the other side follows live while dragging.
-    /// Returns whether anything changed.
+    /// Internal lines ending on an outline then follow it. Returns whether
+    /// anything changed.
     fn mirror_edits(&mut self, before: &Pattern) -> bool {
         let focus = self.mirror_focus();
-        self.pattern.mirror_changes(before, focus)
+        self.pattern.mirror_changes(before, focus) | self.pattern.follow_anchors(before)
     }
 
     // ------------------------------------------------------------- selection
@@ -863,6 +876,7 @@ impl App {
     fn clear_selection(&mut self) {
         self.selected_piece = None;
         self.selected_line = None;
+        self.selected_hole = None;
         self.selected_points.clear();
         self.selected_segments.clear();
         self.selected_seams.clear();
@@ -900,6 +914,13 @@ impl App {
         self.selected_seams.clear();
         toggle_in(&mut self.selected_segments, (pi, seg), additive);
         self.selected_piece = Some(pi);
+    }
+
+    /// Select drill hole `(piece, hole)`.
+    fn select_hole(&mut self, hole: (usize, usize)) {
+        self.clear_selection();
+        self.selected_hole = Some(hole);
+        self.selected_piece = Some(hole.0);
     }
 
     /// Select internal line `li` of piece `pi`.
@@ -1144,6 +1165,16 @@ impl App {
         best.map(|b| b.0)
     }
 
+    /// Drill hole under `screen`: `(piece, hole)`.
+    fn pick_hole(&self, proj: Projection, screen: Pos2) -> Option<(usize, usize)> {
+        (self.pattern.pieces.iter().enumerate())
+            .flat_map(|(pi, p)| p.drill_holes.iter().enumerate().map(move |(h, &at)| ((pi, h), at)))
+            .map(|(r, at)| (r, proj.to_screen(at).distance(screen)))
+            .filter(|&(_, d)| d <= PICK_PX)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(r, _)| r)
+    }
+
     /// Closest internal line within pick range: `(piece, line, segment, t)`.
     fn pick_internal(&self, proj: Projection, screen: Pos2) -> Option<(usize, usize, usize, f64)> {
         let world = proj.to_world(screen);
@@ -1212,6 +1243,12 @@ impl App {
             }
             return;
         }
+        if let Some((pi, h)) = self.selected_hole {
+            self.checkpoint();
+            let at = &mut self.pattern.pieces[pi].drill_holes[h];
+            *at = *at + d;
+            return;
+        }
         let Some(pi) = self.selected_piece else { return };
         self.checkpoint();
         self.pattern.transform_piece(pi, &Isometry::translation(d));
@@ -1236,14 +1273,15 @@ impl App {
 
     /// Like [`Self::snap`], but with point snapping on a position near an
     /// outline also snaps onto it, so internal lines can end on the edge.
-    fn snap_line(&self, proj: Projection, screen: Pos2) -> Vec2 {
+    /// `skip` is a point being dragged, which shouldn't snap to itself.
+    fn snap_line(&self, proj: Projection, screen: Pos2, skip: Option<PointRef>) -> Vec2 {
         if self.settings.snap_points
-            && self.pick_point(proj, screen).is_none()
+            && self.pick_point(proj, screen).is_none_or(|r| Some(r) == skip)
             && let Some((.., pos)) = self.pick_outline(proj, screen)
         {
             return pos;
         }
-        self.snap(proj, screen, None)
+        self.snap(proj, screen, skip)
     }
 
     // -------------------------------------------------------------- viewport
@@ -1455,6 +1493,10 @@ impl App {
             } else if let Some((point, side)) = self.pick_handle(proj, pos) {
                 self.checkpoint();
                 self.dragging = Some(Drag::Handle { point, side });
+            } else if let Some(hole) = self.pick_hole(proj, pos).filter(|_| self.pick_point(proj, pos).is_none()) {
+                self.select_hole(hole);
+                self.checkpoint();
+                self.dragging = Some(Drag::Hole { hole });
             } else if let Some(r) = self.pick_point(proj, pos) {
                 // Dragging an unselected point selects it (Shift adds it) first.
                 if !self.selected_points.contains(&r) {
@@ -1502,7 +1544,13 @@ impl App {
                 Some(Drag::Points { grabbed, original }) => {
                     let start = original.iter().find(|(q, _)| q == grabbed).map(|(_, p)| *p);
                     if let Some(start) = start {
-                        let d = self.snap(proj, pos, Some(*grabbed)) - start;
+                        // Internal line points can also land on the outline.
+                        let at = if grabbed.line.is_some() {
+                            self.snap_line(proj, pos, Some(*grabbed))
+                        } else {
+                            self.snap(proj, pos, Some(*grabbed))
+                        };
+                        let d = at - start;
                         for &(q, o) in original {
                             q.get_mut(&mut self.pattern).pos = o + d;
                         }
@@ -1517,6 +1565,10 @@ impl App {
                     let path = point.path().get_mut(&mut self.pattern);
                     let offset = proj.to_world(pos) - path.points()[point.point].pos;
                     path.set_handle(point.point, side, offset, !alt);
+                }
+                &Some(Drag::Hole { hole: (pi, h) }) => {
+                    let at = self.snap(proj, pos, None);
+                    self.pattern.pieces[pi].drill_holes[h] = at;
                 }
                 &Some(Drag::Bend { piece, seg, t, grab, start }) => {
                     let delta = proj.to_world(pos) - grab;
@@ -1576,6 +1628,8 @@ impl App {
         {
             if let Some(r) = self.pick_point(proj, pos) {
                 self.select_point(r, shift);
+            } else if let Some(hole) = self.pick_hole(proj, pos) {
+                self.select_hole(hole);
             } else if let Some((pi, seg, ..)) = self.pick_outline(proj, pos) {
                 self.select_segment(pi, seg, shift);
             } else if let Some((pi, li, ..)) = self.pick_internal(proj, pos) {
@@ -1661,11 +1715,26 @@ impl App {
     }
 
     fn line_tool(&mut self, response: &egui::Response, proj: Projection) {
+        // Double-clicking turns the line just started into a drill hole.
+        if response.double_clicked()
+            && let Some(d) = self.drawing
+            && let [p] = d.get(&self.pattern).points()
+        {
+            let at = p.pos;
+            self.drawing = None;
+            let piece = &mut self.pattern.pieces[d.piece];
+            piece.internals.remove(d.line.expect("the line tool draws internal lines"));
+            piece.drill_holes.push(at);
+            let hole = piece.drill_holes.len() - 1;
+            self.select_hole((d.piece, hole));
+            self.status = "Drill hole added".into();
+            return;
+        }
         if !response.clicked_by(PointerButton::Primary) {
             return;
         }
         let Some(pos) = response.interact_pointer_pos() else { return };
-        let w = self.snap_line(proj, pos);
+        let w = self.snap_line(proj, pos, None);
 
         if let Some(d) = self.drawing {
             let pts = d.get(&self.pattern).points();
@@ -1846,6 +1915,10 @@ impl App {
                 let color = if self.selected_line == Some((pi, li)) { theme::ACCENT } else { color };
                 paint_internal_line(&painter, &pts, line.kind, color);
             }
+            for (h, &at) in piece.drill_holes.iter().enumerate() {
+                let color = if self.selected_hole == Some((pi, h)) { theme::ACCENT } else { color };
+                paint_drill_hole(&painter, to_screen(at), color);
+            }
 
             // Diamonds are corners, circles are smooth points. Points on the
             // selected piece are drawn in the selection blue, filled when
@@ -1928,7 +2001,7 @@ impl App {
             Tool::SelectSeam | Tool::Sew | Tool::SewMany => {}
             Tool::Draw | Tool::Line => {
                 let mut w =
-                    if self.tool == Tool::Line { self.snap_line(proj, hover) } else { self.snap(proj, hover, None) };
+                    if self.tool == Tool::Line { self.snap_line(proj, hover, None) } else { self.snap(proj, hover, None) };
                 let typed = self.settings.units.parse(&self.length_input).filter(|l| *l > 0.0);
                 let last = self.drawing.and_then(|d| d.get(&self.pattern).points().last().copied());
                 if let (Some(len), Some(last)) = (typed, last) {
@@ -2358,9 +2431,11 @@ impl App {
         if enter && self.tool == Tool::SewMany {
             self.sew_many_next();
         }
-        if enter && self.drawing.is_some() {
+        // Enter closes a piece being drawn but ends an internal line open;
+        // lines are closed by clicking their first point.
+        if enter && let Some(d) = self.drawing {
             self.checkpoint();
-            self.finish_drawing(true);
+            self.finish_drawing(d.line.is_none());
         }
         if esc {
             if !matches!(self.sew, SewState::Idle) {
@@ -2866,7 +2941,9 @@ impl App {
             Some(Drag::Handle { .. }) => return vec![("Alt", "Break smooth point into a corner")],
             Some(Drag::Marquee { .. }) if self.tool == Tool::SelectSeam => return vec![("Release", "Select seams inside")],
             Some(Drag::Marquee { .. }) => return vec![("Release", "Select points inside")],
-            Some(Drag::Points { .. } | Drag::Piece { .. }) => return vec![("G", "Grid snap on/off")],
+            Some(Drag::Points { .. } | Drag::Piece { .. } | Drag::Hole { .. }) => {
+                return vec![("G", "Grid snap on/off")];
+            }
             Some(Drag::Bend { .. }) | None => {}
         }
         let mut hints = match self.tool {
@@ -2905,7 +2982,7 @@ impl App {
                 ("Click first point", "Close"),
                 ("Enter", "End line"),
             ],
-            Tool::Line => vec![("Click on a piece", "Start line")],
+            Tool::Line => vec![("Click on a piece", "Start line"), ("Double-click", "Drill hole")],
             Tool::AddPoint => vec![("Click outline", "Insert point")],
             Tool::Curve => vec![
                 ("Drag edge", "Bend"),
@@ -3051,6 +3128,14 @@ fn paint_internal_line(painter: &egui::Painter, pts: &[Pos2], kind: LineKind, co
             }
         }
     }
+}
+
+/// A drill hole: a small circle with a cross through it.
+fn paint_drill_hole(painter: &egui::Painter, at: Pos2, color: Color32) {
+    let stroke = Stroke::new(1.25, color);
+    painter.circle_stroke(at, 4.0, stroke);
+    painter.line_segment([at - egui::vec2(6.0, 0.0), at + egui::vec2(6.0, 0.0)], stroke);
+    painter.line_segment([at - egui::vec2(0.0, 6.0), at + egui::vec2(0.0, 6.0)], stroke);
 }
 
 /// `pts` moved sideways by `d` screen pixels (to the left of its direction).

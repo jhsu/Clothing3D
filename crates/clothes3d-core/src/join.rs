@@ -34,12 +34,11 @@ impl Pattern {
         for seam in &mut self.seams {
             for span in seam.spans_mut() {
                 if span.piece == piece {
-                    span.start = OutlinePos::new(n - 2 - span.start.seg, 1.0 - span.start.t);
-                    span.end = OutlinePos::new(n - 2 - span.end.seg, 1.0 - span.end.t);
                     span.forward = !span.forward;
                 }
             }
         }
+        self.remap_positions(piece, |pos| OutlinePos::new(n - 2 - pos.seg, 1.0 - pos.t));
     }
 
     /// Join end point `a` of an open piece to end point `b`, each given as
@@ -82,15 +81,19 @@ impl Pattern {
             head.extend_from_slice(&tail);
             m
         };
+        // `b`'s seam ends, lines and drill holes move over to `a`.
+        self.remap_positions(pb, |pos| OutlinePos::new(pos.seg + offset, pos.t));
         for seam in &mut self.seams {
             for span in seam.spans_mut() {
                 if span.piece == pb {
                     span.piece = pa;
-                    span.start.seg += offset;
-                    span.end.seg += offset;
                 }
             }
         }
+        let lines = std::mem::take(&mut self.pieces[pb].internals);
+        let holes = std::mem::take(&mut self.pieces[pb].drill_holes);
+        self.pieces[pa].internals.extend(lines);
+        self.pieces[pa].drill_holes.extend(holes);
         self.remove_piece(pb);
         Some(pa - usize::from(pb < pa))
     }

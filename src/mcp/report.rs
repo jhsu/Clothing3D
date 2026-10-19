@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 
-use crate::model::{Pattern, Piece, PointKind, Polycurve, Vec2};
+use crate::model::{LineKind, Pattern, Piece, Point, PointKind, Polycurve, Vec2};
 use crate::sewing::EdgeSpan;
 use crate::units::Units;
 
@@ -63,32 +63,31 @@ pub fn piece_summary(f: Fmt, pattern: &Pattern, i: usize) -> Value {
         "area": if p.closed { f.area(p.area().abs()) } else { 0.0 },
         "seam_allowance": f.len(p.seam_allowance),
         "bounds": bounds(f, p),
+        "internal_lines": p.internals.len(),
+        "drill_holes": p.drill_holes.len(),
     })
+}
+
+fn point(f: Fmt, j: usize, pt: &Point) -> Value {
+    let mut v = json!({
+        "index": j,
+        "x": f.len(pt.pos.x),
+        "y": f.len(pt.pos.y),
+        "kind": match pt.kind { PointKind::Turn => "turn", PointKind::Curve => "curve" },
+    });
+    if let Some(h) = pt.handle_in {
+        v["handle_in"] = f.xy(h);
+    }
+    if let Some(h) = pt.handle_out {
+        v["handle_out"] = f.xy(h);
+    }
+    v
 }
 
 /// Everything about one piece: points, handles and segment lengths.
 pub fn piece_detail(f: Fmt, pattern: &Pattern, i: usize) -> Value {
     let p = &pattern.pieces[i];
-    let points: Vec<Value> = p
-        .points
-        .iter()
-        .enumerate()
-        .map(|(j, pt)| {
-            let mut v = json!({
-                "index": j,
-                "x": f.len(pt.pos.x),
-                "y": f.len(pt.pos.y),
-                "kind": match pt.kind { PointKind::Turn => "turn", PointKind::Curve => "curve" },
-            });
-            if let Some(h) = pt.handle_in {
-                v["handle_in"] = f.xy(h);
-            }
-            if let Some(h) = pt.handle_out {
-                v["handle_out"] = f.xy(h);
-            }
-            v
-        })
-        .collect();
+    let points: Vec<Value> = p.points.iter().enumerate().map(|(j, pt)| point(f, j, pt)).collect();
     let segments: Vec<Value> = (0..p.segment_count())
         .map(|s| {
             let (a, b) = p.segment_ends(s);
@@ -110,6 +109,38 @@ pub fn piece_detail(f: Fmt, pattern: &Pattern, i: usize) -> Value {
     v["points"] = points.into();
     v["segments"] = segments.into();
     v["seams"] = piece_seams(pattern, i).into();
+    let lines: Vec<Value> = (p.internals.iter().enumerate())
+        .map(|(li, line)| {
+            let (kind, angle) = match line.kind {
+                LineKind::Mark => ("mark", None),
+                LineKind::Stitch => ("stitch", None),
+                LineKind::Fold { angle } => ("fold", Some(angle)),
+                LineKind::LengthenShorten => ("lengthen_shorten", None),
+            };
+            let mut v = json!({
+                "index": li,
+                "kind": kind,
+                "closed": line.closed,
+                "length": f.len(line.perimeter()),
+                "points": line.points.iter().enumerate().map(|(j, pt)| point(f, j, pt)).collect::<Vec<_>>(),
+            });
+            if let Some(a) = angle {
+                v["fold_angle"] = a.into();
+            }
+            // Ends attached to the outline, as the outline segment they're on.
+            let ends: Vec<Value> = line.anchors.iter().map(|a| a.map_or(Value::Null, |a| a.seg.into())).collect();
+            if ends.iter().any(|e| !e.is_null()) {
+                v["ends_on_segments"] = ends.into();
+            }
+            v
+        })
+        .collect();
+    v["internal_lines"] = lines.into();
+    v["drill_holes"] = p.drill_holes.iter().enumerate().map(|(h, &at)| {
+        let mut v = f.xy(at);
+        v["index"] = h.into();
+        v
+    }).collect::<Vec<_>>().into();
     if let Some(a) = &p.arrangement {
         v["arrangement"] = json!({
             "point": a.point,
