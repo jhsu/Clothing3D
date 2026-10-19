@@ -1,5 +1,6 @@
 //! M:N sewing: whole edges picked on any pieces for one side, then for the
-//! other, sewn together in proportion to their lengths.
+//! other, sewn together in proportion to their lengths. Edges are outline
+//! segments or segments of internal lines.
 
 use super::*;
 use crate::sewing::sew_proportionally;
@@ -24,15 +25,16 @@ impl SewMany {
     }
 }
 
-/// Segment `seg` of piece `piece` as a span, forward or backward.
-fn segment_span(piece: usize, seg: usize, forward: bool) -> EdgeSpan {
-    let span = EdgeSpan { piece, start: OutlinePos::new(seg, 0.0), end: OutlinePos::new(seg, 1.0), forward: true };
+/// Segment `seg` of piece `piece`'s outline, or of its line `line`, as a
+/// span, forward or backward.
+fn segment_span(piece: usize, line: Option<u32>, seg: usize, forward: bool) -> EdgeSpan {
+    let span = EdgeSpan { line, piece, start: OutlinePos::new(seg, 0.0), end: OutlinePos::new(seg, 1.0), forward: true };
     if forward { span } else { span.reversed() }
 }
 
-/// Whether `span` runs along segment `seg` of `piece`, either way.
-fn is_segment(span: &EdgeSpan, piece: usize, seg: usize) -> bool {
-    span.piece == piece && (span.start.seg, span.end.seg) == (seg, seg)
+/// Whether `a` and `b` run along the same segment, either way.
+fn same_segment(a: &EdgeSpan, b: &EdgeSpan) -> bool {
+    (a.piece, a.line) == (b.piece, b.line) && (a.start.seg, a.end.seg) == (b.start.seg, b.start.seg)
 }
 
 impl App {
@@ -43,30 +45,31 @@ impl App {
         }
         let Some(pos) = response.interact_pointer_pos() else { return };
         let Some(span) = self.sew_many_pick(proj, pos) else { return };
-        let (pi, seg) = (span.piece, span.start.seg);
         let other = if self.sew_many.on_b { &self.sew_many.a } else { &self.sew_many.b };
-        if other.iter().any(|s| is_segment(s, pi, seg)) {
+        if other.iter().any(|s| same_segment(s, &span)) {
             self.status = format!("That edge is already on side {}", if self.sew_many.on_b { "A" } else { "B" });
             return;
         }
         let side = self.sew_many.side_mut();
-        match side.iter_mut().find(|s| is_segment(s, pi, seg)) {
+        match side.iter_mut().find(|s| same_segment(s, &span)) {
             Some(picked) => *picked = picked.reversed(),
             None => side.push(span),
         }
     }
 
-    /// The edge a click at `screen` would pick: the segment under it,
-    /// running on from the last edge picked on this side if it joins it,
-    /// else starting at the end nearer the click.
+    /// The edge a click at `screen` would pick: the outline or internal
+    /// line segment under it, running on from the last edge picked on this
+    /// side if it joins it, else starting at the end nearer the click.
     fn sew_many_pick(&self, proj: Projection, screen: Pos2) -> Option<EdgeSpan> {
-        let (pi, seg, t, _) = self.pick_outline(proj, screen)?;
-        let piece = &self.pattern.pieces[pi];
+        let at = self.pick_path(proj, screen)?;
+        let pieces = &self.pattern.pieces;
+        let (seg, t) = (at.at.seg, at.at.t);
+        let span = segment_span(at.piece, at.line, seg, true);
         let side = if self.sew_many.on_b { &self.sew_many.b } else { &self.sew_many.a };
-        let joins = |at: OutlinePos| {
+        let joins = |pos: OutlinePos| {
             side.last()
-                .filter(|last| last.piece == pi && !is_segment(last, pi, seg))
-                .is_some_and(|last| (piece.eval_pos(last.end) - piece.eval_pos(at)).length() < 1e-6)
+                .filter(|last| last.piece == at.piece && !same_segment(last, &span))
+                .is_some_and(|last| (last.eval(pieces, last.end) - span.eval(pieces, pos)).length() < 1e-6)
         };
         let forward = if joins(OutlinePos::new(seg, 0.0)) {
             true
@@ -75,7 +78,7 @@ impl App {
         } else {
             t < 0.5
         };
-        Some(segment_span(pi, seg, forward))
+        Some(segment_span(at.piece, at.line, seg, forward))
     }
 
     /// Enter: on to side B, or sew.
@@ -111,26 +114,30 @@ impl App {
 
     /// Where side A's length runs out along side B: along the edges picked
     /// for B, then `next` (the edge a click would add), then on round the
-    /// outline past the last of them. `None` before side B, or if an open
-    /// outline ends first.
-    fn a_end_on_b(&self, next: Option<EdgeSpan>) -> Option<(usize, OutlinePos)> {
+    /// outline or line past the last of them. `None` before side B, or if
+    /// an open outline or line ends first.
+    fn a_end_on_b(&self, next: Option<EdgeSpan>) -> Option<Vec2> {
         let s = &self.sew_many;
         let pieces = &self.pattern.pieces;
         if !s.on_b || s.a.is_empty() {
             return None;
         }
         let mut path = s.b.clone();
-        path.extend(next.filter(|n| !s.b.iter().any(|b| is_segment(b, n.piece, n.start.seg))));
+        path.extend(next.filter(|n| !s.b.iter().any(|b| same_segment(b, n))));
         let mut left: f64 = s.a.iter().map(|e| e.length(pieces)).sum();
+        let along = |span: &EdgeSpan, from: OutlinePos, d: f64| {
+            let at = span.path(pieces)?.pos_at_distance(from, d, span.forward)?;
+            Some(span.eval(pieces, at))
+        };
         for span in &path {
             let len = span.length(pieces);
             if left <= len {
-                return Some((span.piece, pieces[span.piece].pos_at_distance(span.start, left, span.forward)?));
+                return along(span, span.start, left);
             }
             left -= len;
         }
         let last = path.last()?;
-        Some((last.piece, pieces[last.piece].pos_at_distance(last.end, left, last.forward)?))
+        along(last, last.end, left)
     }
 
     /// Backspace: drop the last edge picked    /// Backspace: drop the last edge picked, back to side A once B is empty.
@@ -169,8 +176,8 @@ impl App {
             let pts = self.paint_span(painter, proj, &span, theme::ACCENT.gamma_multiply(0.5), 2.0, None);
             paint_arrowhead(painter, &pts, theme::ACCENT.gamma_multiply(0.5));
         }
-        if let Some((pi, at)) = self.a_end_on_b(pick) {
-            let mark = proj.to_screen(pieces[pi].eval_pos(at));
+        if let Some(at) = self.a_end_on_b(pick) {
+            let mark = proj.to_screen(at);
             paint_match_mark(painter, mark);
             paint_label_at(painter, mark + egui::vec2(10.0, -10.0), Align2::LEFT_BOTTOM, 11.0, "A ends", theme::OK);
         }
@@ -245,23 +252,22 @@ mod tests {
     fn side_a_length_is_marked_along_side_b() {
         let mut app = app();
         // A: two 100 mm edges of the small square.
-        app.sew_many.a = vec![segment_span(0, 0, true), segment_span(0, 1, true)];
+        app.sew_many.a = vec![segment_span(0, None, 0, true), segment_span(0, None, 1, true)];
         assert_eq!(app.a_end_on_b(None), None, "not on side B yet");
         app.sew_many.on_b = true;
         let big = &app.pattern.pieces[1];
-        let at = |(pi, pos): (usize, OutlinePos)| (pi, app.pattern.pieces[pi].eval_pos(pos));
         // Hovering the big square's bottom: 200 mm, just as long.
-        let end = app.a_end_on_b(Some(segment_span(1, 0, true))).unwrap();
-        assert!((at(end).1 - big.points[1].pos).length() < 1e-6);
+        let end = app.a_end_on_b(Some(segment_span(1, None, 0, true))).unwrap();
+        assert!((end - big.points[1].pos).length() < 1e-6);
         // Its right side picked, walked downwards: 200 mm, ending there too.
-        app.sew_many.b = vec![segment_span(1, 1, false)];
+        app.sew_many.b = vec![segment_span(1, None, 1, false)];
         let end = app.a_end_on_b(None).unwrap();
-        assert!((at(end).1 - app.pattern.pieces[1].points[1].pos).length() < 1e-6);
+        assert!((end - app.pattern.pieces[1].points[1].pos).length() < 1e-6);
         // Half its top, walked right to left: runs on round the corner,
         // 100 mm down the left side.
-        app.sew_many.b = vec![EdgeSpan { piece: 1, start: OutlinePos::new(2, 0.5), end: OutlinePos::new(2, 1.0), forward: true }];
+        app.sew_many.b = vec![EdgeSpan { line: None, piece: 1, start: OutlinePos::new(2, 0.5), end: OutlinePos::new(2, 1.0), forward: true }];
         let end = app.a_end_on_b(None).unwrap();
-        assert!((at(end).1 - Vec2::new(300.0, 100.0)).length() < 1e-6, "{:?}", at(end));
+        assert!((end - Vec2::new(300.0, 100.0)).length() < 1e-6, "{end:?}");
     }
 
     #[test]
@@ -270,13 +276,13 @@ mod tests {
         app.sew_many_next();
         assert!(!app.sew_many.on_b, "nothing picked yet");
         // Two 100 mm edges of the small square to one 200 mm edge.
-        app.sew_many.a = vec![segment_span(0, 0, true), segment_span(0, 1, true)];
+        app.sew_many.a = vec![segment_span(0, None, 0, true), segment_span(0, None, 1, true)];
         app.sew_many_next();
         assert!(app.sew_many.on_b);
         app.sew_many_back();
         assert!(!app.sew_many.on_b && app.sew_many.a.len() == 2, "back to A");
         app.sew_many_next();
-        app.sew_many.b = vec![segment_span(1, 0, true)];
+        app.sew_many.b = vec![segment_span(1, None, 0, true)];
         app.sew_many_next();
         assert_eq!(app.pattern.seams.len(), 2);
         assert!(app.sew_many.is_empty() && !app.sew_many.on_b);

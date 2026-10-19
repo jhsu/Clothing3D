@@ -200,10 +200,17 @@ pub enum Way {
 }
 
 /// One edge of a seam: a whole segment (`segment`), or a stretch of outline
-/// from `start` to `end`. Seams sew the two edges' starts together.
+/// from `start` to `end`. Seams sew the two edges' starts together. With
+/// `line`, the edge runs along that internal line instead, its segments and
+/// points numbered along the line: sew a pocket to its placement line, or a
+/// dart's two legs to each other.
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 pub struct SpanSpec {
     pub piece: PieceRef,
+    /// Internal line index on the piece (from get_piece); omit for the
+    /// outline.
+    #[serde(default)]
+    pub line: Option<usize>,
     /// Shorthand for the whole segment, walked in point order.
     #[serde(default)]
     pub segment: Option<usize>,
@@ -627,7 +634,7 @@ fn check_t(t: f64) -> Result<f64, String> {
 /// Drop seams on `piece` (its outline was replaced) and report how many.
 fn drop_seams_on(pattern: &mut Pattern, piece: usize, out: &mut Outcome) {
     let before = pattern.seams.len();
-    pattern.seams.retain(|s| s.spans().iter().all(|sp| sp.piece != piece));
+    pattern.seams.retain(|s| s.spans().iter().all(|sp| !sp.on_outline_of(piece)));
     let dropped = before - pattern.seams.len();
     if dropped > 0 {
         out.notes.push(format!("removed {dropped} seam(s) attached to the replaced outline"));
@@ -641,19 +648,23 @@ fn note_reindex(out: &mut Outcome, removed: usize, count_before: usize) {
     }
 }
 
-fn outline_pos(piece: &Piece, spec: &OutlineSpec) -> Result<OutlinePos, String> {
+/// A position on `path`, an outline or internal line called `name`.
+fn path_pos(path: &dyn Polycurve, name: &str, spec: &OutlineSpec) -> Result<OutlinePos, String> {
+    let n = path.segment_count();
     match (spec.point, spec.segment) {
         (Some(i), None) => {
-            check_point(piece, i)?;
-            let n = piece.segment_count();
-            if n == 0 {
-                return Err(format!("{:?} has no segments", piece.name));
+            if i >= path.points().len() {
+                return Err(format!("point {i} doesn't exist ({name} has {} points)", path.points().len()));
             }
-            // The last point of an open outline is the end of the last segment.
-            Ok(if i < n { OutlinePos::new(i, 0.0) } else { OutlinePos::new(n - 1, 1.0) })
+            if n == 0 {
+                return Err(format!("{name} has no segments"));
+            }
+            Ok(path.point_pos(i))
         }
         (None, Some(seg)) => {
-            check_segment(piece, seg)?;
+            if seg >= n {
+                return Err(format!("segment {seg} doesn't exist ({name} has {n} segments)"));
+            }
             Ok(OutlinePos::new(seg, check_t(spec.t.unwrap_or(0.0))?))
         }
         _ => Err("an outline position needs either `point` or `segment` (+ optional `t`)".into()),
@@ -663,20 +674,27 @@ fn outline_pos(piece: &Piece, spec: &OutlineSpec) -> Result<OutlinePos, String> 
 fn span(pattern: &Pattern, spec: &SpanSpec) -> Result<EdgeSpan, String> {
     let pi = spec.piece.resolve(pattern)?;
     let piece = &pattern.pieces[pi];
+    let (line, path, name): (Option<u32>, &dyn Polycurve, String) = match spec.line {
+        None => (None, piece, format!("{:?}", piece.name)),
+        Some(li) => {
+            check_line(piece, li)?;
+            (Some(piece.internals[li].id), &piece.internals[li], format!("line {li} of {:?}", piece.name))
+        }
+    };
     let span = match (spec.segment, &spec.start, &spec.end) {
         (Some(seg), None, None) => {
-            check_segment(piece, seg)?;
-            EdgeSpan { piece: pi, start: OutlinePos::new(seg, 0.0), end: OutlinePos::new(seg, 1.0), forward: true }
+            let (start, end) = (path_pos(path, &name, &OutlineSpec { point: None, segment: Some(seg), t: None })?, OutlinePos::new(seg, 1.0));
+            EdgeSpan { line, piece: pi, start, end, forward: true }
         }
         (None, Some(s), Some(e)) => {
-            let (start, end) = (outline_pos(piece, s)?, outline_pos(piece, e)?);
+            let (start, end) = (path_pos(path, &name, s)?, path_pos(path, &name, e)?);
             match spec.way {
-                Way::Shortest => EdgeSpan::shortest(&pattern.pieces, pi, start, end),
-                Way::Forward | Way::Backward if !piece.closed => {
-                    return Err("`way` only applies to closed outlines".into());
+                Way::Shortest => EdgeSpan::shortest(&pattern.pieces, pi, line, start, end),
+                Way::Forward | Way::Backward if !path.closed() => {
+                    return Err("`way` only applies to closed outlines and lines".into());
                 }
-                Way::Forward => EdgeSpan { piece: pi, start, end, forward: true },
-                Way::Backward => EdgeSpan { piece: pi, start, end, forward: false },
+                Way::Forward => EdgeSpan { line, piece: pi, start, end, forward: true },
+                Way::Backward => EdgeSpan { line, piece: pi, start, end, forward: false },
             }
         }
         _ => return Err("a seam edge needs either `segment` or both `start` and `end`".into()),
@@ -993,10 +1011,9 @@ impl Edit {
             Edit::RemoveInternalLine(e) => {
                 let i = e.piece.resolve(pattern)?;
                 check_line(&pattern.pieces[i], e.line)?;
-                let lines = &mut pattern.pieces[i].internals;
-                lines.remove(e.line);
+                pattern.remove_internal_line(i, e.line);
                 let mut out = Outcome::piece(i);
-                if e.line < lines.len() {
+                if e.line < pattern.pieces[i].internals.len() {
                     out.notes.push(format!("internal lines after {} moved down one index", e.line));
                 }
                 Ok(out)
@@ -1033,6 +1050,8 @@ impl Edit {
 pub fn apply_all(edits: &[Edit], pattern: &mut Pattern, env: &EditEnv) -> Result<Outcome, String> {
     let mut out = Outcome::default();
     for (n, edit) in edits.iter().enumerate() {
+        // Lines added by earlier edits get ids, so seams can be sewn to them.
+        pattern.assign_piece_ids();
         let before = pattern.clone();
         let mut step = edit.apply(pattern, env).map_err(|e| {
             if edits.len() > 1 { format!("edit {n} failed, nothing was changed: {e}") } else { e }
@@ -1123,6 +1142,33 @@ mod tests {
         let rm: Edit = json(serde_json::json!({"op": "remove_internal_line", "piece": 0, "line": 0}));
         rm.apply(&mut p, &e).unwrap();
         assert_eq!(p.pieces[0].internals.len(), 1);
+    }
+
+    #[test]
+    fn seams_sew_to_internal_lines() {
+        let mut p = square_pattern();
+        let e = env(Units::Millimeters);
+        let edits: Vec<Edit> = json(serde_json::json!([
+            {"op": "add_piece", "name": "pocket",
+             "points": [{"x": 200, "y": 0}, {"x": 260, "y": 0}, {"x": 260, "y": 50}, {"x": 200, "y": 50}]},
+            {"op": "add_internal_line", "piece": "sq", "kind": "stitch",
+             "points": [{"x": 20, "y": 70}, {"x": 80, "y": 70}]},
+            {"op": "add_seam", "a": {"piece": "pocket", "segment": 2, "reverse": true},
+             "b": {"piece": "sq", "line": 0, "segment": 0}},
+        ]));
+        apply_all(&edits, &mut p, &e).unwrap();
+        let seam = p.seams[0];
+        assert_eq!(seam.b.line, Some(p.pieces[0].internals[0].id));
+        assert!((seam.b.length(&p.pieces) - 60.0).abs() < 1e-9);
+        let f = crate::mcp::report::Fmt { units: Units::Millimeters };
+        assert_eq!(crate::mcp::report::seam(f, &p, 0, 1.0)["b"]["line"], 0);
+        // Lines that don't exist, or positions off the line, are errors.
+        for bad in [
+            serde_json::json!({"op": "add_seam", "a": {"piece": 1, "segment": 0}, "b": {"piece": 0, "line": 3, "segment": 0}}),
+            serde_json::json!({"op": "add_seam", "a": {"piece": 1, "segment": 0}, "b": {"piece": 0, "line": 0, "segment": 1}}),
+        ] {
+            assert!(json::<Edit>(bad).apply(&mut p, &e).is_err());
+        }
     }
 
     #[test]

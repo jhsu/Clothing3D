@@ -938,8 +938,8 @@ mod tests {
         };
         // Front segment `a` to back segment `b`, sewn end to end.
         let seam = |a: usize, b: usize| Seam {
-            a: EdgeSpan { piece: 0, start: OutlinePos::new(a, 0.0), end: OutlinePos::new(a, 1.0), forward: true },
-            b: EdgeSpan { piece: 1, start: OutlinePos::new(b, 1.0), end: OutlinePos::new(b, 0.0), forward: false },
+            a: EdgeSpan { line: None, piece: 0, start: OutlinePos::new(a, 0.0), end: OutlinePos::new(a, 1.0), forward: true },
+            b: EdgeSpan { line: None, piece: 1, start: OutlinePos::new(b, 1.0), end: OutlinePos::new(b, 0.0), forward: false },
         };
         Pattern {
             pieces: vec![piece("Front", 0.0, "front"), piece("Back", 600.0, "back")],

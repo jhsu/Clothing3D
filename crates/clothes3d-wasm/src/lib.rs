@@ -424,7 +424,7 @@ impl PatternDoc {
     pub fn shortest_span(&self, piece: usize, start_seg: usize, start_t: f64, end_seg: usize, end_t: f64) -> Result<JsValue, JsError> {
         self.segment(piece, start_seg)?;
         self.segment(piece, end_seg)?;
-        let span = EdgeSpan::shortest(&self.pattern.pieces, piece, OutlinePos::new(start_seg, start_t), OutlinePos::new(end_seg, end_t));
+        let span = EdgeSpan::shortest(&self.pattern.pieces, piece, None, OutlinePos::new(start_seg, start_t), OutlinePos::new(end_seg, end_t));
         to_js(&span)
     }
 

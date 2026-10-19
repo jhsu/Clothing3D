@@ -128,9 +128,12 @@ impl Tool {
                 "Click a seam's edge or badge to select it (Shift+click for several), or drag a box \
                  across seams. Delete removes the selected seams"
             }
-            Tool::Sew => "Click a start point on an edge",
+            Tool::Sew => {
+                "Click a start point on an edge or internal line, then its end; then the same for \
+                 the edge to sew it to. Sew a pocket to its placement line, or a dart's legs together"
+            }
             Tool::SewMany => {
-                "Click whole edges, on any pieces, for one side (each starts at the end nearer the \
+                "Click whole edges or internal line segments, on any pieces, for one side (each starts at the end nearer the \
                  click; click again to reverse), Enter, then the edges for the other side and Enter \
                  to sew them: lengths are shared out in proportion"
             }
@@ -250,16 +253,50 @@ enum Drag {
     Marquee { viewport: usize, start: Pos2, end: Pos2, additive: bool },
 }
 
+/// A place to sew from or to: on a piece's outline, or on its internal line
+/// with id `line`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SewPos {
+    piece: usize,
+    line: Option<u32>,
+    at: OutlinePos,
+}
+
+impl SewPos {
+    /// The span from here to `end` on the same path.
+    fn to(self, end: OutlinePos, forward: bool) -> EdgeSpan {
+        EdgeSpan { piece: self.piece, line: self.line, start: self.at, end, forward }
+    }
+
+    fn path<'a>(&self, pieces: &'a [Piece]) -> Option<&'a dyn Polycurve> {
+        self.to(self.at, true).path(pieces)
+    }
+
+    fn pos(&self, pieces: &[Piece]) -> Vec2 {
+        self.to(self.at, true).eval(pieces, self.at)
+    }
+
+    fn same_path(&self, other: &Self) -> bool {
+        (self.piece, self.line) == (other.piece, other.line)
+    }
+
+    /// This spot on `other`'s path, if it lies on it.
+    fn onto(&self, pieces: &[Piece], other: &Self) -> Option<Self> {
+        let (seg, t, _, d) = other.path(pieces)?.closest_on_outline(self.pos(pieces))?;
+        (d < 1e-4).then_some(Self { at: OutlinePos::new(seg, t), ..*other })
+    }
+}
+
 /// Progress through the four clicks of the free sewing tool.
 #[derive(Clone, Copy, Debug)]
 enum SewState {
     Idle,
     /// First span's start chosen.
-    FirstStart(usize, OutlinePos),
+    FirstStart(SewPos),
     /// First span complete.
     First(EdgeSpan),
     /// First span complete, second span's start chosen.
-    SecondStart(EdgeSpan, usize, OutlinePos),
+    SecondStart(EdgeSpan, SewPos),
 }
 
 /// A piece's outline (`line: None`) or one of its internal lines.
@@ -751,7 +788,7 @@ impl App {
             self.pattern.pieces[pi].drill_holes.remove(h);
         } else if let Some((pi, li)) = self.selected_line.take() {
             self.checkpoint();
-            self.pattern.pieces[pi].internals.remove(li);
+            self.pattern.remove_internal_line(pi, li);
             self.drawing = None;
         } else if let Some(i) = self.selected_piece.take() {
             self.checkpoint();
@@ -766,14 +803,7 @@ impl App {
     /// than 2 points; a closed line opens below 3.
     fn remove_line_point(&mut self, r: PointRef) {
         let Some(li) = r.line else { return };
-        let lines = &mut self.pattern.pieces[r.piece].internals;
-        let line = &mut lines[li];
-        line.points.remove(r.point);
-        if line.points.len() < 3 {
-            line.closed = false;
-        }
-        if line.points.len() < 2 {
-            lines.remove(li);
+        if self.pattern.remove_line_point(r.piece, li, r.point) {
             self.drawing = None;
         }
     }
@@ -1203,16 +1233,31 @@ impl App {
             .map(|(pi, (seg, t, pos, _))| (pi, seg, t, pos))
     }
 
-    /// Outline location for sewing: snaps to nearby points, else the closest
-    /// outline position within pick range.
-    fn pick_outline_pos(&self, proj: Projection, screen: Pos2) -> Option<(usize, OutlinePos)> {
+    /// Outline or internal line location for sewing: snaps to nearby
+    /// points, else the closest outline or line position within pick range.
+    fn pick_sew_pos(&self, proj: Projection, screen: Pos2) -> Option<SewPos> {
+        let pieces = &self.pattern.pieces;
         if let Some(r) = self.pick_point(proj, screen) {
-            let piece = &self.pattern.pieces[r.piece];
-            if piece.segment_count() > 0 {
-                return Some((r.piece, piece.point_pos(r.point)));
+            let path = r.path().get(&self.pattern);
+            if path.segment_count() > 0 {
+                let line = r.line.map(|li| pieces[r.piece].internals[li].id);
+                return Some(SewPos { piece: r.piece, line, at: path.point_pos(r.point) });
             }
         }
-        self.pick_outline(proj, screen).map(|(pi, seg, t, _)| (pi, OutlinePos::new(seg, t)))
+        self.pick_path(proj, screen)
+    }
+
+    /// The closest outline or internal line position within pick range.
+    fn pick_path(&self, proj: Projection, screen: Pos2) -> Option<SewPos> {
+        let pieces = &self.pattern.pieces;
+        let outline = self.pick_outline(proj, screen).map(|(pi, seg, t, _)| SewPos { piece: pi, line: None, at: OutlinePos::new(seg, t) });
+        let line = self.pick_internal(proj, screen).map(|(pi, li, seg, t)| SewPos {
+            piece: pi,
+            line: Some(pieces[pi].internals[li].id),
+            at: OutlinePos::new(seg, t),
+        });
+        let distance = |p: &SewPos| proj.to_screen(p.pos(pieces)).distance(screen);
+        [outline, line].into_iter().flatten().min_by(|a, b| distance(a).total_cmp(&distance(b)))
     }
 
     /// Topmost piece whose outline is near `screen` or whose fill contains it.
@@ -1601,12 +1646,11 @@ impl App {
         {
             // Double-clicking an internal line adds a point to it.
             self.checkpoint();
-            let line = &mut self.pattern.pieces[pi].internals[li];
             let point = if self.tool == Tool::Curve {
-                line.straighten_segment(seg);
+                self.pattern.pieces[pi].internals[li].straighten_segment(seg);
                 None
             } else {
-                Some(line.insert_on_segment(seg, t))
+                Some(self.pattern.insert_line_point(pi, li, seg, t))
             };
             match point {
                 Some(point) => self.select_point(PointRef { piece: pi, line: Some(li), point }, false),
@@ -1790,16 +1834,16 @@ impl App {
         let no_snap = response.ctx.input(|i| i.modifiers.alt);
         match self.sew {
             SewState::Idle | SewState::First(_) => {
-                let Some((pi, at)) = self.pick_outline_pos(proj, pos) else { return };
+                let Some(at) = self.pick_sew_pos(proj, pos) else { return };
                 self.sew = match self.sew {
-                    SewState::First(a) => SewState::SecondStart(a, pi, at),
-                    _ => SewState::FirstStart(pi, at),
+                    SewState::First(a) => SewState::SecondStart(a, at),
+                    _ => SewState::FirstStart(at),
                 };
             }
-            SewState::FirstStart(start_piece, _) | SewState::SecondStart(_, start_piece, _) => {
+            SewState::FirstStart(start) | SewState::SecondStart(_, start) => {
                 let Some((span, _)) = self.pending_span(proj, pos, no_snap) else {
-                    if self.pick_outline_pos(proj, pos).is_some_and(|(pi, _)| pi != start_piece) {
-                        self.status = "The end point must be on the same piece as the start".into();
+                    if self.pick_sew_pos(proj, pos).is_some_and(|p| !p.same_path(&start)) {
+                        self.status = "The end point must be on the same outline or internal line as the start".into();
                     }
                     return;
                 };
@@ -1819,46 +1863,52 @@ impl App {
         }
     }
 
-    /// Ends on piece `piece` where an edge from `start` would be exactly as
-    /// long as `a`, one per walking direction.
-    fn matching_ends(&self, a: &EdgeSpan, piece: usize, start: OutlinePos) -> Vec<EdgeSpan> {
+    /// Ends on `start`'s outline or line where an edge from `start` would
+    /// be exactly as long as `a`, one per walking direction.
+    fn matching_ends(&self, a: &EdgeSpan, start: SewPos) -> Vec<EdgeSpan> {
         let len = a.length(&self.pattern.pieces);
-        let p = &self.pattern.pieces[piece];
+        let Some(p) = start.path(&self.pattern.pieces) else { return Vec::new() };
         [true, false]
             .into_iter()
-            .filter_map(|forward| {
-                p.pos_at_distance(start, len, forward)
-                    .map(|end| EdgeSpan { piece, start, end, forward })
-            })
+            .filter_map(|forward| p.pos_at_distance(start.at, len, forward).map(|end| start.to(end, forward)))
             .collect()
     }
 
     /// The edge span that clicking at `screen` would complete while sewing,
     /// and whether it snapped to the matching length.
     fn pending_span(&self, proj: Projection, screen: Pos2, no_snap: bool) -> Option<(EdgeSpan, bool)> {
-        let (start_piece, start, first) = match self.sew {
-            SewState::FirstStart(pi, s) => (pi, s, None),
-            SewState::SecondStart(a, pi, s) => (pi, s, Some(a)),
+        let (start, first) = match self.sew {
+            SewState::FirstStart(s) => (s, None),
+            SewState::SecondStart(a, s) => (s, Some(a)),
             _ => return None,
         };
-        let piece = &self.pattern.pieces[start_piece];
+        let pieces = &self.pattern.pieces;
         if let Some(a) = first
             && self.settings.snap_match
             && !no_snap
             && let Some((span, _)) = self
-                .matching_ends(&a, start_piece, start)
+                .matching_ends(&a, start)
                 .into_iter()
-                .map(|sp| (sp, proj.to_screen(piece.eval_pos(sp.end)).distance(screen)))
+                .map(|sp| (sp, proj.to_screen(sp.eval(pieces, sp.end)).distance(screen)))
                 .filter(|(_, d)| *d <= MATCH_SNAP_PX)
                 .min_by(|x, y| x.1.total_cmp(&y.1))
         {
             return Some((span, true));
         }
-        let (pi, at) = self.pick_outline_pos(proj, screen)?;
-        if pi != start_piece || (piece.eval_pos(at) - piece.eval_pos(start)).length() < 1e-6 {
+        // Both ends on one path: the end's, or the start's (a line's end
+        // can be on the outline too).
+        let end = self.pick_sew_pos(proj, screen)?;
+        let (start, end) = if end.same_path(&start) {
+            (start, end)
+        } else if let Some(s) = start.onto(pieces, &end) {
+            (s, end)
+        } else {
+            (start, end.onto(pieces, &start)?)
+        };
+        if (end.pos(pieces) - start.pos(pieces)).length() < 1e-6 {
             return None;
         }
-        Some((EdgeSpan::shortest(&self.pattern.pieces, pi, start, at), false))
+        Some((EdgeSpan::shortest(pieces, start.piece, start.line, start.at, end.at), false))
     }
 
     // -------------------------------------------------------------- painting
@@ -2260,17 +2310,14 @@ impl App {
         let color = theme::ACCENT;
         let no_snap = painter.ctx().input(|i| i.modifiers.alt);
         let pending = hover.and_then(|h| self.pending_span(proj, h, no_snap));
-        let marker = |piece: usize, at: OutlinePos| {
-            let s = proj.to_screen(pieces[piece].eval_pos(at));
-            painter.circle_filled(s, 4.0, color);
-        };
+        let marker = |at: SewPos| painter.circle_filled(proj.to_screen(at.pos(pieces)), 4.0, color);
         // Length readout next to the cursor.
         let mut readout: Option<(String, Color32)> = None;
 
         match self.sew {
             SewState::Idle => {}
-            SewState::FirstStart(pi, start) => {
-                marker(pi, start);
+            SewState::FirstStart(start) => {
+                marker(start);
                 if let Some((span, _)) = pending {
                     self.paint_span(painter, proj, &span, color.gamma_multiply(0.6), 2.5, None);
                     readout = Some((format!("A {}", u.format(span.length(pieces))), theme::INK));
@@ -2280,12 +2327,12 @@ impl App {
                 self.paint_span(painter, proj, &a, color, 2.5, None);
                 readout = Some((format!("A {}", u.format(a.length(pieces))), theme::INK));
             }
-            SewState::SecondStart(a, pi, start) => {
+            SewState::SecondStart(a, start) => {
                 self.paint_span(painter, proj, &a, color, 2.5, None);
-                marker(pi, start);
+                marker(start);
                 if self.settings.snap_match && !no_snap {
-                    for end in self.matching_ends(&a, pi, start) {
-                        paint_match_mark(painter, proj.to_screen(pieces[pi].eval_pos(end.end)));
+                    for end in self.matching_ends(&a, start) {
+                        paint_match_mark(painter, proj.to_screen(end.eval(pieces, end.end)));
                     }
                 }
                 let la = a.length(pieces);
@@ -2310,12 +2357,11 @@ impl App {
         }
 
         let hovered = match pending {
-            Some((span, _)) => Some((span.piece, span.end)),
-            None => hover.and_then(|h| self.pick_outline_pos(proj, h)),
+            Some((span, _)) => Some(span.eval(pieces, span.end)),
+            None => hover.and_then(|h| self.pick_sew_pos(proj, h)).map(|p| p.pos(pieces)),
         };
-        if let Some((pi, at)) = hovered {
-            let s = proj.to_screen(pieces[pi].eval_pos(at));
-            painter.circle_stroke(s, 5.0, Stroke::new(1.5, color));
+        if let Some(at) = hovered {
+            painter.circle_stroke(proj.to_screen(at), 5.0, Stroke::new(1.5, color));
         }
         if let (Some(h), Some((text, c))) = (hover, readout) {
             paint_label(painter, h + egui::vec2(14.0, 14.0), &text, c);
@@ -3423,14 +3469,43 @@ mod tests {
     }
 
     #[test]
+    fn sewing_picks_spans_on_internal_lines() {
+        use crate::model::{InternalLine, Point};
+        let mut piece = Piece::new("front");
+        piece.points = [(0.0, 0.0), (200.0, 0.0), (200.0, 200.0), (0.0, 200.0)].map(|(x, y)| Point::turn(Vec2::new(x, y))).to_vec();
+        piece.closed = true;
+        // A dart leg from the hem up to (100, 120).
+        piece.internals.push(InternalLine::new(vec![Point::turn(Vec2::new(80.0, 0.0)), Point::turn(Vec2::new(100.0, 120.0))]));
+        let mut app = App { tool: Tool::Sew, ..App::default() };
+        app.pattern.pieces = vec![piece];
+        app.pattern.assign_piece_ids();
+        let id = app.pattern.pieces[0].internals[0].id;
+        let proj = Projection { view: View::default(), rect: Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0)) };
+        let at = |x: f64, y: f64| proj.to_screen(Vec2::new(x, y));
+        // Partway up the line, it's the line that's picked.
+        let mid = app.pick_sew_pos(proj, at(90.0, 60.0)).unwrap();
+        assert_eq!((mid.piece, mid.line), (0, Some(id)));
+        // Starting where the line meets the hem picks the outline, but an
+        // edge from there up the line runs along the line.
+        let foot = app.pick_sew_pos(proj, at(80.0, 0.0)).unwrap();
+        app.sew = SewState::FirstStart(foot);
+        let (span, _) = app.pending_span(proj, at(100.0, 120.0), true).unwrap();
+        assert_eq!(span.line, Some(id));
+        assert!((span.length(&app.pattern.pieces) - Vec2::new(20.0, 120.0).length()).abs() < 1e-6);
+        // Along the hem, it's the outline.
+        let (span, _) = app.pending_span(proj, at(150.0, 0.0), true).unwrap();
+        assert_eq!(span.line, None);
+    }
+
+    #[test]
     fn hints_follow_the_sewing_steps() {
         let mut app = App { tool: Tool::Sew, ..App::default() };
         assert_eq!(app.hints()[0].1, "Start of first edge");
         let at = OutlinePos::new(0, 0.0);
-        app.sew = SewState::FirstStart(0, at);
+        app.sew = SewState::FirstStart(SewPos { piece: 0, line: None, at });
         assert_eq!(keys(&app), ["Click", "Esc", "Ctrl K"]);
-        let a = EdgeSpan { piece: 0, start: at, end: OutlinePos::new(1, 0.0), forward: true };
-        app.sew = SewState::SecondStart(a, 1, at);
+        let a = EdgeSpan { line: None, piece: 0, start: at, end: OutlinePos::new(1, 0.0), forward: true };
+        app.sew = SewState::SecondStart(a, SewPos { piece: 1, line: None, at });
         assert_eq!(keys(&app), ["Click", "Alt", "Esc", "Ctrl K"]);
         // Alt only bypasses the length snap, so it isn't offered without it.
         app.settings.snap_match = false;

@@ -71,7 +71,9 @@ impl Piece {
 /// Bring `target`'s items in line with the edits from `old` to `now` on the
 /// source side, where `mirror` maps a source item to its image on the target
 /// and `same` compares items. `self_side` is true when source and target are
-/// the same list (the halves of one piece). Returns whether `target` changed.
+/// the same list (the halves of one piece). An image replacing an item first
+/// takes what it should keep of it with `keep`. Returns whether `target`
+/// changed.
 fn spread<T: Clone>(
     old: &[T],
     now: &[T],
@@ -79,6 +81,7 @@ fn spread<T: Clone>(
     self_side: bool,
     mirror: impl Fn(&T) -> T,
     same: impl Fn(&T, &T) -> bool,
+    keep: impl Fn(&T, &mut T),
 ) -> bool {
     let mut changed = false;
     // Edited in place where the count is unchanged; otherwise added or removed.
@@ -97,7 +100,7 @@ fn spread<T: Clone>(
         });
         match n {
             Some(n) => {
-                let image = mirror(n);
+                let mut image = mirror(n);
                 if target.iter().any(|t| same(t, &image)) {
                     continue;
                 }
@@ -110,7 +113,10 @@ fn spread<T: Clone>(
                     continue;
                 }
                 match partner {
-                    Some(k) => target[k] = image,
+                    Some(k) => {
+                        keep(&target[k], &mut image);
+                        target[k] = image;
+                    }
                     None => target.push(image),
                 }
                 changed = true;
@@ -149,13 +155,33 @@ impl Pattern {
                 let (now_lines, now_holes) = (now.internals.clone(), now.drill_holes.clone());
                 let target = &mut self.pieces[to];
                 let halves = from == to;
-                changed |= spread(&old.internals, &now_lines, &mut target.internals, halves, |l| l.mapped(&map), |a, b| {
-                    a.same_shape(b)
-                });
-                changed |= spread(&old.drill_holes, &now_holes, &mut target.drill_holes, halves, |&p| map.apply(p), |a, b| {
-                    (*a - *b).length() < SAME
-                });
+                // A replaced line keeps its id, so seams sewn to it stay; new
+                // ones get theirs from `assign_piece_ids`.
+                changed |= spread(
+                    &old.internals,
+                    &now_lines,
+                    &mut target.internals,
+                    halves,
+                    |l| l.mapped(&map),
+                    |a, b| a.same_shape(b),
+                    |old, new| new.id = old.id,
+                );
+                changed |= spread(
+                    &old.drill_holes,
+                    &now_holes,
+                    &mut target.drill_holes,
+                    halves,
+                    |&p| map.apply(p),
+                    |a, b| (*a - *b).length() < SAME,
+                    |_, _| {},
+                );
             }
+        }
+        if changed {
+            for p in &mut self.pieces {
+                p.assign_line_ids();
+            }
+            self.validate_seams();
         }
         changed
     }
@@ -298,6 +324,31 @@ mod tests {
         assert!(pat.mirror_internals(&before));
         assert_eq!(pat.pieces[0].internals.len(), 1);
         assert!(pat.pieces[0].drill_holes.is_empty());
+    }
+
+    #[test]
+    fn mirrored_lines_keep_seams_sewn_to_them() {
+        use crate::sewing::{EdgeSpan, OutlinePos, Seam};
+        let mut pat = halves();
+        pat.pieces.push(rect(400.0, 100.0));
+        let before = pat.clone();
+        pat.pieces[0].internals.push(line(&[(20.0, 10.0), (40.0, 60.0)]));
+        pat.mirror_internals(&before);
+        pat.assign_piece_ids();
+        let partner = pat.pieces[0].internals[1].id;
+        let span = |piece, line| EdgeSpan { piece, line, start: OutlinePos::new(0, 0.0), end: OutlinePos::new(0, 1.0), forward: true };
+        pat.seams.push(Seam { a: span(0, Some(partner)), b: span(1, None) });
+        // Moving the line moves its partner, which keeps its id and seam.
+        let before = pat.clone();
+        pat.pieces[0].internals[0].points[1].pos = Vec2::new(50.0, 70.0);
+        assert!(pat.mirror_internals(&before));
+        assert_eq!(pat.pieces[0].internals[1].id, partner);
+        assert_eq!(pat.seams.len(), 1);
+        // Deleting it deletes the partner and the seam.
+        let before = pat.clone();
+        pat.pieces[0].internals.remove(0);
+        assert!(pat.mirror_internals(&before));
+        assert!(pat.pieces[0].internals.is_empty() && pat.seams.is_empty());
     }
 
     #[test]

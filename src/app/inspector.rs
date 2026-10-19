@@ -242,7 +242,7 @@ impl App {
         let seams: Vec<(usize, usize)> = (self.pattern.seams.iter().enumerate())
             .flat_map(|(si, seam)| {
                 (seam.spans().into_iter().enumerate())
-                    .filter(|(_, span)| span.piece == pi && span.covers_segment(n, seg))
+                    .filter(|(_, span)| span.on_outline_of(pi) && span.covers_segment(n, seg))
                     .map(move |(side, _)| (si, side))
             })
             .collect();
@@ -318,8 +318,12 @@ impl App {
         widgets::subtitle(ui, &format!("Seam {}", i + 1));
         let [la, lb] = seam.spans().map(|s| s.length(pieces));
         for (label, span, len) in [("Edge A", seam.a, la), ("Edge B", seam.b, lb)] {
-            let piece = &pieces[span.piece].name;
-            widgets::prop_row(ui, &format!("{label} · {piece}"), |ui| widgets::value_text(ui, &u.format(len)));
+            let p = &pieces[span.piece];
+            let on = match span.line.and_then(|id| p.line_index(id)) {
+                Some(li) => format!("{} line {}", p.name, li + 1),
+                None => p.name.clone(),
+            };
+            widgets::prop_row(ui, &format!("{label} · {on}"), |ui| widgets::value_text(ui, &u.format(len)));
         }
         let over = (la - lb).abs() > self.settings.seam_tolerance;
         widgets::prop_row(ui, "Difference", |ui| {
@@ -868,7 +872,7 @@ impl App {
                 let mut out = Vec::new();
                 for (si, seam) in self.pattern.seams.iter().enumerate() {
                     for (side, span) in ["A", "B"].into_iter().zip(seam.spans()) {
-                        if span.piece == pi && span.covers_segment(n, seg) {
+                        if span.on_outline_of(pi) && span.covers_segment(n, seg) {
                             out.push((format!("{}{side}", si + 1), theme::seam(si)));
                         }
                     }

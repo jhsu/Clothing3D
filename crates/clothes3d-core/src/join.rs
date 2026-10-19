@@ -33,7 +33,7 @@ impl Pattern {
         }
         for seam in &mut self.seams {
             for span in seam.spans_mut() {
-                if span.piece == piece {
+                if span.on_outline_of(piece) {
                     span.forward = !span.forward;
                 }
             }
@@ -81,12 +81,18 @@ impl Pattern {
             head.extend_from_slice(&tail);
             m
         };
-        // `b`'s seam ends, lines and drill holes move over to `a`.
+        // `b`'s seam ends, lines and drill holes move over to `a`, its lines
+        // renumbered after `a`'s.
         self.remap_positions(pb, |pos| OutlinePos::new(pos.seg + offset, pos.t));
+        let first_id = self.pieces[pa].internals.iter().map(|l| l.id).max().unwrap_or(0);
+        for line in &mut self.pieces[pb].internals {
+            line.id = if line.id == 0 { 0 } else { line.id + first_id };
+        }
         for seam in &mut self.seams {
             for span in seam.spans_mut() {
                 if span.piece == pb {
                     span.piece = pa;
+                    span.line = span.line.map(|id| id + first_id);
                 }
             }
         }
@@ -206,8 +212,8 @@ mod tests {
         // `b` runs right to left, so it gets reversed before appending.
         let b = line("b", &[(40.0, 0.0), (30.0, 0.0), (20.0, 0.0)]);
         let c = line("c", &[(0.0, 50.0), (100.0, 50.0)]);
-        let on_b = EdgeSpan { piece: 1, start: OutlinePos::new(0, 0.25), end: OutlinePos::new(0, 0.75), forward: true };
-        let on_c = EdgeSpan { piece: 2, start: OutlinePos::new(0, 0.0), end: OutlinePos::new(0, 1.0), forward: true };
+        let on_b = EdgeSpan { line: None, piece: 1, start: OutlinePos::new(0, 0.25), end: OutlinePos::new(0, 0.75), forward: true };
+        let on_c = EdgeSpan { line: None, piece: 2, start: OutlinePos::new(0, 0.0), end: OutlinePos::new(0, 1.0), forward: true };
         let mut pat = Pattern { pieces: vec![a, b, c], seams: vec![Seam { a: on_b, b: on_c }], ..Pattern::default() };
         let before = on_b.polyline(&pat.pieces);
         assert_eq!(pat.join_ends((0, 2), (1, 2)), Some(0));

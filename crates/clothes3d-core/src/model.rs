@@ -17,7 +17,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::curves::CurveEdit;
-use crate::sewing::{OutlinePos, Seam};
+use crate::sewing::{OutlinePos, SPAN_SAMPLES, Seam};
 use crate::symmetry::Symmetry;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -202,6 +202,11 @@ pub struct Piece {
 /// or stitch line, a fold, or a lengthen/shorten line.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct InternalLine {
+    /// Identity that survives edits and reordering, unique on its piece,
+    /// for seams sewn to the line; 0 until [`Pattern::assign_piece_ids`]
+    /// gives it one.
+    #[serde(default, skip_serializing_if = "is_zero_line_id")]
+    pub id: u32,
     pub points: Vec<Point>,
     /// Closed into a shape (e.g. a pocket outline or a cutout).
     #[serde(default, skip_serializing_if = "is_false")]
@@ -309,12 +314,40 @@ fn is_zero_id(v: &u64) -> bool {
     *v == 0
 }
 
+fn is_zero_line_id(v: &u32) -> bool {
+    *v == 0
+}
+
 fn is_origin(v: &Vec2) -> bool {
     *v == Vec2::default()
 }
 
 /// Number of samples used to flatten one curved segment.
 const CURVE_SAMPLES: usize = 32;
+
+impl Piece {
+    /// Index of the internal line with id `id`.
+    pub fn line_index(&self, id: u32) -> Option<usize> {
+        (id != 0).then(|| self.internals.iter().position(|l| l.id == id)).flatten()
+    }
+
+    /// Give every line without an id, or repeating an earlier line's, a
+    /// new one. Returns whether any changed.
+    pub fn assign_line_ids(&mut self) -> bool {
+        let mut next = self.internals.iter().map(|l| l.id).max().unwrap_or(0) + 1;
+        let mut seen = std::collections::HashSet::new();
+        let mut changed = false;
+        for line in &mut self.internals {
+            if line.id == 0 || !seen.insert(line.id) {
+                line.id = next;
+                seen.insert(next);
+                next += 1;
+                changed = true;
+            }
+        }
+        changed
+    }
+}
 
 impl Piece {
     pub fn new(name: impl Into<String>) -> Self {
@@ -641,6 +674,85 @@ pub trait Polycurve {
             p.handle_out = p.handle_out.map(|h| iso.linear(h));
         }
     }
+
+    fn eval_pos(&self, pos: OutlinePos) -> Vec2 {
+        self.eval_segment(pos.seg, pos.t)
+    }
+
+    /// Outline position of point `i` (the last point of an open outline is
+    /// the end of the final segment).
+    fn point_pos(&self, i: usize) -> OutlinePos {
+        if i >= self.segment_count() {
+            OutlinePos::new(self.segment_count().saturating_sub(1), 1.0)
+        } else {
+            OutlinePos::new(i, 0.0)
+        }
+    }
+
+    /// Samples of segment `seg` between parameters `t0` and `t1`.
+    fn sub_segment(&self, seg: usize, t0: f64, t1: f64) -> Vec<Vec2> {
+        let steps = if self.segment_is_curved(seg) {
+            ((SPAN_SAMPLES as f64 * (t1 - t0)).ceil() as usize).max(1)
+        } else {
+            1
+        };
+        (0..=steps)
+            .map(|k| self.eval_segment(seg, t0 + (t1 - t0) * k as f64 / steps as f64))
+            .collect()
+    }
+
+    /// Walk the outline in point order from `s` to `e`, wrapping around a
+    /// closed outline if needed.
+    fn walk(&self, s: OutlinePos, e: OutlinePos) -> Vec<Vec2> {
+        let n = self.segment_count();
+        let mut out: Vec<Vec2> = Vec::new();
+        let (mut seg, mut t) = (s.seg, s.t);
+        for _ in 0..=n {
+            let done = seg == e.seg && e.t >= t;
+            let part = self.sub_segment(seg, t, if done { e.t } else { 1.0 });
+            let skip = usize::from(!out.is_empty());
+            out.extend(part.into_iter().skip(skip));
+            if done || n == 0 {
+                break;
+            }
+            seg = (seg + 1) % n;
+            t = 0.0;
+        }
+        out
+    }
+
+    /// Position `dist` mm along the outline from `start`, walking in point
+    /// order (`forward`) or against it. `None` if an open outline ends first
+    /// or `dist` exceeds a full lap.
+    fn pos_at_distance(&self, start: OutlinePos, dist: f64, forward: bool) -> Option<OutlinePos> {
+        let n = self.segment_count();
+        let mut remaining = dist;
+        let (mut seg, mut t) = (start.seg, start.t);
+        for lap in 0..=n {
+            // The final pass ends back at the start: one full lap at most.
+            let t_end = if lap == n { start.t } else if forward { 1.0 } else { 0.0 };
+            let steps = if self.segment_is_curved(seg) { SPAN_SAMPLES } else { 1 };
+            let (mut prev_t, mut prev) = (t, self.eval_segment(seg, t));
+            for k in 1..=steps {
+                let nt = t + (t_end - t) * k as f64 / steps as f64;
+                let p = self.eval_segment(seg, nt);
+                let len = (p - prev).length();
+                if len >= remaining && len > 0.0 {
+                    return Some(OutlinePos::new(seg, prev_t + (nt - prev_t) * remaining / len));
+                }
+                remaining -= len;
+                (prev_t, prev) = (nt, p);
+            }
+            if forward {
+                seg = if seg + 1 < n { seg + 1 } else if self.closed() { 0 } else { return None };
+                t = 0.0;
+            } else {
+                seg = if seg > 0 { seg - 1 } else if self.closed() { n - 1 } else { return None };
+                t = 1.0;
+            }
+        }
+        None
+    }
 }
 
 impl Polycurve for Piece {
@@ -740,8 +852,8 @@ pub struct Pattern {
 
 impl Pattern {
     /// Give an id to every piece without one, and a new one to every
-    /// piece repeating an earlier piece's id (a copy). Returns whether any
-    /// piece changed.
+    /// piece repeating an earlier piece's id (a copy); likewise for the
+    /// internal lines of each piece. Returns whether anything changed.
     pub fn assign_piece_ids(&mut self) -> bool {
         let highest = self.pieces.iter().map(|p| p.id).max().unwrap_or(0);
         let mut next = self.next_piece_id.max(highest + 1);
@@ -756,6 +868,9 @@ impl Pattern {
             }
         }
         self.next_piece_id = next;
+        for p in &mut self.pieces {
+            changed |= p.assign_line_ids();
+        }
         changed
     }
 }

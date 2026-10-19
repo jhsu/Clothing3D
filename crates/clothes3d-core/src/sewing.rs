@@ -3,6 +3,8 @@
 //! A span is stored as two positions on a piece outline (segment index plus
 //! parameter), so it follows the outline when points or pieces move. Spans
 //! are directional: the start of span `a` is sewn to the start of span `b`.
+//! A span can also run along one of a piece's internal lines instead, to
+//! sew a pocket to its placement line or a dart's legs together.
 
 use serde::{Deserialize, Serialize};
 
@@ -12,7 +14,8 @@ use crate::model::{Pattern, Piece, Point, Polycurve, Vec2, reflect};
 /// sampling so lengths agree between the length readout and length matching.
 pub(crate) const SPAN_SAMPLES: usize = 64;
 
-/// A location on a piece outline: segment `seg` at parameter `t` in [0, 1].
+/// A location on a piece outline (or an internal line): segment `seg` at
+/// parameter `t` in [0, 1].
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OutlinePos {
     pub seg: usize,
@@ -24,15 +27,19 @@ impl OutlinePos {
         Self { seg, t }
     }
 
-    fn param(self) -> f64 {
+    pub(crate) fn param(self) -> f64 {
         self.seg as f64 + self.t
     }
 }
 
-/// A directional stretch of one piece's outline.
+/// A directional stretch of one piece's outline, or of one of its internal
+/// lines.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EdgeSpan {
     pub piece: usize,
+    /// Id of the internal line the span runs along; `None` for the outline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
     pub start: OutlinePos,
     pub end: OutlinePos,
     /// Walk the outline in point order (`true`) or against it.
@@ -40,16 +47,34 @@ pub struct EdgeSpan {
 }
 
 impl EdgeSpan {
-    /// Span from `start` to `end` taking the shorter way around the outline
-    /// (open outlines have only one way).
-    pub fn shortest(pieces: &[Piece], piece: usize, start: OutlinePos, end: OutlinePos) -> Self {
-        let p = &pieces[piece];
-        let forward = if p.closed {
-            polyline_length(&p.walk(start, end)) <= polyline_length(&p.walk(end, start))
-        } else {
-            end.param() >= start.param()
+    /// Span from `start` to `end` on the outline of `piece`, or on its line
+    /// `line`, taking the shorter way around (open paths have only one way).
+    pub fn shortest(pieces: &[Piece], piece: usize, line: Option<u32>, start: OutlinePos, end: OutlinePos) -> Self {
+        let span = Self { piece, line, start, end, forward: true };
+        let forward = match span.path(pieces) {
+            Some(p) if p.closed() => polyline_length(&p.walk(start, end)) <= polyline_length(&p.walk(end, start)),
+            _ => end.param() >= start.param(),
         };
-        Self { piece, start, end, forward }
+        Self { forward, ..span }
+    }
+
+    /// The outline or line the span runs along; `None` if the line is gone.
+    pub fn path<'a>(&self, pieces: &'a [Piece]) -> Option<&'a dyn Polycurve> {
+        let p = pieces.get(self.piece)?;
+        match self.line {
+            None => Some(p),
+            Some(id) => Some(&p.internals[p.line_index(id)?]),
+        }
+    }
+
+    /// Whether the span is on `piece`'s outline (not on a line).
+    pub fn on_outline_of(&self, piece: usize) -> bool {
+        self.piece == piece && self.line.is_none()
+    }
+
+    /// Where `pos` on the span's path is.
+    pub fn eval(&self, pieces: &[Piece], pos: OutlinePos) -> Vec2 {
+        self.path(pieces).map_or_else(Vec2::default, |p| p.eval_pos(pos))
     }
 
     pub fn reversed(self) -> Self {
@@ -57,7 +82,7 @@ impl EdgeSpan {
     }
 
     pub fn polyline(&self, pieces: &[Piece]) -> Vec<Vec2> {
-        let p = &pieces[self.piece];
+        let Some(p) = self.path(pieces) else { return Vec::new() };
         if self.forward {
             p.walk(self.start, self.end)
         } else {
@@ -106,86 +131,46 @@ impl Seam {
     }
 }
 
-impl Piece {
-    pub fn eval_pos(&self, pos: OutlinePos) -> Vec2 {
-        self.eval_segment(pos.seg, pos.t)
+/// Parameter of the point on segment `seg` of `path` nearest `p`.
+fn nearest_t(path: &dyn Polycurve, seg: usize, p: Vec2) -> f64 {
+    let d = |t: f64| (path.eval_segment(seg, t) - p).length();
+    let best = (0..=SPAN_SAMPLES).map(|k| k as f64 / SPAN_SAMPLES as f64).min_by(|a, b| d(*a).total_cmp(&d(*b))).unwrap_or(0.0);
+    // Then narrow down around the best sample.
+    let step = 1.0 / SPAN_SAMPLES as f64;
+    let (mut lo, mut hi) = ((best - step).max(0.0), (best + step).min(1.0));
+    for _ in 0..60 {
+        let (a, b) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
+        if d(a) < d(b) { hi = b } else { lo = a }
     }
+    (lo + hi) * 0.5
+}
 
-    /// Outline position of point `i` (the last point of an open outline is
-    /// the end of the final segment).
-    pub fn point_pos(&self, i: usize) -> OutlinePos {
-        if i >= self.segment_count() {
-            OutlinePos::new(self.segment_count().saturating_sub(1), 1.0)
-        } else {
-            OutlinePos::new(i, 0.0)
-        }
-    }
-
-    /// Samples of segment `seg` between parameters `t0` and `t1`.
-    fn sub_segment(&self, seg: usize, t0: f64, t1: f64) -> Vec<Vec2> {
-        let steps = if self.segment_is_curved(seg) {
-            ((SPAN_SAMPLES as f64 * (t1 - t0)).ceil() as usize).max(1)
-        } else {
-            1
-        };
-        (0..=steps)
-            .map(|k| self.eval_segment(seg, t0 + (t1 - t0) * k as f64 / steps as f64))
-            .collect()
-    }
-
-    /// Walk the outline in point order from `s` to `e`, wrapping around a
-    /// closed outline if needed.
-    pub fn walk(&self, s: OutlinePos, e: OutlinePos) -> Vec<Vec2> {
-        let n = self.segment_count();
-        let mut out: Vec<Vec2> = Vec::new();
-        let (mut seg, mut t) = (s.seg, s.t);
-        for _ in 0..=n {
-            let done = seg == e.seg && e.t >= t;
-            let part = self.sub_segment(seg, t, if done { e.t } else { 1.0 });
-            let skip = usize::from(!out.is_empty());
-            out.extend(part.into_iter().skip(skip));
-            if done || n == 0 {
-                break;
-            }
-            seg = (seg + 1) % n;
-            t = 0.0;
-        }
-        out
+/// Where position `p` goes when point parameter `t0` splits segment `seg`.
+fn split_segment(p: OutlinePos, seg: usize, t0: f64) -> OutlinePos {
+    if p.seg > seg {
+        OutlinePos::new(p.seg + 1, p.t)
+    } else if p.seg < seg {
+        p
+    } else if p.t < t0 {
+        OutlinePos::new(seg, p.t / t0)
+    } else if t0 < 1.0 {
+        OutlinePos::new(seg + 1, (p.t - t0) / (1.0 - t0))
+    } else {
+        OutlinePos::new(seg + 1, 0.0)
     }
 }
 
-impl Piece {
-    /// Position `dist` mm along the outline from `start`, walking in point
-    /// order (`forward`) or against it. `None` if an open outline ends first
-    /// or `dist` exceeds a full lap.
-    pub fn pos_at_distance(&self, start: OutlinePos, dist: f64, forward: bool) -> Option<OutlinePos> {
-        let n = self.segment_count();
-        let mut remaining = dist;
-        let (mut seg, mut t) = (start.seg, start.t);
-        for lap in 0..=n {
-            // The final pass ends back at the start: one full lap at most.
-            let t_end = if lap == n { start.t } else if forward { 1.0 } else { 0.0 };
-            let steps = if self.segment_is_curved(seg) { SPAN_SAMPLES } else { 1 };
-            let (mut prev_t, mut prev) = (t, self.eval_segment(seg, t));
-            for k in 1..=steps {
-                let nt = t + (t_end - t) * k as f64 / steps as f64;
-                let p = self.eval_segment(seg, nt);
-                let len = (p - prev).length();
-                if len >= remaining && len > 0.0 {
-                    return Some(OutlinePos::new(seg, prev_t + (nt - prev_t) * remaining / len));
-                }
-                remaining -= len;
-                (prev_t, prev) = (nt, p);
-            }
-            if forward {
-                seg = if seg + 1 < n { seg + 1 } else if self.closed { 0 } else { return None };
-                t = 0.0;
-            } else {
-                seg = if seg > 0 { seg - 1 } else if self.closed { n - 1 } else { return None };
-                t = 1.0;
-            }
-        }
-        None
+/// Where position `p` goes when the point between segments `prev` and `i`
+/// goes and they merge into segment `merged`.
+fn merge_segments(p: OutlinePos, prev: usize, i: usize, merged: usize) -> OutlinePos {
+    if p.seg == prev {
+        OutlinePos::new(merged, p.t * 0.5)
+    } else if p.seg == i {
+        OutlinePos::new(merged, 0.5 + p.t * 0.5)
+    } else if p.seg > i {
+        OutlinePos::new(p.seg - 1, p.t)
+    } else {
+        p
     }
 }
 
@@ -214,7 +199,7 @@ impl EdgeSpan {
     /// The part of the span from `d0` to `d1` mm along it (of `len` in all),
     /// ends within [`BREAK_MERGE`] of the span's own kept exactly.
     fn sub_span(&self, pieces: &[Piece], len: f64, d0: f64, d1: f64) -> Option<Self> {
-        let p = &pieces[self.piece];
+        let p = self.path(pieces)?;
         let at = |d: f64| match d {
             d if d <= BREAK_MERGE => Some(self.start),
             d if d >= len - BREAK_MERGE => Some(self.end),
@@ -283,7 +268,7 @@ impl Pattern {
     pub(crate) fn remap_positions(&mut self, piece: usize, f: impl Fn(OutlinePos) -> OutlinePos) {
         for seam in &mut self.seams {
             for span in seam.spans_mut() {
-                if span.piece == piece {
+                if span.on_outline_of(piece) {
                     span.start = f(span.start);
                     span.end = f(span.end);
                 }
@@ -292,23 +277,81 @@ impl Pattern {
         self.remap_anchors(piece, f);
     }
 
+    /// Change the positions of seam ends on line `line` of `piece` with `f`.
+    pub(crate) fn remap_line_positions(&mut self, piece: usize, line: usize, f: impl Fn(OutlinePos) -> OutlinePos) {
+        let id = self.pieces[piece].internals[line].id;
+        for seam in &mut self.seams {
+            for span in seam.spans_mut() {
+                if span.piece == piece && span.line == Some(id) && id != 0 {
+                    span.start = f(span.start);
+                    span.end = f(span.end);
+                }
+            }
+        }
+    }
+
+    /// Remove internal line `line` of `piece` and the seams sewn to it.
+    pub fn remove_internal_line(&mut self, piece: usize, line: usize) {
+        self.pieces[piece].internals.remove(line);
+        self.validate_seams();
+    }
+
+    /// Insert a point on segment `seg` of internal line `line` at `t`,
+    /// keeping seams on the line in place. Returns the new point's index.
+    pub fn insert_line_point(&mut self, piece: usize, line: usize, seg: usize, t: f64) -> usize {
+        let idx = self.pieces[piece].internals[line].insert_on_segment(seg, t);
+        self.remap_line_positions(piece, line, |p| split_segment(p, seg, t));
+        idx
+    }
+
+    /// Remove point `i` of internal line `line`, keeping seams on the line
+    /// where they can be kept; the line goes, with its seams, once it has
+    /// fewer than 2 points. Returns whether the line was removed.
+    pub fn remove_line_point(&mut self, piece: usize, line: usize, i: usize) -> bool {
+        let l = &self.pieces[piece].internals[line];
+        let (n, was_closed) = (l.points.len(), l.closed);
+        if n <= 2 {
+            self.pieces[piece].internals.remove(line);
+            self.validate_seams();
+            return true;
+        }
+        let old = self.pieces[piece].internals[line].clone();
+        let mut new = old.clone();
+        new.points.remove(i);
+        if was_closed || (i > 0 && i < n - 1) {
+            // The segments either side of the point merge into one; seam ends
+            // on them keep their spot.
+            let prev = (i + n - 1) % n;
+            let merged = if i > 0 { i - 1 } else { n - 2 };
+            self.remap_line_positions(piece, line, |p| {
+                if p.seg == prev || p.seg == i {
+                    OutlinePos::new(merged, nearest_t(&new, merged, old.eval_pos(p)))
+                } else {
+                    merge_segments(p, prev, i, merged)
+                }
+            });
+        } else if i == 0 {
+            self.remap_line_positions(piece, line, |p| {
+                if p.seg == 0 { OutlinePos::new(0, 0.0) } else { OutlinePos::new(p.seg - 1, p.t) }
+            });
+        } else if i == n - 1 {
+            let last = n.saturating_sub(3);
+            self.remap_line_positions(piece, line, |p| if p.seg >= n - 2 { OutlinePos::new(last, 1.0) } else { p });
+        }
+        let l = &mut self.pieces[piece].internals[line];
+        l.points.remove(i);
+        if l.points.len() < 3 {
+            l.closed = false;
+        }
+        self.validate_seams();
+        false
+    }
+
     /// Insert a point on an outline segment, ignoring symmetry links.
     /// Returns the new point's index.
     pub(crate) fn insert_point_raw(&mut self, piece: usize, seg: usize, t0: f64) -> usize {
         let idx = self.pieces[piece].insert_on_segment(seg, t0);
-        self.remap_positions(piece, |p| {
-            if p.seg > seg {
-                OutlinePos::new(p.seg + 1, p.t)
-            } else if p.seg < seg {
-                p
-            } else if p.t < t0 {
-                OutlinePos::new(seg, p.t / t0)
-            } else if t0 < 1.0 {
-                OutlinePos::new(seg + 1, (p.t - t0) / (1.0 - t0))
-            } else {
-                OutlinePos::new(seg + 1, 0.0)
-            }
-        });
+        self.remap_positions(piece, |p| split_segment(p, seg, t0));
         idx
     }
 
@@ -330,7 +373,7 @@ impl Pattern {
 
         if was_closed && !self.pieces[piece].closed {
             // Closing segment vanished; seams and anchors on this piece can't be kept.
-            self.seams.retain(|s| s.spans().iter().all(|sp| sp.piece != piece));
+            self.seams.retain(|s| s.spans().iter().all(|sp| !sp.on_outline_of(piece)));
             for line in &mut self.pieces[piece].internals {
                 line.anchors = [None, None];
             }
@@ -347,17 +390,7 @@ impl Pattern {
             // Segments before and after the point merge into one.
             let prev = (i + n - 1) % n;
             let merged = if i > 0 { i - 1 } else { n - 2 };
-            self.remap_positions(piece, |p| {
-                if p.seg == prev {
-                    OutlinePos::new(merged, p.t * 0.5)
-                } else if p.seg == i {
-                    OutlinePos::new(merged, 0.5 + p.t * 0.5)
-                } else if p.seg > i {
-                    OutlinePos::new(p.seg - 1, p.t)
-                } else {
-                    p
-                }
-            });
+            self.remap_positions(piece, |p| merge_segments(p, prev, i, merged));
         }
         self.validate_seams();
         false
@@ -372,7 +405,7 @@ impl Pattern {
         let spans = self.seams[seam].spans();
         let (mine, theirs) = (spans[side], spans[1 - side]);
         let pi = mine.piece;
-        if !mine.covers_segment(self.pieces[pi].segment_count(), seg) {
+        if mine.line.is_some() || !mine.covers_segment(self.pieces[pi].segment_count(), seg) {
             return false;
         }
         let original = self.pieces[pi].clone();
@@ -492,7 +525,7 @@ impl Pattern {
         self.seams.retain(|s| {
             s.spans()
                 .iter()
-                .all(|sp| sp.piece != piece || (!in_fold(sp.start.seg) && !in_fold(sp.end.seg)))
+                .all(|sp| !sp.on_outline_of(piece) || (!in_fold(sp.start.seg) && !in_fold(sp.end.seg)))
         });
         // Lines ending on the fold now end inside the piece.
         for line in &mut self.pieces[piece].internals {
@@ -527,12 +560,13 @@ impl Pattern {
         }
     }
 
-    /// Drop seams whose spans no longer fit their outlines.
-    fn validate_seams(&mut self) {
+    /// Drop seams whose spans no longer fit their outlines, or whose lines
+    /// are gone.
+    pub(crate) fn validate_seams(&mut self) {
         let pieces = &self.pieces;
         self.seams.retain(|s| {
             s.spans().iter().all(|sp| {
-                pieces.get(sp.piece).is_some_and(|p| {
+                sp.path(pieces).is_some_and(|p| {
                     let n = p.segment_count();
                     sp.start.seg < n && sp.end.seg < n
                 })
@@ -558,7 +592,7 @@ mod tests {
 
     /// Segment `seg` of piece `piece`, walked forward or backward.
     fn edge(piece: usize, seg: usize, forward: bool) -> EdgeSpan {
-        let span = EdgeSpan { piece, start: OutlinePos::new(seg, 0.0), end: OutlinePos::new(seg, 1.0), forward: true };
+        let span = EdgeSpan { line: None, piece, start: OutlinePos::new(seg, 0.0), end: OutlinePos::new(seg, 1.0), forward: true };
         if forward { span } else { span.reversed() }
     }
 
@@ -626,8 +660,8 @@ mod tests {
         // Edge A: half of the first square's bottom and its right side, 150
         // in all. Edge B: the second square's bottom and right side, 200.
         let pieces = vec![square(0.0), square(200.0)];
-        let a = EdgeSpan { piece: 0, start: OutlinePos::new(0, 0.5), end: OutlinePos::new(2, 0.0), forward: true };
-        let b = EdgeSpan { piece: 1, start: OutlinePos::new(0, 0.0), end: OutlinePos::new(2, 0.0), forward: true };
+        let a = EdgeSpan { line: None, piece: 0, start: OutlinePos::new(0, 0.5), end: OutlinePos::new(2, 0.0), forward: true };
+        let b = EdgeSpan { line: None, piece: 1, start: OutlinePos::new(0, 0.0), end: OutlinePos::new(2, 0.0), forward: true };
         let mut pattern = Pattern { pieces, seams: vec![Seam { a, b }], ..Pattern::default() };
         let edge = |p: &Pattern, side: usize| p.seams[0].spans()[side].length(&p.pieces);
 
@@ -652,6 +686,7 @@ mod tests {
     fn spans_cover_the_segments_they_run_along() {
         let span = |s: (usize, f64), e: (usize, f64), forward| EdgeSpan {
             piece: 0,
+            line: None,
             start: OutlinePos::new(s.0, s.1),
             end: OutlinePos::new(e.0, e.1),
             forward,
@@ -676,7 +711,7 @@ mod tests {
     fn shortest_span_wraps_around_closing_segment() {
         let pieces = vec![square(0.0)];
         // From the middle of the left edge (closing segment) to the middle of the bottom.
-        let span = EdgeSpan::shortest(&pieces, 0, OutlinePos::new(3, 0.5), OutlinePos::new(0, 0.5));
+        let span = EdgeSpan::shortest(&pieces, 0, None, OutlinePos::new(3, 0.5), OutlinePos::new(0, 0.5));
         assert!(span.forward);
         assert!((span.length(&pieces) - 100.0).abs() < 1e-9);
         let pts = span.polyline(&pieces);
@@ -684,7 +719,7 @@ mod tests {
         assert_eq!(pts.last(), Some(&Vec2::new(50.0, 0.0)));
 
         // Reverse clicks: shortest way is now backwards.
-        let back = EdgeSpan::shortest(&pieces, 0, OutlinePos::new(0, 0.5), OutlinePos::new(3, 0.5));
+        let back = EdgeSpan::shortest(&pieces, 0, None, OutlinePos::new(0, 0.5), OutlinePos::new(3, 0.5));
         assert!(!back.forward);
         assert!((back.length(&pieces) - 100.0).abs() < 1e-9);
         assert_eq!(back.polyline(&pieces).first(), Some(&Vec2::new(50.0, 0.0)));
@@ -694,7 +729,7 @@ mod tests {
     fn same_segment_reverse_goes_around() {
         let pieces = vec![square(0.0)];
         let mut span =
-            EdgeSpan::shortest(&pieces, 0, OutlinePos::new(0, 0.2), OutlinePos::new(0, 0.8));
+            EdgeSpan::shortest(&pieces, 0, None, OutlinePos::new(0, 0.2), OutlinePos::new(0, 0.8));
         assert!((span.length(&pieces) - 60.0).abs() < 1e-9);
         span.forward = !span.forward;
         assert!((span.length(&pieces) - 340.0).abs() < 1e-9);
@@ -702,8 +737,8 @@ mod tests {
 
     fn pattern_with_seam() -> Pattern {
         let pieces = vec![square(0.0), square(200.0)];
-        let a = EdgeSpan::shortest(&pieces, 0, OutlinePos::new(1, 0.0), OutlinePos::new(1, 1.0));
-        let b = EdgeSpan::shortest(&pieces, 1, OutlinePos::new(3, 1.0), OutlinePos::new(3, 0.0));
+        let a = EdgeSpan::shortest(&pieces, 0, None, OutlinePos::new(1, 0.0), OutlinePos::new(1, 1.0));
+        let b = EdgeSpan::shortest(&pieces, 1, None, OutlinePos::new(3, 1.0), OutlinePos::new(3, 0.0));
         Pattern { pieces, seams: vec![Seam { a, b }], ..Pattern::default() }
     }
 
@@ -765,7 +800,7 @@ mod tests {
         let start = OutlinePos::new(0, 0.3);
         for (dist, forward) in [(37.0, true), (180.0, true), (95.5, false)] {
             let end = pieces[0].pos_at_distance(start, dist, forward).unwrap();
-            let span = EdgeSpan { piece: 0, start, end, forward };
+            let span = EdgeSpan { line: None, piece: 0, start, end, forward };
             assert!((span.length(&pieces) - dist).abs() < 0.01, "{dist}: {}", span.length(&pieces));
         }
     }
@@ -838,6 +873,67 @@ mod tests {
         pat.pieces[0].points[2].pos.x += 5.0;
         assert!(pat.unfold(0, &[1, 2]).is_err());
         assert_eq!(pat.pieces[0].points.len(), 5); // unchanged on error
+    }
+
+    /// A square with a line across it, its right edge sewn to the line.
+    fn sewn_to_line() -> Pattern {
+        let mut p = square(0.0);
+        p.internals.push(crate::model::InternalLine::new(
+            [(10.0, 50.0), (50.0, 50.0), (90.0, 50.0)].map(|(x, y)| Point::turn(Vec2::new(x, y))).to_vec(),
+        ));
+        p.assign_line_ids();
+        let id = p.internals[0].id;
+        let on_line = EdgeSpan { piece: 0, line: Some(id), start: OutlinePos::new(0, 0.5), end: OutlinePos::new(1, 0.5), forward: true };
+        Pattern { pieces: vec![p, square(200.0)], seams: vec![Seam { a: on_line, b: edge(1, 3, false) }], ..Pattern::default() }
+    }
+
+    #[test]
+    fn seams_follow_their_lines() {
+        let mut pat = sewn_to_line();
+        let span = pat.seams[0].a;
+        assert_eq!(span.polyline(&pat.pieces), [Vec2::new(30.0, 50.0), Vec2::new(50.0, 50.0), Vec2::new(70.0, 50.0)]);
+        assert!((span.length(&pat.pieces) - 40.0).abs() < 1e-9);
+        // Outline edits leave it be.
+        pat.insert_point_raw(0, 0, 0.5);
+        assert_eq!(pat.seams[0].a, span);
+        // Points added to and removed from the line keep its ends in place.
+        pat.insert_line_point(0, 0, 0, 0.25);
+        let ends = |pat: &Pattern| {
+            let pl = pat.seams[0].a.polyline(&pat.pieces);
+            let round = |v: Vec2| Vec2::new((v.x * 1e4).round() / 1e4, (v.y * 1e4).round() / 1e4);
+            (round(pl[0]), round(pl[pl.len() - 1]))
+        };
+        assert_eq!(ends(&pat), (Vec2::new(30.0, 50.0), Vec2::new(70.0, 50.0)));
+        assert!(!pat.remove_line_point(0, 0, 2));
+        assert_eq!(ends(&pat), (Vec2::new(30.0, 50.0), Vec2::new(70.0, 50.0)));
+        // Lines can move around the list; the seam follows the id.
+        pat.pieces[0].internals.insert(0, crate::model::InternalLine::default());
+        pat.pieces[0].assign_line_ids();
+        assert_eq!(ends(&pat), (Vec2::new(30.0, 50.0), Vec2::new(70.0, 50.0)));
+        // Removing the line removes the seam.
+        pat.remove_internal_line(0, 1);
+        assert!(pat.seams.is_empty());
+    }
+
+    #[test]
+    fn joining_renumbers_lines_and_keeps_their_seams() {
+        let mut pat = sewn_to_line();
+        let mut a = Piece::new("a");
+        a.points = [(0.0, 300.0), (100.0, 300.0)].map(|(x, y)| Point::turn(Vec2::new(x, y))).to_vec();
+        a.internals.push(crate::model::InternalLine::new(vec![Point::turn(Vec2::default()), Point::turn(Vec2::new(1.0, 0.0))]));
+        a.assign_line_ids();
+        // Make piece 0 an open line ending where `a` starts.
+        pat.pieces[0].closed = false;
+        pat.pieces[0].points.truncate(2);
+        pat.pieces[0].points[1].pos = Vec2::new(0.0, 300.0);
+        pat.pieces.push(a);
+        let before = pat.seams[0].a.polyline(&pat.pieces);
+        let joined = pat.join_ends((2, 0), (0, 1)).unwrap();
+        let p = &pat.pieces[joined];
+        assert_eq!(p.internals.len(), 2);
+        assert_ne!(p.internals[0].id, p.internals[1].id);
+        assert_eq!(pat.seams[0].a.piece, joined);
+        assert_eq!(pat.seams[0].a.polyline(&pat.pieces), before);
     }
 
     #[test]

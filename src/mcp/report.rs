@@ -155,14 +155,19 @@ pub fn piece_detail(f: Fmt, pattern: &Pattern, i: usize) -> Value {
 
 fn span(f: Fmt, pattern: &Pattern, s: &EdgeSpan) -> Value {
     let pos = |p: crate::sewing::OutlinePos| json!({ "segment": p.seg, "t": (p.t * 1e4).round() / 1e4 });
-    json!({
+    let mut v = json!({
         "piece": s.piece,
         "piece_name": pattern.pieces[s.piece].name,
         "start": pos(s.start),
         "end": pos(s.end),
         "forward": s.forward,
         "length": f.len(s.length(&pattern.pieces)),
-    })
+    });
+    // On an internal line, by its index; segments are the line's.
+    if let Some(id) = s.line {
+        v["line"] = pattern.pieces[s.piece].line_index(id).into();
+    }
+    v
 }
 
 /// Seam `i` with both edge lengths and whether they match within `tolerance` (mm).

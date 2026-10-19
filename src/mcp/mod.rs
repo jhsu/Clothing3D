@@ -399,9 +399,13 @@ impl Tools {
     }
 
     /// Sew two edges together. Each edge is a whole segment, or a stretch of
-    /// outline from `start` to `end` (each a point, or a segment + t). The
-    /// starts of the two edges are sewn to each other. Returns the seam and
-    /// both lengths; compare them to check the edges match.
+    /// outline from `start` to `end` (each a point, or a segment + t). Give
+    /// `line` to run an edge along one of the piece's internal lines
+    /// instead, its points and segments numbered along the line: a pocket
+    /// onto its placement line, or a dart's two legs (from the hem to the
+    /// tip) to each other. The starts of the two edges are sewn to each
+    /// other. Returns the seam and both lengths; compare them to check the
+    /// edges match.
     #[tool]
     async fn add_seam(&self, Parameters(p): Parameters<edit::AddSeam>) -> Result<CallToolResult, ErrorData> {
         self.edit("add seam", vec![Edit::AddSeam(p)]).await

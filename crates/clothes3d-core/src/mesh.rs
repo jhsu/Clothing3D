@@ -14,14 +14,15 @@
 //!
 //! Internal lines are built into the mesh as chains of triangle edges, so a
 //! fold can crease exactly along one, and drill holes become vertices. Line
-//! ends on the outline get outline vertices of their own.
+//! ends on the outline get outline vertices of their own. Lines are sampled
+//! like outlines, so seams sewn to a line get their stitch vertices on it.
 
 use std::collections::HashMap;
 
 use spade::handles::FixedVertexHandle;
 use spade::{AngleLimit, ConstrainedDelaunayTriangulation, Point2, RefinementParameters, Triangulation};
 
-use crate::model::{InternalLine, LineKind, Pattern, Piece, PointKind, Polycurve, Vec2};
+use crate::model::{LineKind, Pattern, Piece, PointKind, Polycurve, Vec2};
 use crate::sewing::{EdgeSpan, OutlinePos, SPAN_SAMPLES};
 
 /// Default target edge length (mm), CLO's default particle distance.
@@ -126,13 +127,32 @@ pub fn mesh_pattern(pattern: &Pattern, opts: &MeshOptions) -> GarmentMesh {
     let h = opts.edge_length.max(1e-3);
     let arcs: Vec<Option<ArcTable>> =
         pattern.pieces.iter().map(|p| p.closed.then(|| ArcTable::new(p)).flatten()).collect();
+    let line_arcs: Vec<Vec<Option<ArcTable>>> = pattern
+        .pieces
+        .iter()
+        .map(|p| p.internals.iter().map(|l| (l.points.len() >= 2).then(|| ArcTable::new(l)).flatten()).collect())
+        .collect();
 
     // Outline samples each piece must have, before merging. Seam samples
     // carry a slot id; slots pair up into stitches once vertices exist.
     let mut required: Vec<Vec<Sample>> = vec![Vec::new(); pattern.pieces.len()];
+    // Likewise along each internal line, which keeps its corners and ends.
+    let mut line_required: Vec<Vec<Vec<Sample>>> =
+        pattern.pieces.iter().map(|p| vec![Vec::new(); p.internals.len()]).collect();
     for (pi, piece) in pattern.pieces.iter().enumerate() {
         if arcs[pi].is_none() {
             continue;
+        }
+        for (li, line) in piece.internals.iter().enumerate() {
+            let Some(table) = &line_arcs[pi][li] else { continue };
+            let last = line.points.len() - 1;
+            for (i, p) in line.points.iter().enumerate() {
+                let end = !line.closed && (i == 0 || i == last);
+                if end || p.kind == PointKind::Turn || p.has_handles() {
+                    let s = table.arc(line.point_pos(i));
+                    line_required[pi][li].push(Sample { s, rank: Rank::Corner, slots: Vec::new() });
+                }
+            }
         }
         for (i, p) in piece.points.iter().enumerate() {
             if p.kind == PointKind::Turn || p.has_handles() {
@@ -152,8 +172,25 @@ pub fn mesh_pattern(pattern: &Pattern, opts: &MeshOptions) -> GarmentMesh {
     // (seam, a slot, b slot) for every stitch.
     let mut pairs: Vec<(usize, usize, usize)> = Vec::new();
     let mut next_slot = 0;
+    // The line a span runs along, if any, and its arc table; `None` if the
+    // span's piece won't mesh or its line is gone.
+    let path = |span: &EdgeSpan| -> Option<(Option<usize>, &ArcTable)> {
+        arcs[span.piece].as_ref()?;
+        match span.line {
+            None => Some((None, arcs[span.piece].as_ref()?)),
+            Some(id) => {
+                let li = pattern.pieces[span.piece].line_index(id)?;
+                Some((Some(li), line_arcs[span.piece][li].as_ref()?))
+            }
+        }
+    };
+    // Midlines of seams sewing a piece to itself, like a dart's legs: the
+    // fabric between the two sides folds there as they close.
+    let mut tucks: Vec<Vec<Vec<Vec2>>> = vec![Vec::new(); pattern.pieces.len()];
     for (k, seam) in pattern.seams.iter().enumerate() {
-        let (Some(ta), Some(tb)) = (&arcs[seam.a.piece], &arcs[seam.b.piece]) else { continue };
+        let (Some((line_a, ta)), Some((line_b, tb))) = (path(&seam.a), path(&seam.b)) else { continue };
+        let tuck = seam.a.piece == seam.b.piece;
+        let mut midline = Vec::new();
         let (la, lb) = (ta.span_length(&seam.a), tb.span_length(&seam.b));
         if la <= 0.0 || lb <= 0.0 {
             continue;
@@ -162,14 +199,25 @@ pub fn mesh_pattern(pattern: &Pattern, opts: &MeshOptions) -> GarmentMesh {
         for i in 0..=n {
             let f = i as f64 / n as f64;
             let rank = if i == 0 || i == n { Rank::SeamEnd } else { Rank::Seam };
-            for (span, table, len) in [(&seam.a, ta, la), (&seam.b, tb, lb)] {
+            let mut middle = Vec2::default();
+            for (span, line, table, len) in [(&seam.a, line_a, ta, la), (&seam.b, line_b, tb, lb)] {
                 let start = table.arc(span.start);
-                let s = if span.forward { start + len * f } else { start - len * f };
-                let s = s.rem_euclid(table.total);
-                required[span.piece].push(Sample { s, rank, slots: vec![next_slot] });
+                let s = table.wrap(if span.forward { start + len * f } else { start - len * f });
+                if tuck {
+                    middle = middle + span.eval(&pattern.pieces, table.pos_at(s)) * 0.5;
+                }
+                let sample = Sample { s, rank, slots: vec![next_slot] };
+                match line {
+                    None => required[span.piece].push(sample),
+                    Some(li) => line_required[span.piece][li].push(sample),
+                }
                 next_slot += 1;
             }
             pairs.push((k, next_slot - 2, next_slot - 1));
+            midline.push(middle);
+        }
+        if tuck {
+            tucks[seam.a.piece].push(midline);
         }
     }
 
@@ -182,11 +230,24 @@ pub fn mesh_pattern(pattern: &Pattern, opts: &MeshOptions) -> GarmentMesh {
             let Some(table) = &arcs[pi] else {
                 return Err(if piece.closed { MeshError::Invalid } else { MeshError::Open });
             };
-            let samples = outline_samples(std::mem::take(&mut required[pi]), table.total, h);
-            let mesh = triangulate_piece(piece, table, &samples, h)?;
-            for (v, sample) in samples.iter().enumerate() {
+            let samples = outline_samples(std::mem::take(&mut required[pi]), table.total, h, true);
+            let lines: Vec<LineSamples> = (0..piece.internals.len())
+                .filter_map(|li| {
+                    let table = line_arcs[pi][li].as_ref()?;
+                    let line = &piece.internals[li];
+                    let samples = outline_samples(std::mem::take(&mut line_required[pi][li]), table.total, h, line.closed);
+                    let points = samples.iter().map(|s| line.eval_pos(table.pos_at(s.s))).collect();
+                    Some(LineSamples { line: li, samples, points })
+                })
+                .collect();
+            let (mesh, line_vertices) = triangulate_piece(piece, table, &samples, &lines, &tucks[pi], h)?;
+            let outline_vertices = (0..samples.len() as u32).map(Some);
+            let all = samples.iter().zip(outline_vertices).chain(
+                lines.iter().zip(&line_vertices).flat_map(|(l, vs)| l.samples.iter().zip(vs.iter().copied())),
+            );
+            for (sample, v) in all {
                 for &slot in &sample.slots {
-                    slot_vertex[slot] = Some(VertexRef { piece: pi, vertex: v as u32 });
+                    slot_vertex[slot] = v.map(|vertex| VertexRef { piece: pi, vertex });
                 }
             }
             Ok(mesh)
@@ -220,9 +281,20 @@ struct Sample {
     slots: Vec<usize>,
 }
 
+/// The mesh vertex at each sample of each line, `None` where left out.
+type LineVertices = Vec<Vec<Option<u32>>>;
+
+/// Samples along one internal line and where they are.
+struct LineSamples {
+    line: usize,
+    samples: Vec<Sample>,
+    points: Vec<Vec2>,
+}
+
 /// Merge required samples closer than the merge distance, then fill gaps
-/// at about `h` spacing. Returns the samples in outline order.
-fn outline_samples(mut req: Vec<Sample>, total: f64, h: f64) -> Vec<Sample> {
+/// at about `h` spacing. Returns the samples in order along the path, a
+/// loop if `closed`; an open path's ends must be among the required samples.
+fn outline_samples(mut req: Vec<Sample>, total: f64, h: f64, closed: bool) -> Vec<Sample> {
     let tol = (h * MERGE_FRACTION).min(total * 0.25);
     req.sort_by(|a, b| a.s.total_cmp(&b.s));
     let mut kept: Vec<Sample> = Vec::with_capacity(req.len());
@@ -234,7 +306,7 @@ fn outline_samples(mut req: Vec<Sample>, total: f64, h: f64) -> Vec<Sample> {
     }
     // The outline is a loop: the last sample may sit just before the first.
     let n = kept.len();
-    if n > 1 && kept[0].s + total - kept[n - 1].s < tol && mergeable(&kept[0], &kept[n - 1]) {
+    if closed && n > 1 && kept[0].s + total - kept[n - 1].s < tol && mergeable(&kept[0], &kept[n - 1]) {
         let last = kept.pop().unwrap();
         merge(&mut kept[0], last);
     }
@@ -245,16 +317,19 @@ fn outline_samples(mut req: Vec<Sample>, total: f64, h: f64) -> Vec<Sample> {
     let mut out = Vec::new();
     for i in 0..kept.len() {
         let s = kept[i].s;
+        out.push(kept[i].clone());
+        if !closed && i + 1 == kept.len() {
+            break;
+        }
         let next = if i + 1 < kept.len() { kept[i + 1].s } else { kept[0].s + total };
         let n = (((next - s) / h).round() as usize).max(1);
-        out.push(kept[i].clone());
         for k in 1..n {
             let fs = (s + (next - s) * k as f64 / n as f64).rem_euclid(total);
             out.push(Sample { s: fs, rank: Rank::Fill, slots: Vec::new() });
         }
     }
     // An outline needs at least a triangle's worth of vertices.
-    while out.len() < 3 {
+    while closed && out.len() < 3 {
         let (i, gap) = (0..out.len())
             .map(|i| {
                 let next = if i + 1 < out.len() { out[i + 1].s } else { out[0].s + total };
@@ -281,12 +356,17 @@ fn merge(into: &mut Sample, other: Sample) {
     into.slots.extend(other.slots);
 }
 
+/// Mesh `piece` with outline `samples`, its internal lines through
+/// `lines`, and edges along the polylines `tucks`. Also returns the vertex
+/// at each line sample, `None` for those left out.
 fn triangulate_piece(
     piece: &Piece,
     table: &ArcTable,
     samples: &[Sample],
+    lines: &[LineSamples],
+    tucks: &[Vec<Vec2>],
     h: f64,
-) -> Result<PieceMesh, MeshError> {
+) -> Result<(PieceMesh, LineVertices), MeshError> {
     let boundary: Vec<OutlinePos> = samples.iter().map(|s| table.pos_at(s.s)).collect();
     let outline: Vec<Vec2> = boundary.iter().map(|&p| piece.eval_pos(p)).collect();
     let nb = outline.len();
@@ -318,11 +398,9 @@ fn triangulate_piece(
         .map(|&p| if usable(p) { cdt.insert(Point2::new(p.x, p.y)).ok() } else { None })
         .collect();
     let mut chains: Vec<(usize, Vec<FixedVertexHandle>)> = Vec::new();
-    for (li, line) in piece.internals.iter().enumerate() {
-        if line.points.len() < 2 {
-            continue;
-        }
-        let pts = line_samples(line, h);
+    let mut line_handles: Vec<Vec<Option<FixedVertexHandle>>> = Vec::new();
+    for ls in lines {
+        let (li, line, pts) = (ls.line, &piece.internals[ls.line], &ls.points);
         let last = pts.len() - 1;
         let at: Vec<Option<FixedVertexHandle>> = pts
             .iter()
@@ -363,6 +441,20 @@ fn triangulate_piece(
         }
         if chain.len() >= 2 {
             chains.push((li, chain));
+        }
+        line_handles.push(at);
+    }
+
+    for tuck in tucks {
+        let at: Vec<Option<FixedVertexHandle>> =
+            tuck.iter().map(|&p| if usable(p) { cdt.insert(Point2::new(p.x, p.y)).ok() } else { None }).collect();
+        for w in at.windows(2) {
+            if let [Some(a), Some(b)] = *w
+                && a != b
+                && !crosses_outline(&outline, &handles, &cdt, a, b)
+            {
+                cdt.add_constraint_and_split(a, b, |p| p);
+            }
         }
     }
 
@@ -413,7 +505,7 @@ fn triangulate_piece(
         triangles.push(if tri_area(pts) < 0.0 { [tri[0], tri[2], tri[1]] } else { tri });
     }
 
-    let lines = chains
+    let mesh_lines = chains
         .into_iter()
         .filter_map(|(li, chain)| {
             let walked = walk_constraints(&cdt, &chain)?;
@@ -422,38 +514,13 @@ fn triangulate_piece(
         })
         .collect();
     let drill_holes = hole_handles.iter().map(|h| h.and_then(|h| index.get(&h).copied())).collect();
-    Ok(PieceMesh { vertices, triangles, boundary, lines, drill_holes })
+    let line_vertices = line_handles.iter().map(|hs| hs.iter().map(|h| h.and_then(|h| index.get(&h).copied())).collect()).collect();
+    Ok((PieceMesh { vertices, triangles, boundary, lines: mesh_lines, drill_holes }, line_vertices))
 }
 
 /// Line samples closer to the outline than this fraction of the edge
 /// length are left out, so no sliver triangles form between the two.
 const NEAR_OUTLINE: f64 = 0.05;
-
-/// Points along `line` about `h` apart, keeping its points. A closed line's
-/// samples don't repeat the first at the end.
-fn line_samples(line: &InternalLine, h: f64) -> Vec<Vec2> {
-    let mut out = vec![line.points[0].pos];
-    for seg in 0..line.segment_count() {
-        let fine = line.flatten_segment(seg);
-        let mut cum = vec![0.0];
-        for w in fine.windows(2) {
-            cum.push(cum.last().unwrap() + (w[1] - w[0]).length());
-        }
-        let len = *cum.last().unwrap();
-        let n = ((len / h).round() as usize).max(1);
-        for k in 1..n {
-            let target = len * k as f64 / n as f64;
-            let i = cum.partition_point(|&c| c < target).clamp(1, fine.len() - 1);
-            let f = if cum[i] > cum[i - 1] { (target - cum[i - 1]) / (cum[i] - cum[i - 1]) } else { 0.0 };
-            out.push(fine[i - 1] + (fine[i] - fine[i - 1]) * f);
-        }
-        out.push(*fine.last().unwrap());
-    }
-    if line.closed {
-        out.pop();
-    }
-    out
-}
 
 /// Whether the straight edge `a`–`b` would cross or touch the outline
 /// anywhere but at its own end vertices.
@@ -575,17 +642,19 @@ fn polygon_area(poly: &[Vec2]) -> f64 {
         * 0.5
 }
 
-/// Arc length along a closed outline as a function of outline parameter
-/// (`seg + t`), sampled as finely as seam lengths are measured.
+/// Arc length along an outline or internal line as a function of its
+/// parameter (`seg + t`), sampled as finely as seam lengths are measured.
 struct ArcTable {
     /// `(param, arc length)` at each sample, ending at `(segments, total)`.
     samples: Vec<(f64, f64)>,
     total: f64,
     segments: usize,
+    /// A loop, where arc lengths wrap around.
+    closed: bool,
 }
 
 impl ArcTable {
-    fn new(piece: &Piece) -> Option<Self> {
+    fn new(piece: &dyn Polycurve) -> Option<Self> {
         let n = piece.segment_count();
         if n == 0 {
             return None;
@@ -603,7 +672,13 @@ impl ArcTable {
             }
         }
         samples.push((n as f64, s));
-        (s > 0.0).then_some(Self { samples, total: s, segments: n })
+        (s > 0.0).then_some(Self { samples, total: s, segments: n, closed: piece.closed() })
+    }
+
+    /// Arc length `s` brought onto the path: around a loop, or clamped to
+    /// an open path's ends.
+    fn wrap(&self, s: f64) -> f64 {
+        if self.closed { s.rem_euclid(self.total) } else { s.clamp(0.0, self.total) }
     }
 
     fn arc(&self, pos: OutlinePos) -> f64 {
@@ -611,11 +686,12 @@ impl ArcTable {
         let i = self.samples.partition_point(|&(p, _)| p <= param).clamp(1, self.samples.len() - 1);
         let ((p0, s0), (p1, s1)) = (self.samples[i - 1], self.samples[i]);
         let s = s0 + (s1 - s0) * ((param - p0) / (p1 - p0)).clamp(0.0, 1.0);
-        s.rem_euclid(self.total)
+        // An open path's end is at its full length, not back at 0.
+        if self.closed { s.rem_euclid(self.total) } else { s.clamp(0.0, self.total) }
     }
 
     fn pos_at(&self, s: f64) -> OutlinePos {
-        let s = s.rem_euclid(self.total);
+        let s = self.wrap(s);
         let i = self.samples.partition_point(|&(_, a)| a <= s).clamp(1, self.samples.len() - 1);
         let ((p0, s0), (p1, s1)) = (self.samples[i - 1], self.samples[i]);
         let param = if s1 > s0 { p0 + (p1 - p0) * (s - s0) / (s1 - s0) } else { p0 };
@@ -626,14 +702,15 @@ impl ArcTable {
     /// Length of `span`, walking its direction around the loop.
     fn span_length(&self, span: &EdgeSpan) -> f64 {
         let (a, b) = (self.arc(span.start), self.arc(span.end));
-        if span.forward { (b - a).rem_euclid(self.total) } else { (a - b).rem_euclid(self.total) }
+        let d = if span.forward { b - a } else { a - b };
+        if self.closed { d.rem_euclid(self.total) } else { d.max(0.0) }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Point;
+    use crate::model::{InternalLine, Point};
     use crate::sewing::Seam;
 
     fn rect(name: &str, x: f64, w: f64, h: f64) -> Piece {
@@ -647,7 +724,7 @@ mod tests {
 
     fn span(piece: usize, seg: usize, forward: bool) -> EdgeSpan {
         let (start, end) = (OutlinePos::new(seg, 0.0), OutlinePos::new(seg, 1.0));
-        let s = EdgeSpan { piece, start, end, forward: true };
+        let s = EdgeSpan { line: None, piece, start, end, forward: true };
         if forward { s } else { s.reversed() }
     }
 
@@ -910,6 +987,55 @@ mod tests {
         assert_eq!(m.drill_holes.len(), 2);
         assert_eq!(m.vertices[m.drill_holes[0].unwrap() as usize], Vec2::new(50.0, 150.0));
         assert_eq!(m.drill_holes[1], None);
+    }
+
+    #[test]
+    fn seams_sew_to_internal_lines() {
+        // A pocket's top edge (edge 2, 100 long, right to left) sewn to a
+        // placement line across the front, and a dart's legs to each other.
+        let mut front = rect("front", 0.0, 300.0, 300.0);
+        with_line(&mut front, &[(100.0, 200.0), (200.0, 200.0)], false, LineKind::Stitch);
+        with_line(&mut front, &[(130.0, 0.0), (150.0, 120.0)], false, LineKind::Stitch);
+        with_line(&mut front, &[(170.0, 0.0), (150.0, 120.0)], false, LineKind::Stitch);
+        front.assign_line_ids();
+        let ids: Vec<u32> = front.internals.iter().map(|l| l.id).collect();
+        let pocket = rect("pocket", 400.0, 100.0, 120.0);
+        let on_line = |id, start: f64, end: f64| EdgeSpan {
+            piece: 0,
+            line: Some(id),
+            start: OutlinePos::new(0, start),
+            end: OutlinePos::new(0, end),
+            forward: end >= start,
+        };
+        let seams = vec![
+            Seam { a: span(1, 2, true), b: on_line(ids[0], 1.0, 0.0) },
+            Seam { a: on_line(ids[1], 0.0, 1.0), b: on_line(ids[2], 0.0, 1.0) },
+        ];
+        let pat = Pattern { pieces: vec![front, pocket], seams, ..Default::default() };
+        let gm = mesh_pattern(&pat, &opts(10.0));
+        let m = gm.pieces[0].as_ref().unwrap();
+        assert_valid(m, 90_000.0);
+        let along = |seam: usize| gm.stitches.iter().filter(move |s| s.seam == seam);
+        // Pocket edge from (500, 120) to (400, 120) meets the line from
+        // (200, 200) to (100, 200), point for point.
+        let n = along(0).count();
+        assert_eq!(n, 11);
+        let mp = gm.pieces[1].as_ref().unwrap();
+        for (i, st) in along(0).enumerate() {
+            let f = i as f64 / (n - 1) as f64;
+            let on_front = m.vertices[st.b.vertex as usize];
+            assert!((on_front - Vec2::new(200.0 - 100.0 * f, 200.0)).length() < 1e-6, "{on_front:?}");
+            assert!((mp.vertices[st.a.vertex as usize] - Vec2::new(500.0 - 100.0 * f, 120.0)).length() < 1e-6);
+        }
+        // The stitched vertices are on the line's chain of edges.
+        let chain = &m.lines.iter().find(|l| l.line == 0).unwrap().vertices;
+        assert!(along(0).all(|st| chain.contains(&st.b.vertex)));
+        // The dart legs: from the outline to the shared tip.
+        let legs: Vec<_> = along(1).collect();
+        assert!(legs.len() > 5);
+        assert!((legs[0].a.vertex as usize) < m.boundary.len() && (legs[0].b.vertex as usize) < m.boundary.len());
+        let tip = legs.last().unwrap();
+        assert_eq!(tip.a.vertex, tip.b.vertex);
     }
 
     #[test]

@@ -662,8 +662,10 @@ impl Cloth {
     /// stitches onto their partners (half way where the partner moves too),
     /// then is pushed back out of any collider it entered. Pieces whose
     /// stitches are all closed hold still, so one piece arranged anew comes
-    /// to an already sewn garment rather than dragging it along. Returns
-    /// whether every piece has all but stopped.
+    /// to an already sewn garment rather than dragging it along. Stitches
+    /// within one piece, such as a dart's, close by bending it instead, so
+    /// they don't count here. Returns whether every piece has all but
+    /// stopped.
     fn align_step(&mut self, dt: f64, colliders: &[Collider]) -> bool {
         let mut piece_of = vec![u32::MAX; self.x.len()];
         for (pi, r) in self.pieces.iter().enumerate() {
@@ -672,8 +674,9 @@ impl Cloth {
             }
         }
         let mut moving = vec![false; self.pieces.len()];
+        let across = |i: usize, j: u32| piece_of[i] != piece_of[j as usize];
         for (i, inc) in self.incident.iter().enumerate() {
-            if inc.stitched.iter().any(|&(j, _)| (self.x[i] - self.x[j as usize]).length() > CLOSED_GAP) {
+            if inc.stitched.iter().any(|&(j, _)| across(i, j) && (self.x[i] - self.x[j as usize]).length() > CLOSED_GAP) {
                 moving[piece_of[i] as usize] = true;
             }
         }
@@ -697,7 +700,7 @@ impl Cloth {
             // Where each stitched vertex should go.
             let mut pulls = Vec::new();
             for i in r.clone() {
-                for &(j, _) in &self.incident[i as usize].stitched {
+                for &(j, _) in self.incident[i as usize].stitched.iter().filter(|&&(j, _)| across(i as usize, j)) {
                     let share = if moving[piece_of[j as usize] as usize] { 0.5 } else { 1.0 };
                     pulls.push((self.x[i as usize], (self.x[j as usize] - self.x[i as usize]) * share));
                 }
@@ -1573,14 +1576,53 @@ mod tests {
     }
 
     #[test]
+    fn darts_sew_shut_into_a_bulge() {
+        // A dart 40 mm wide at the hem, 120 mm long, its legs sewn together.
+        let mut p = rect(0.0, 0.0, 300.0, 300.0);
+        for x in [130.0, 170.0] {
+            let points = [(x, 0.0), (150.0, 120.0)].map(|(x, y)| Point::turn(Vec2::new(x, y))).to_vec();
+            p.internals.push(InternalLine { points, kind: LineKind::Stitch, ..Default::default() });
+        }
+        p.assign_line_ids();
+        let leg = |li: usize| EdgeSpan {
+            piece: 0,
+            line: Some(p.internals[li].id),
+            start: OutlinePos::new(0, 0.0),
+            end: OutlinePos::new(0, 1.0),
+            forward: true,
+        };
+        let seams = vec![Seam { a: leg(0), b: leg(1) }];
+        let pat = Pattern { pieces: vec![p], seams, ..Default::default() };
+        let gm = mesh_pattern(&pat, &MeshOptions { edge_length: 10.0 });
+        assert!(gm.stitches.len() > 10);
+        let params = SimParams { gravity: DVec3::ZERO, ..SimParams::default() };
+        let mut c = Cloth::new(&gm, &[PieceSetup::default()], params);
+        ripple(&mut c);
+        c.close_seams();
+        for _ in 0..240 {
+            c.step(&[]);
+        }
+        assert_finite(&c);
+        let gap = gm
+            .stitches
+            .iter()
+            .map(|s| (c.positions()[s.a.vertex as usize] - c.positions()[s.b.vertex as usize]).length())
+            .fold(0.0f64, f64::max);
+        assert!(gap < 0.003, "dart gap {gap}");
+        // The fabric the dart takes in makes it bulge out of the plane.
+        let (lo, hi) = c.positions().iter().fold((f64::MAX, f64::MIN), |(lo, hi), p| (lo.min(p.z), hi.max(p.z)));
+        assert!(hi - lo > 0.005, "flat: {lo} to {hi}");
+    }
+
+    #[test]
     fn seams_pull_pieces_together() {
         // Two panels 60 mm apart, right edge of one sewn to the left edge
         // of the other, resting on the ground so only the seam moves them.
         let pat = Pattern {
             pieces: vec![rect(0.0, 0.0, 200.0, 200.0), rect(260.0, 0.0, 200.0, 200.0)],
             seams: vec![Seam {
-                a: EdgeSpan { piece: 0, start: OutlinePos::new(1, 0.0), end: OutlinePos::new(1, 1.0), forward: true },
-                b: EdgeSpan { piece: 1, start: OutlinePos::new(3, 1.0), end: OutlinePos::new(3, 0.0), forward: false },
+                a: EdgeSpan { line: None, piece: 0, start: OutlinePos::new(1, 0.0), end: OutlinePos::new(1, 1.0), forward: true },
+                b: EdgeSpan { line: None, piece: 1, start: OutlinePos::new(3, 1.0), end: OutlinePos::new(3, 0.0), forward: false },
             }],
             ..Default::default()
         };
@@ -1706,8 +1748,8 @@ mod tests {
         let pat = Pattern {
             pieces: vec![rect(0.0, 0.0, 200.0, 200.0), rect(500.0, 0.0, 200.0, 200.0)],
             seams: vec![Seam {
-                a: EdgeSpan { piece: 0, start: OutlinePos::new(1, 0.0), end: OutlinePos::new(1, 1.0), forward: true },
-                b: EdgeSpan { piece: 1, start: OutlinePos::new(3, 1.0), end: OutlinePos::new(3, 0.0), forward: false },
+                a: EdgeSpan { line: None, piece: 0, start: OutlinePos::new(1, 0.0), end: OutlinePos::new(1, 1.0), forward: true },
+                b: EdgeSpan { line: None, piece: 1, start: OutlinePos::new(3, 1.0), end: OutlinePos::new(3, 0.0), forward: false },
             }],
             ..Default::default()
         };
@@ -1760,8 +1802,8 @@ mod tests {
         let pat = Pattern {
             pieces: vec![rect(0.0, 0.0, 200.0, 200.0), rect(500.0, 0.0, 200.0, 200.0)],
             seams: vec![Seam {
-                a: EdgeSpan { piece: 0, start: OutlinePos::new(1, 0.0), end: OutlinePos::new(1, 1.0), forward: true },
-                b: EdgeSpan { piece: 1, start: OutlinePos::new(3, 1.0), end: OutlinePos::new(3, 0.0), forward: false },
+                a: EdgeSpan { line: None, piece: 0, start: OutlinePos::new(1, 0.0), end: OutlinePos::new(1, 1.0), forward: true },
+                b: EdgeSpan { line: None, piece: 1, start: OutlinePos::new(3, 1.0), end: OutlinePos::new(3, 0.0), forward: false },
             }],
             ..Default::default()
         };
@@ -1813,8 +1855,8 @@ mod tests {
         let pat = Pattern {
             pieces: vec![rect(0.0, 0.0, 200.0, 200.0), rect(500.0, 0.0, 200.0, 200.0)],
             seams: vec![Seam {
-                a: EdgeSpan { piece: 0, start: OutlinePos::new(1, 0.0), end: OutlinePos::new(1, 1.0), forward: true },
-                b: EdgeSpan { piece: 1, start: OutlinePos::new(3, 1.0), end: OutlinePos::new(3, 0.0), forward: false },
+                a: EdgeSpan { line: None, piece: 0, start: OutlinePos::new(1, 0.0), end: OutlinePos::new(1, 1.0), forward: true },
+                b: EdgeSpan { line: None, piece: 1, start: OutlinePos::new(3, 1.0), end: OutlinePos::new(3, 0.0), forward: false },
             }],
             ..Default::default()
         };
@@ -1834,8 +1876,8 @@ mod tests {
         let pat = Pattern {
             pieces: vec![rect(0.0, 0.0, 200.0, 200.0), rect(200.0, 0.0, 200.0, 200.0)],
             seams: vec![Seam {
-                a: EdgeSpan { piece: 0, start: OutlinePos::new(1, 0.0), end: OutlinePos::new(1, 1.0), forward: true },
-                b: EdgeSpan { piece: 1, start: OutlinePos::new(3, 1.0), end: OutlinePos::new(3, 0.0), forward: false },
+                a: EdgeSpan { line: None, piece: 0, start: OutlinePos::new(1, 0.0), end: OutlinePos::new(1, 1.0), forward: true },
+                b: EdgeSpan { line: None, piece: 1, start: OutlinePos::new(3, 1.0), end: OutlinePos::new(3, 0.0), forward: false },
             }],
             ..Default::default()
         };

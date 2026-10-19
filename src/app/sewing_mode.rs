@@ -136,7 +136,7 @@ impl App {
     pub(super) fn seams_on_segment(&self, pi: usize, seg: usize) -> Vec<usize> {
         let n = self.pattern.pieces[pi].segment_count();
         (self.pattern.seams.iter().enumerate())
-            .filter(|(_, seam)| seam.spans().iter().any(|s| s.piece == pi && s.covers_segment(n, seg)))
+            .filter(|(_, seam)| seam.spans().iter().any(|s| s.on_outline_of(pi) && s.covers_segment(n, seg)))
             .map(|(i, _)| i)
             .collect()
     }
@@ -178,6 +178,7 @@ mod tests {
         };
         let seg = |piece: usize, seg: usize| EdgeSpan {
             piece,
+            line: None,
             start: OutlinePos::new(seg, 0.0),
             end: OutlinePos::new(seg, 1.0),
             forward: true,
