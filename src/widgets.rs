@@ -58,6 +58,7 @@ pub enum ToolIcon {
     Select,
     Draw,
     Line,
+    Dart,
     AddPoint,
     Curve,
     SelectSeam,
@@ -106,6 +107,11 @@ fn paint_tool_icon(painter: &egui::Painter, c: Pos2, icon: ToolIcon, ink: Color3
             let piece = [(2.0, 3.0), (16.0, 3.0), (16.0, 15.0), (2.0, 15.0)];
             painter.add(Shape::closed_line(piece.iter().map(|&(x, y)| p(x, y)).collect(), stroke));
             painter.extend(Shape::dashed_line(&[p(5.0, 12.0), p(13.0, 6.0)], stroke, 2.5, 2.0));
+        }
+        ToolIcon::Dart => {
+            // An edge with a dart's legs meeting at a point inside.
+            painter.line_segment([p(1.0, 3.0), p(17.0, 3.0)], stroke);
+            painter.extend(Shape::dashed_line(&[p(6.0, 3.0), p(9.0, 15.0), p(12.0, 3.0)], stroke, 2.5, 2.0));
         }
         ToolIcon::AddPoint => {
             painter.add(egui::epaint::QuadraticBezierShape::from_points_stroke(

@@ -30,6 +30,12 @@ pub struct Settings {
     pub seam_tolerance: f64,
     /// Segment length edits move the segment's start point instead of its end.
     pub length_moves_start: bool,
+    /// Intake (mm) of darts made with the dart tool.
+    pub dart_width: f64,
+    /// How much (mm) the line card lengthens, shortens or spreads a piece by.
+    pub reshape_amount: f64,
+    /// Cutting a piece along a line sews the cut edges back together.
+    pub sew_cuts: bool,
     /// Serve the MCP server so AI agents can edit the open pattern.
     pub mcp_enabled: bool,
     /// Local port for the MCP server (`http://127.0.0.1:<port>/mcp`).
@@ -52,6 +58,9 @@ impl Default for Settings {
             snap_match: true,
             seam_tolerance: 1.0,
             length_moves_start: false,
+            dart_width: 20.0,
+            reshape_amount: 20.0,
+            sew_cuts: true,
             mcp_enabled: true,
             mcp_port: DEFAULT_MCP_PORT,
         }

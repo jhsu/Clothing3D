@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 mod drape_view;
 mod inspector;
+mod pattern_tools;
 mod sew_many;
 mod sewing_mode;
 
@@ -42,6 +43,7 @@ enum Tool {
     Select,
     Draw,
     Line,
+    Dart,
     AddPoint,
     Curve,
     SelectSeam,
@@ -62,6 +64,7 @@ impl Tool {
             Tool::Select => "Select (V)",
             Tool::Draw => "Draw piece (P)",
             Tool::Line => "Internal line (I)",
+            Tool::Dart => "Dart (T)",
             Tool::AddPoint => "Add point (A)",
             Tool::Curve => "Edit curve (E)",
             Tool::SelectSeam => "Select seam (V)",
@@ -75,6 +78,7 @@ impl Tool {
             Tool::Select => ToolIcon::Select,
             Tool::Draw => ToolIcon::Draw,
             Tool::Line => ToolIcon::Line,
+            Tool::Dart => ToolIcon::Dart,
             Tool::AddPoint => ToolIcon::AddPoint,
             Tool::Curve => ToolIcon::Curve,
             Tool::SelectSeam => ToolIcon::SelectSeam,
@@ -89,6 +93,7 @@ impl Tool {
             Tool::Select => "V",
             Tool::Draw => "P",
             Tool::Line => "I",
+            Tool::Dart => "T",
             Tool::AddPoint => "A",
             Tool::Curve => "E",
             Tool::SelectSeam => "V",
@@ -118,6 +123,11 @@ impl Tool {
                  folds, lengthen/shorten lines. Click to add points (they snap to the outline), or type \
                  a length + Enter. Enter or Esc ends the line; clicking its first point closes it. \
                  Double-click to place a drill hole"
+            }
+            Tool::Dart => {
+                "Click the outline where the dart opens, then click its tip. The legs are drawn as \
+                 stitch lines and sewn together, so the dart closes in the drape. Type a length + \
+                 Enter to set the dart's width"
             }
             Tool::AddPoint => "Click on an outline to insert a point",
             Tool::Curve => {
@@ -190,6 +200,7 @@ const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::Tool(Tool::Select), "Select tool", "V"),
     (Command::Tool(Tool::Draw), "Draw piece tool", "P"),
     (Command::Tool(Tool::Line), "Internal line tool", "I"),
+    (Command::Tool(Tool::Dart), "Dart tool", "T"),
     (Command::Tool(Tool::AddPoint), "Add point tool", "A"),
     (Command::Tool(Tool::Curve), "Edit curve tool", "E"),
     (Command::Tool(Tool::SelectSeam), "Select seam tool", "V"),
@@ -412,6 +423,10 @@ pub struct App {
     rotate_angle: f64,
     sew: SewState,
     sew_many: SewMany,
+    /// Where the dart being placed opens: `(piece, outline position)`.
+    dart: Option<(usize, OutlinePos)>,
+    /// Which end of a line slash and spread turns about (0 start, 1 end).
+    spread_pivot: usize,
     /// Tool last used in each mode, to return to on switching.
     pattern_tool: Tool,
     sewing_tool: Tool,
@@ -471,6 +486,8 @@ impl Default for App {
             rotate_angle: 15.0,
             sew: SewState::Idle,
             sew_many: SewMany::default(),
+            dart: None,
+            spread_pivot: 0,
             pattern_tool: Tool::Select,
             sewing_tool: Tool::SelectSeam,
             drawing: None,
@@ -709,6 +726,7 @@ impl App {
         }
         self.sew = SewState::Idle;
         self.sew_many = SewMany::default();
+        self.dart = None;
         self.dragging = None;
     }
 
@@ -999,6 +1017,7 @@ impl App {
     fn length_input_active(&self) -> bool {
         match self.tool {
             Tool::Draw | Tool::Line => self.drawing.is_some(),
+            Tool::Dart => self.dart.is_some(),
             Tool::Select => self.single_segment().is_some(),
             _ => false,
         }
@@ -1022,6 +1041,11 @@ impl App {
         };
         self.length_input.clear();
         if len <= 0.0 {
+            return;
+        }
+        if self.tool == Tool::Dart {
+            self.settings.dart_width = len;
+            self.status = format!("Darts are now {} wide", self.settings.lengths().format(len));
             return;
         }
         if self.tool == Tool::Select {
@@ -1469,6 +1493,7 @@ impl App {
             Tool::Select | Tool::Curve => self.select_tool(vi, response, proj),
             Tool::Draw => self.draw_tool(response, proj),
             Tool::Line => self.line_tool(response, proj),
+            Tool::Dart => self.dart_tool(response, proj),
             Tool::AddPoint => self.add_point_tool(response, proj),
             Tool::SelectSeam => self.select_seam_tool(vi, response, proj),
             Tool::Sew => self.sew_tool(response, proj),
@@ -2038,6 +2063,7 @@ impl App {
         if self.settings.show_lengths {
             self.paint_segment_lengths(&painter, proj);
         }
+        self.paint_spread_pivot(&painter, proj);
         self.paint_sewing_preview(&painter, proj, hover);
         self.paint_sew_many(&painter, proj, hover);
         if let Some(Drag::Marquee { viewport, start, end, .. }) = self.dragging
@@ -2051,6 +2077,7 @@ impl App {
         let Some(hover) = hover else { return };
         match self.tool {
             Tool::SelectSeam | Tool::Sew | Tool::SewMany => {}
+            Tool::Dart => self.paint_dart_preview(&painter, proj, hover),
             Tool::Draw | Tool::Line => {
                 let mut w =
                     if self.tool == Tool::Line { self.snap_line(proj, hover, None) } else { self.snap(proj, hover, None) };
@@ -2421,6 +2448,8 @@ impl App {
                     Some(Tool::Draw)
                 } else if i.key_pressed(Key::I) {
                     Some(Tool::Line)
+                } else if i.key_pressed(Key::T) {
+                    Some(Tool::Dart)
                 } else if i.key_pressed(Key::A) {
                     Some(Tool::AddPoint)
                 } else if i.key_pressed(Key::E) {
@@ -2490,6 +2519,8 @@ impl App {
                 self.sew = SewState::Idle;
             } else if !self.sew_many.is_empty() {
                 self.sew_many = SewMany::default();
+            } else if self.dart.is_some() {
+                self.dart = None;
             } else if self.drawing.is_some() {
                 self.finish_drawing(false);
             } else {
@@ -2967,7 +2998,11 @@ impl App {
     /// What clicks and keys do right now, for the hint bar: `(keys, action)`.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         if self.length_input_active() && !self.length_input.is_empty() {
-            let enter = if matches!(self.tool, Tool::Draw | Tool::Line) { "Place point" } else { "Set length" };
+            let enter = match self.tool {
+                Tool::Draw | Tool::Line => "Place point",
+                Tool::Dart => "Set dart width",
+                _ => "Set length",
+            };
             return vec![("Enter", enter), ("Backspace", "Delete digit"), ("Esc", "Cancel")];
         }
         if self.viewports[self.active_viewport].is_drape() {
@@ -3031,6 +3066,8 @@ impl App {
                 ("Enter", "End line"),
             ],
             Tool::Line => vec![("Click on a piece", "Start line"), ("Double-click", "Drill hole")],
+            Tool::Dart if self.dart.is_some() => vec![("Click", "Place tip"), ("0–9", "Type width"), ("Esc", "Cancel")],
+            Tool::Dart => vec![("Click outline", "Where the dart opens")],
             Tool::AddPoint => vec![("Click outline", "Insert point")],
             Tool::Curve => vec![
                 ("Drag edge", "Bend"),

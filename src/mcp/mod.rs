@@ -476,6 +476,46 @@ impl Tools {
         self.edit("remove drill hole", vec![Edit::RemoveDrillHole(p)]).await
     }
 
+    /// Add a dart: two stitch-line legs from the outline, `width` apart along
+    /// it either side of `at`, meeting at `tip`, sewn to each other so the
+    /// dart closes in the drape. Returns the new seam; a note names the legs'
+    /// line indices.
+    #[tool]
+    async fn add_dart(&self, Parameters(p): Parameters<edit::AddDart>) -> Result<CallToolResult, ErrorData> {
+        self.edit("add dart", vec![Edit::AddDart(p)]).await
+    }
+
+    /// Cut a closed piece in two along an internal line running from the
+    /// outline to the outline. The piece keeps the side running along the
+    /// outline from the line's first point to its last; the other side
+    /// becomes a new piece (returned). Lines, holes and seams go with their
+    /// side, seams over the cut are split there, and `sew` sews the cut
+    /// edges back together. Symmetry links on the piece are dropped.
+    #[tool]
+    async fn cut_piece(&self, Parameters(p): Parameters<edit::CutPiece>) -> Result<CallToolResult, ErrorData> {
+        self.edit("cut piece", vec![Edit::CutPiece(p)]).await
+    }
+
+    /// Lengthen (or, with a negative amount, shorten) a piece across an
+    /// internal line running from the outline to the outline, usually a
+    /// lengthen/shorten line: the smaller side moves square away from the
+    /// line and straight segments bridge the gap. Shortening overlaps the
+    /// sides, leaving the outline to true. Symmetry links are dropped.
+    #[tool]
+    async fn lengthen_piece(&self, Parameters(p): Parameters<edit::LengthenPiece>) -> Result<CallToolResult, ErrorData> {
+        self.edit("lengthen piece", vec![Edit::LengthenPiece(p)]).await
+    }
+
+    /// Slash a piece along an internal line running from the outline to the
+    /// outline and spread the smaller side open by `amount` at one end,
+    /// turning it about the other end (`hinge`), e.g. to add flare. Straight
+    /// segments bridge the opening; a negative amount overlaps the sides.
+    /// Symmetry links are dropped.
+    #[tool]
+    async fn slash_spread(&self, Parameters(p): Parameters<edit::SlashSpread>) -> Result<CallToolResult, ErrorData> {
+        self.edit("slash and spread", vec![Edit::SlashSpread(p)]).await
+    }
+
     /// Apply several edits as one undo step; if any fails, none apply.
     /// Indices in later edits see the effect of earlier ones.
     #[tool]

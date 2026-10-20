@@ -507,6 +507,47 @@ pub struct LineOnly {
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct AddDart {
+    pub piece: PieceRef,
+    /// Where the dart's middle is on the outline.
+    pub at: OutlineSpec,
+    /// The dart's point, inside the piece.
+    pub tip: Xy,
+    /// Intake: how far apart the legs start, along the outline.
+    pub width: Length,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct CutPiece {
+    pub piece: PieceRef,
+    /// Index of an open internal line running from the outline to the outline.
+    pub line: usize,
+    /// Sew the two cut edges back together (default false).
+    #[serde(default)]
+    pub sew: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct LengthenPiece {
+    pub piece: PieceRef,
+    /// Index of an open internal line running from the outline to the outline.
+    pub line: usize,
+    /// How much longer to make the piece across the line; negative shortens.
+    pub amount: Length,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct SlashSpread {
+    pub piece: PieceRef,
+    /// Index of an open internal line running from the outline to the outline.
+    pub line: usize,
+    /// The line end that stays joined: 0 for its first point, 1 for its last.
+    pub hinge: usize,
+    /// How far the sides open at the other end; negative overlaps them.
+    pub amount: Length,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
 pub struct AddDrillHole {
     pub piece: PieceRef,
     pub at: Xy,
@@ -550,6 +591,10 @@ pub enum Edit {
     RemoveInternalLine(LineOnly),
     AddDrillHole(AddDrillHole),
     RemoveDrillHole(DrillHoleOnly),
+    AddDart(AddDart),
+    CutPiece(CutPiece),
+    LengthenPiece(LengthenPiece),
+    SlashSpread(SlashSpread),
 }
 
 /// What an edit did, for the reply.
@@ -1035,6 +1080,36 @@ impl Edit {
                 piece.drill_holes.remove(e.hole);
                 Ok(Outcome::piece(i))
             }
+            Edit::AddDart(e) => {
+                let i = e.piece.resolve(pattern)?;
+                let piece = &pattern.pieces[i];
+                let at = path_pos(piece, &format!("{:?}", piece.name), &e.at)?;
+                let legs = pattern.add_dart(i, at, e.tip.mm(u)?, e.width.mm(u)?)?;
+                let mut out = Outcome { created: Some(("seam", pattern.seams.len() - 1)), ..Outcome::piece(i) };
+                out.notes.push(format!("legs are internal lines {} and {}", legs[0], legs[1]));
+                Ok(out)
+            }
+            Edit::CutPiece(e) => {
+                let i = e.piece.resolve(pattern)?;
+                check_line(&pattern.pieces[i], e.line)?;
+                let new = pattern.cut_along_line(i, e.line, e.sew)?;
+                Ok(Outcome { touched: vec![i, new], created: Some(("piece", new)), notes: Vec::new() })
+            }
+            Edit::LengthenPiece(e) => {
+                let i = e.piece.resolve(pattern)?;
+                check_line(&pattern.pieces[i], e.line)?;
+                pattern.lengthen(i, e.line, e.amount.mm(u)?)?;
+                Ok(Outcome::piece(i))
+            }
+            Edit::SlashSpread(e) => {
+                let i = e.piece.resolve(pattern)?;
+                check_line(&pattern.pieces[i], e.line)?;
+                if e.hinge > 1 {
+                    return Err(format!("hinge must be 0 or 1, got {}", e.hinge));
+                }
+                pattern.slash_spread(i, e.line, e.hinge, e.amount.mm(u)?)?;
+                Ok(Outcome::piece(i))
+            }
             Edit::FlipSeam(e) => {
                 check_seam(pattern, e.seam)?;
                 let seam = &mut pattern.seams[e.seam];
@@ -1166,6 +1241,38 @@ mod tests {
         for bad in [
             serde_json::json!({"op": "add_seam", "a": {"piece": 1, "segment": 0}, "b": {"piece": 0, "line": 3, "segment": 0}}),
             serde_json::json!({"op": "add_seam", "a": {"piece": 1, "segment": 0}, "b": {"piece": 0, "line": 0, "segment": 1}}),
+        ] {
+            assert!(json::<Edit>(bad).apply(&mut p, &e).is_err());
+        }
+    }
+
+    #[test]
+    fn darts_cuts_and_spreads() {
+        let mut p = square_pattern();
+        let e = env(Units::Millimeters);
+        let edits: Vec<Edit> = json(serde_json::json!([
+            {"op": "add_internal_line", "piece": "sq", "kind": "lengthen_shorten",
+             "points": [{"x": 0, "y": 30}, {"x": 100, "y": 30}]},
+            {"op": "lengthen_piece", "piece": "sq", "line": 0, "amount": "2cm"},
+            {"op": "add_dart", "piece": "sq", "at": {"segment": 2, "t": 0.5}, "tip": {"x": 50, "y": 60}, "width": 16},
+        ]));
+        let out = apply_all(&edits, &mut p, &e).unwrap();
+        assert_eq!(out.created, Some(("seam", 0)));
+        let (lo, hi) = p.pieces[0].bounds().unwrap();
+        assert!((hi.y - lo.y - 120.0).abs() < 1e-9, "{lo:?} {hi:?}");
+        assert_eq!(p.pieces[0].internals.len(), 3);
+        let cut: Vec<Edit> = json(serde_json::json!([
+            {"op": "cut_piece", "piece": "sq", "line": 0, "sew": true},
+        ]));
+        let out = apply_all(&cut, &mut p, &e).unwrap();
+        assert_eq!((out.created, p.pieces.len(), p.seams.len()), (Some(("piece", 1)), 2, 2));
+        // The dart went with the top, now the new piece.
+        assert_eq!(p.pieces[1].internals.len(), 2);
+        assert!(p.seams[0].a.piece == 1 && p.seams[0].b.piece == 1);
+        for bad in [
+            serde_json::json!({"op": "slash_spread", "piece": 1, "line": 0, "hinge": 2, "amount": 10}),
+            serde_json::json!({"op": "lengthen_piece", "piece": 1, "line": 0, "amount": 10}),
+            serde_json::json!({"op": "add_dart", "piece": 0, "at": {"point": 0}, "tip": {"x": 500, "y": 0}, "width": 10}),
         ] {
             assert!(json::<Edit>(bad).apply(&mut p, &e).is_err());
         }

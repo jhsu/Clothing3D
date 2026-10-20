@@ -47,7 +47,7 @@ impl App {
     }
 
     /// Select just piece `pi`, e.g. from a breadcrumb or the piece list.
-    fn select_piece(&mut self, pi: usize) {
+    pub(super) fn select_piece(&mut self, pi: usize) {
         self.clear_selection();
         self.selected_piece = Some(pi);
     }
@@ -543,8 +543,9 @@ impl App {
         line.closed = closed;
         let delete = widgets::prop_row(ui, "", |ui| ui.button("Delete line").clicked());
         if delete {
-            self.delete_selection();
+            return self.delete_selection();
         }
+        self.line_reshape(ui, pi, li);
     }
 
     /// One drill hole: its position.
