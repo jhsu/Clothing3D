@@ -122,6 +122,7 @@ impl Tool {
                 "Click on a piece to start a line inside it: dart legs, stitch and placement lines, \
                  folds, lengthen/shorten lines. Click to add points (they snap to the outline), or type \
                  a length + Enter. Enter or Esc ends the line; clicking its first point closes it. \
+                 Click the end of an open line to continue it, or join it to the line being drawn. \
                  Double-click to place a drill hole"
             }
             Tool::Dart => {
@@ -756,8 +757,12 @@ impl App {
     /// and was dropped onto another open end (snapped to the same spot),
     /// join the two, closing the line if both ends are its own.
     fn join_dropped_end(&mut self, r: PointRef) {
+        if let Some(li) = r.line {
+            self.join_dropped_line_end(r.piece, li, r.point);
+            return;
+        }
         let pieces = &self.pattern.pieces;
-        if r.line.is_some() || !pieces[r.piece].is_open_end(r.point) {
+        if !pieces[r.piece].is_open_end(r.point) {
             return;
         }
         let at = pieces[r.piece].points[r.point].pos;
@@ -772,6 +777,27 @@ impl App {
             self.clear_selection();
             self.selected_piece = Some(joined);
             self.status = if closing { "Piece closed" } else { "Lines joined" }.into();
+        }
+    }
+
+    /// [`Self::join_dropped_end`] for point `i` of internal line `li` of
+    /// piece `pi`, joining it to another open line end on the piece.
+    fn join_dropped_line_end(&mut self, pi: usize, li: usize, i: usize) {
+        let lines = &self.pattern.pieces[pi].internals;
+        if !lines[li].is_open_end(i) {
+            return;
+        }
+        let at = lines[li].points[i].pos;
+        let target = lines.iter().enumerate().find_map(|(lj, l)| {
+            (0..l.points.len())
+                .find(|&j| (lj, j) != (li, i) && l.is_open_end(j) && (l.points[j].pos - at).length() < 1e-6)
+                .map(|j| (lj, j))
+        });
+        let Some(target) = target else { return };
+        let closing = target.0 == li;
+        if let Some(joined) = self.pattern.join_line_ends(pi, target, (li, i)) {
+            self.select_line(pi, joined);
+            self.status = if closing { "Line closed" } else { "Lines joined" }.into();
         }
     }
 
@@ -1806,6 +1832,10 @@ impl App {
         }
         let Some(pos) = response.interact_pointer_pos() else { return };
         let w = self.snap_line(proj, pos, None);
+        // The end of another open line under the click.
+        let open_end = self.pick_point(proj, pos).filter(|r| {
+            r.line.is_some_and(|li| self.pattern.pieces[r.piece].internals[li].is_open_end(r.point))
+        });
 
         if let Some(d) = self.drawing {
             let pts = d.get(&self.pattern).points();
@@ -1816,6 +1846,22 @@ impl App {
                 self.status = "Line closed".into();
                 return;
             }
+            // Clicking the end of another line on the piece joins the two;
+            // the existing line keeps its kind.
+            let drawn = d.line.expect("the line tool draws internal lines");
+            if let Some(r) = open_end
+                && r.piece == d.piece
+                && let Some(li) = r.line.filter(|&li| li != drawn)
+            {
+                let last = pts.len() - 1;
+                self.checkpoint();
+                self.drawing = None;
+                if let Some(joined) = self.pattern.join_line_ends(d.piece, (li, r.point), (drawn, last)) {
+                    self.select_line(d.piece, joined);
+                    self.status = "Lines joined".into();
+                }
+                return;
+            }
             if pts.last().is_some_and(|p| (p.pos - w).length() < 1e-9) {
                 return;
             }
@@ -1824,6 +1870,20 @@ impl App {
             pts.push(Point::turn(w));
             let r = PointRef { piece: d.piece, line: d.line, point: pts.len() - 1 };
             self.select_point(r, false);
+            return;
+        }
+
+        // Clicking the end of an open line continues drawing from it.
+        if let Some(r) = open_end {
+            let li = r.line.expect("filtered to line ends");
+            self.checkpoint();
+            if r.point == 0 {
+                self.pattern.reverse_line(r.piece, li);
+            }
+            self.drawing = Some(PathRef { piece: r.piece, line: Some(li) });
+            let last = self.pattern.pieces[r.piece].internals[li].points.len() - 1;
+            self.select_point(PointRef { piece: r.piece, line: Some(li), point: last }, false);
+            self.status = "Continuing the line".into();
             return;
         }
 
@@ -3063,9 +3123,14 @@ impl App {
                 ("Click", "Place point"),
                 ("0–9", "Type length"),
                 ("Click first point", "Close"),
+                ("Click line end", "Join"),
                 ("Enter", "End line"),
             ],
-            Tool::Line => vec![("Click on a piece", "Start line"), ("Double-click", "Drill hole")],
+            Tool::Line => vec![
+                ("Click on a piece", "Start line"),
+                ("Click line end", "Continue line"),
+                ("Double-click", "Drill hole"),
+            ],
             Tool::Dart if self.dart.is_some() => vec![("Click", "Place tip"), ("0–9", "Type width"), ("Esc", "Cancel")],
             Tool::Dart => vec![("Click outline", "Where the dart opens")],
             Tool::AddPoint => vec![("Click outline", "Insert point")],
