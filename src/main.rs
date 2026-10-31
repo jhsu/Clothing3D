@@ -2,14 +2,12 @@ mod app;
 mod drape;
 mod mcp;
 mod palette;
-mod settings;
 mod theme;
-mod units;
 mod view;
 mod viewport;
 mod widgets;
 
-use clothes3d_core::{curves, dxf, model, sewing};
+use clothes3d_core::{curves, dxf, model, settings, sewing, units};
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {

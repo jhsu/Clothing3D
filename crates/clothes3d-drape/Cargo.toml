@@ -1,0 +1,13 @@
+[package]
+name = "clothes3d-drape"
+description = "The 3D drape for clothes3d: simulation thread, dress form, orbit cameras and a wgpu renderer, independent of any UI toolkit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+clothes3d-core.workspace = true
+clothes3d-sim.workspace = true
+serde.workspace = true
+wgpu = { version = "30.0", default-features = false, features = ["std", "wgsl"] }

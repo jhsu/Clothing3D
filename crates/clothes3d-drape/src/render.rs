@@ -1,20 +1,19 @@
 //! Draws drape viewports with wgpu. Each viewport renders into its own
-//! offscreen texture (multisampled, with depth), shown as an egui image.
+//! offscreen texture (multisampled, with depth) that the UI then places.
 
 use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
 use clothes3d_sim::glam::Vec3;
-use eframe::egui::{Color32, Rgba, TextureId};
-use eframe::egui_wgpu::{RenderState, wgpu};
 
 use super::body;
 use super::camera::OrbitCamera;
 
 const SAMPLES: u32 = 4;
-/// Plain 8-bit like egui's own textures: egui reads texels as already
-/// gamma-encoded, so the shader encodes its linear colors itself.
-const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+/// Plain 8-bit, holding gamma-encoded colors: the shader encodes its linear
+/// colors itself, so a UI that treats texels as already encoded (egui) can
+/// show the texture as is.
+pub const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 const SHADER: &str = r#"
@@ -86,9 +85,19 @@ pub struct Vertex {
 }
 
 impl Vertex {
-    pub fn new(pos: Vec3, normal: Vec3, color: Color32) -> Self {
-        Self { pos: pos.into(), normal: normal.into(), color: Rgba::from(color).to_array() }
+    /// `color` is linear RGBA (see [`linear`]).
+    pub fn new(pos: Vec3, normal: Vec3, color: [f32; 4]) -> Self {
+        Self { pos: pos.into(), normal: normal.into(), color }
     }
+}
+
+/// Linear RGBA of an opaque sRGB color.
+pub fn linear([r, g, b]: [u8; 3]) -> [f32; 4] {
+    let f = |c: u8| {
+        let c = c as f32 / 255.0;
+        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    };
+    [f(r), f(g), f(b), 1.0]
 }
 
 #[repr(C)]
@@ -106,10 +115,10 @@ pub struct Scene {
     pub indices: Vec<u32>,
 }
 
-/// Background behind the form: a shade darker than the paper.
-pub const STAGE: Color32 = Color32::from_rgb(0xEC, 0xEB, 0xE7);
-const FLOOR: Color32 = Color32::from_rgb(0xE2, 0xE0, 0xDB);
-const FORM: Color32 = Color32::from_rgb(0xE2, 0xDF, 0xD9);
+/// Background behind the form (sRGB): a shade darker than the paper.
+pub const STAGE: [u8; 3] = [0xEC, 0xEB, 0xE7];
+const FLOOR: [u8; 3] = [0xE2, 0xE0, 0xDB];
+const FORM: [u8; 3] = [0xE2, 0xDF, 0xD9];
 
 struct GpuMesh {
     vertices: wgpu::Buffer,
@@ -117,30 +126,32 @@ struct GpuMesh {
     count: u32,
 }
 
-/// A viewport's offscreen render target.
+/// A viewport's offscreen render target, with its own uniforms and scene
+/// geometry so several viewports can be recorded into one encoder.
 struct Target {
     size: [u32; 2],
     msaa: wgpu::TextureView,
     resolved: wgpu::Texture,
     resolved_view: wgpu::TextureView,
     depth: wgpu::TextureView,
-    texture_id: TextureId,
+    uniforms: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    /// Per-frame geometry; grown as needed.
+    scene_vertices: wgpu::Buffer,
+    scene_indices: wgpu::Buffer,
 }
 
 pub struct DrapeRenderer {
     pipeline: wgpu::RenderPipeline,
-    uniforms: wgpu::Buffer,
-    bind_group: wgpu::BindGroup,
+    layout: wgpu::BindGroupLayout,
     form: GpuMesh,
-    /// Per-frame geometry; grown as needed.
-    scene_vertices: wgpu::Buffer,
-    scene_indices: wgpu::Buffer,
     targets: HashMap<usize, Target>,
+    /// Background behind the form; [`STAGE`] unless a host theme changes it.
+    pub stage: [u8; 3],
 }
 
 impl DrapeRenderer {
-    pub fn new(rs: &RenderState) -> Self {
-        let device = &rs.device;
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("drape shader"),
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
@@ -198,37 +209,30 @@ impl DrapeRenderer {
             multiview_mask: None,
             cache: None,
         });
-        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("drape uniforms"),
-            size: size_of::<Uniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("drape uniforms"),
-            layout: &layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniforms.as_entire_binding() }],
-        });
-        Self {
-            pipeline,
-            uniforms,
-            bind_group,
-            form: upload_mesh(rs, &form_vertices()),
-            scene_vertices: buffer(device, 1 << 16, wgpu::BufferUsages::VERTEX),
-            scene_indices: buffer(device, 1 << 16, wgpu::BufferUsages::INDEX),
-            targets: HashMap::new(),
-        }
+        Self { pipeline, layout, form: upload_mesh(device, queue, &form_vertices()), targets: HashMap::new(), stage: STAGE }
     }
 
-    /// Render viewport `key` at `size` pixels and return its texture.
-    pub fn render(&mut self, rs: &RenderState, key: usize, size: [u32; 2], camera: &OrbitCamera, scene: &Scene) -> TextureId {
+    /// Record viewport `key` at `size` pixels into `encoder`. Returns true
+    /// when its texture ([`Self::view`]) is new, so a UI holding on to the
+    /// old one must pick up the replacement.
+    pub fn encode(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        key: usize,
+        size: [u32; 2],
+        camera: &OrbitCamera,
+        scene: &Scene,
+    ) -> bool {
         let size = [size[0].clamp(1, 8192), size[1].clamp(1, 8192)];
         let stale = self.targets.get(&key).is_none_or(|t| t.size != size);
         if stale {
-            let old = self.targets.remove(&key).map(|t| t.texture_id);
-            self.targets.insert(key, Target::new(rs, size, old));
+            if let Some(old) = self.targets.insert(key, Target::new(device, &self.layout, size)) {
+                old.resolved.destroy();
+            }
         }
-        let target = &self.targets[&key];
+        let target = self.targets.get_mut(&key).unwrap();
 
         let eye = camera.eye();
         let forward = (Vec3::from(camera.target) - eye).normalize();
@@ -240,81 +244,91 @@ impl DrapeRenderer {
             eye: eye.extend(1.0).into(),
             light: light.extend(0.0).into(),
         };
-        rs.queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
+        queue.write_buffer(&target.uniforms, 0, bytemuck::bytes_of(&uniforms));
         let count = scene.indices.len() as u32;
         if count > 0 {
             let vbytes: &[u8] = bytemuck::cast_slice(&scene.vertices);
             let ibytes: &[u8] = bytemuck::cast_slice(&scene.indices);
-            if self.scene_vertices.size() < vbytes.len() as u64 {
-                self.scene_vertices = buffer(&rs.device, vbytes.len() as u64 * 2, wgpu::BufferUsages::VERTEX);
+            if target.scene_vertices.size() < vbytes.len() as u64 {
+                target.scene_vertices = buffer(device, vbytes.len() as u64 * 2, wgpu::BufferUsages::VERTEX);
             }
-            if self.scene_indices.size() < ibytes.len() as u64 {
-                self.scene_indices = buffer(&rs.device, ibytes.len() as u64 * 2, wgpu::BufferUsages::INDEX);
+            if target.scene_indices.size() < ibytes.len() as u64 {
+                target.scene_indices = buffer(device, ibytes.len() as u64 * 2, wgpu::BufferUsages::INDEX);
             }
-            rs.queue.write_buffer(&self.scene_vertices, 0, vbytes);
-            rs.queue.write_buffer(&self.scene_indices, 0, ibytes);
+            queue.write_buffer(&target.scene_vertices, 0, vbytes);
+            queue.write_buffer(&target.scene_indices, 0, ibytes);
         }
 
-        let mut encoder = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("drape") });
-        {
-            // Gamma-encoded, like everything stored in the target.
-            let clear = STAGE.to_normalized_gamma_f32();
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("drape"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &target.msaa,
-                    depth_slice: None,
-                    resolve_target: Some(&target.resolved_view),
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: clear[0].into(),
-                            g: clear[1].into(),
-                            b: clear[2].into(),
-                            a: 1.0,
-                        }),
-                        store: wgpu::StoreOp::Discard,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &target.depth,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.bind_group, &[]);
-            pass.set_vertex_buffer(0, self.form.vertices.slice(..));
-            pass.set_index_buffer(self.form.indices.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..self.form.count, 0, 0..1);
-            if count > 0 {
-                pass.set_vertex_buffer(0, self.scene_vertices.slice(..));
-                pass.set_index_buffer(self.scene_indices.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..count, 0, 0..1);
-            }
+        // Gamma-encoded, like everything stored in the target.
+        let clear = self.stage.map(|c| c as f64 / 255.0);
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("drape"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &target.msaa,
+                depth_slice: None,
+                resolve_target: Some(&target.resolved_view),
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color { r: clear[0], g: clear[1], b: clear[2], a: 1.0 }),
+                    store: wgpu::StoreOp::Discard,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &target.depth,
+                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &target.bind_group, &[]);
+        pass.set_vertex_buffer(0, self.form.vertices.slice(..));
+        pass.set_index_buffer(self.form.indices.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..self.form.count, 0, 0..1);
+        if count > 0 {
+            pass.set_vertex_buffer(0, target.scene_vertices.slice(..));
+            pass.set_index_buffer(target.scene_indices.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..count, 0, 0..1);
         }
-        rs.queue.submit([encoder.finish()]);
-        target.texture_id
+        stale
+    }
+
+    /// [`Self::encode`] in an encoder of its own, submitted at once.
+    pub fn render(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        key: usize,
+        size: [u32; 2],
+        camera: &OrbitCamera,
+        scene: &Scene,
+    ) -> bool {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("drape") });
+        let fresh = self.encode(device, queue, &mut encoder, key, size, camera, scene);
+        queue.submit([encoder.finish()]);
+        fresh
+    }
+
+    /// Viewport `key`'s picture: [`COLOR_FORMAT`], gamma-encoded, opaque.
+    pub fn view(&self, key: usize) -> Option<&wgpu::TextureView> {
+        self.targets.get(&key).map(|t| &t.resolved_view)
     }
 
     /// Drop the targets of viewports `keep` says are gone.
-    pub fn retain(&mut self, rs: &RenderState, keep: impl Fn(usize) -> bool) {
-        let gone: Vec<usize> = self.targets.keys().copied().filter(|&k| !keep(k)).collect();
-        for key in gone {
-            if let Some(t) = self.targets.remove(&key) {
-                rs.renderer.write().free_texture(&t.texture_id);
+    pub fn retain(&mut self, keep: impl Fn(usize) -> bool) {
+        self.targets.retain(|&k, t| {
+            let kept = keep(k);
+            if !kept {
                 t.resolved.destroy();
             }
-        }
+            kept
+        });
     }
 }
 
 impl Target {
-    /// Textures for `size`, reusing egui texture `id` if given.
-    fn new(rs: &RenderState, size: [u32; 2], id: Option<TextureId>) -> Self {
-        let device = &rs.device;
+    fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, size: [u32; 2]) -> Self {
         let texture = |label, format, samples, usage| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
@@ -332,15 +346,28 @@ impl Target {
         let depth = texture("drape depth", DEPTH_FORMAT, SAMPLES, attach).create_view(&Default::default());
         let resolved = texture("drape", COLOR_FORMAT, 1, attach | wgpu::TextureUsages::TEXTURE_BINDING);
         let resolved_view = resolved.create_view(&Default::default());
-        let mut renderer = rs.renderer.write();
-        let texture_id = match id {
-            Some(id) => {
-                renderer.update_egui_texture_from_wgpu_texture(device, &resolved_view, wgpu::FilterMode::Linear, id);
-                id
-            }
-            None => renderer.register_native_texture(device, &resolved_view, wgpu::FilterMode::Linear),
-        };
-        Self { size, msaa, resolved, resolved_view, depth, texture_id }
+        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("drape uniforms"),
+            size: size_of::<Uniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("drape uniforms"),
+            layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniforms.as_entire_binding() }],
+        });
+        Self {
+            size,
+            msaa,
+            resolved,
+            resolved_view,
+            depth,
+            uniforms,
+            bind_group,
+            scene_vertices: buffer(device, 1 << 16, wgpu::BufferUsages::VERTEX),
+            scene_indices: buffer(device, 1 << 16, wgpu::BufferUsages::INDEX),
+        }
     }
 }
 
@@ -353,26 +380,27 @@ fn buffer(device: &wgpu::Device, size: u64, usage: wgpu::BufferUsages) -> wgpu::
     })
 }
 
-fn upload_mesh(rs: &RenderState, (vertices, indices): &(Vec<Vertex>, Vec<u32>)) -> GpuMesh {
-    let v = buffer(&rs.device, size_of_val(vertices.as_slice()) as u64, wgpu::BufferUsages::VERTEX);
-    let i = buffer(&rs.device, size_of_val(indices.as_slice()) as u64, wgpu::BufferUsages::INDEX);
-    rs.queue.write_buffer(&v, 0, bytemuck::cast_slice(vertices));
-    rs.queue.write_buffer(&i, 0, bytemuck::cast_slice(indices));
+fn upload_mesh(device: &wgpu::Device, queue: &wgpu::Queue, (vertices, indices): &(Vec<Vertex>, Vec<u32>)) -> GpuMesh {
+    let v = buffer(device, size_of_val(vertices.as_slice()) as u64, wgpu::BufferUsages::VERTEX);
+    let i = buffer(device, size_of_val(indices.as_slice()) as u64, wgpu::BufferUsages::INDEX);
+    queue.write_buffer(&v, 0, bytemuck::cast_slice(vertices));
+    queue.write_buffer(&i, 0, bytemuck::cast_slice(indices));
     GpuMesh { vertices: v, indices: i, count: indices.len() as u32 }
 }
 
 /// The dress form and a floor disc under it.
 fn form_vertices() -> (Vec<Vertex>, Vec<u32>) {
     let mesh = body::mesh();
+    let (form, floor) = (linear(FORM), linear(FLOOR));
     let mut vertices: Vec<Vertex> =
-        mesh.positions.iter().zip(&mesh.normals).map(|(&p, &n)| Vertex::new(p, n, FORM)).collect();
+        mesh.positions.iter().zip(&mesh.normals).map(|(&p, &n)| Vertex::new(p, n, form)).collect();
     let mut indices = mesh.indices;
     let center = vertices.len() as u32;
-    vertices.push(Vertex::new(Vec3::ZERO, Vec3::Y, FLOOR));
+    vertices.push(Vertex::new(Vec3::ZERO, Vec3::Y, floor));
     const AROUND: u32 = 64;
     for i in 0..AROUND {
         let a = std::f32::consts::TAU * i as f32 / AROUND as f32;
-        vertices.push(Vertex::new(Vec3::new(a.cos() * 0.6, 0.0, a.sin() * 0.6), Vec3::Y, FLOOR));
+        vertices.push(Vertex::new(Vec3::new(a.cos() * 0.6, 0.0, a.sin() * 0.6), Vec3::Y, floor));
         indices.extend([center, center + 1 + i, center + 1 + (i + 1) % AROUND]);
     }
     (vertices, indices)

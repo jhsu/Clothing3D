@@ -17,7 +17,6 @@ use clothes3d_core::mesh::{GarmentMesh, MeshOptions, PieceMesh, mesh_pattern};
 use clothes3d_core::model::{LineKind, Pattern, Piece, Polycurve, Vec2};
 use clothes3d_sim::glam::{DVec3, Vec3};
 use clothes3d_sim::{Cloth, Collider, Fabric, PieceSetup, SimParams, rayon};
-use eframe::egui;
 use serde::{Deserialize, Serialize};
 
 use super::body;
@@ -220,14 +219,14 @@ pub struct DrapeSim {
 }
 
 impl DrapeSim {
-    /// Start the thread; `ctx` is woken whenever a new frame is ready.
-    pub fn new(ctx: egui::Context, fabric: FabricPreset, settings: SimSettings) -> Self {
+    /// Start the thread; `wake` is called whenever a new frame is ready.
+    pub fn new(wake: impl Fn() + Send + 'static, fabric: FabricPreset, settings: SimSettings) -> Self {
         let shared = Shared { fabric: fabric.fabric(), settings, ..Default::default() };
         let channel: Channel = Arc::new((Mutex::new(shared), Condvar::new()));
         let worker = Arc::clone(&channel);
         let thread = std::thread::Builder::new()
             .name("drape".into())
-            .spawn(move || run(&worker, &ctx))
+            .spawn(move || run(&worker, &wake))
             .expect("spawn drape thread");
         Self { channel, thread: Some(thread), sent: None, fabric, settings, paused: false, pulling: Vec::new() }
     }
@@ -421,7 +420,7 @@ fn solver_pool() -> rayon::ThreadPool {
         .expect("drape thread pool")
 }
 
-fn run(channel: &Channel, ctx: &egui::Context) {
+fn run(channel: &Channel, wake: &dyn Fn()) {
     let pool = solver_pool();
     let colliders = body::colliders();
     let mut drape: Option<Drape> = None;
@@ -484,7 +483,7 @@ fn run(channel: &Channel, ctx: &egui::Context) {
             }
         }
         channel.0.lock().unwrap().frame = Arc::new(frame(d, &colliders));
-        ctx.request_repaint();
+        wake();
     }
 }
 

@@ -1,0 +1,668 @@
+//! The inspector, right of the panes: one card about whatever is selected
+//! (the most specific part wins), or the whole pattern when nothing is,
+//! then the seam list and the drafting and drape settings. The same cards
+//! as the egui app's inspector.
+
+use clothes3d_core::curves::CurveEdit;
+use clothes3d_core::model::{LineKind, Piece, PointKind, Polycurve, Vec2};
+use clothes3d_drape::FabricPreset;
+use rune::{El, ScrollSpec, col, el, row, spacer, text};
+use rune::tok::type_;
+
+use crate::edit::{PointRef, Selection};
+use crate::ui::{self, action, button, colored, crumb, hstack, length, link, note, number, prop, section, segmented, subtitle, switch, title, value};
+use crate::{State, theme};
+
+/// What the card describes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Subject {
+    Pattern,
+    Piece(usize),
+    Segment(usize, usize),
+    Line(usize, usize),
+    Hole(usize, usize),
+    Point(PointRef),
+    Points,
+    Seam(usize),
+    Seams,
+}
+
+pub fn subject(sel: &Selection) -> Subject {
+    if let [i] = sel.seams[..] {
+        Subject::Seam(i)
+    } else if !sel.seams.is_empty() {
+        Subject::Seams
+    } else if let Some((pi, seg)) = sel.single_segment() {
+        Subject::Segment(pi, seg)
+    } else if let Some((pi, li)) = sel.line {
+        Subject::Line(pi, li)
+    } else if let Some((pi, h)) = sel.hole {
+        Subject::Hole(pi, h)
+    } else if let Some(r) = sel.single_point() {
+        Subject::Point(r)
+    } else if sel.points.len() > 1 {
+        Subject::Points
+    } else if let Some(pi) = sel.piece {
+        Subject::Piece(pi)
+    } else {
+        Subject::Pattern
+    }
+}
+
+pub fn view(s: &State) -> El {
+    let card = match subject(&s.sel) {
+        Subject::Pattern => pattern_card(s),
+        Subject::Piece(pi) => piece_card(s, pi),
+        Subject::Segment(pi, seg) => segment_card(s, pi, seg),
+        Subject::Line(pi, li) => line_card(s, pi, li),
+        Subject::Hole(pi, h) => hole_card(s, pi, h),
+        Subject::Point(r) => point_card(s, r),
+        Subject::Points => points_card(s),
+        Subject::Seam(i) => seam_card(s, i),
+        Subject::Seams => seams_card(s),
+    };
+    let mut body = col().w_full().padding(theme::PAD + 4.0).gap(2.0).child(card);
+    body = body.child(seam_list(s));
+    body = body.child(drafting(s));
+    body = body.child(drape(s));
+    col().key("inspector").w(theme::INSPECTOR_W).h_full().min_h(0.0).fill(theme::panel())
+        .child(el().w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(body))
+}
+
+fn pattern_crumb() -> El {
+    crumb("crumb-pattern", "Pattern", |s: &mut State| s.sel.clear())
+}
+
+fn piece_crumb(s: &State, pi: usize) -> El {
+    crumb("crumb-piece", &s.pattern.pieces[pi].name, move |s: &mut State| s.sel = Selection::piece(pi))
+}
+
+fn seams_to_check(s: &State) -> usize {
+    let pieces = &s.pattern.pieces;
+    s.pattern.seams.iter().filter(|seam| {
+        let [la, lb] = seam.spans().map(|sp| sp.length(pieces));
+        (la - lb).abs() > s.settings.seam_tolerance
+    }).count()
+}
+
+fn diff_color(s: &State, d: f64) -> rune::Color {
+    if d.abs() > s.settings.seam_tolerance { theme::warn() } else { theme::ok() }
+}
+
+/// Nothing selected: the pattern's totals and its pieces.
+fn pattern_card(s: &State) -> El {
+    let pieces = &s.pattern.pieces;
+    let closed = pieces.iter().filter(|p| p.closed).count();
+    let sub = match pieces.len() - closed {
+        0 => format!("{} pieces", pieces.len()),
+        open => format!("{} pieces · {open} open", pieces.len()),
+    };
+    let mut body = vec![title(s.title()), subtitle(sub)];
+    if closed > 0 {
+        let area: f64 = pieces.iter().filter(|p| p.closed).map(|p| p.area().abs()).sum();
+        body.push(prop("Total area", value(s.settings.units.format_area(area))));
+    }
+    let check = seams_to_check(s);
+    let seams = match check {
+        0 => s.pattern.seams.len().to_string(),
+        n => format!("{} · {n} to check", s.pattern.seams.len()),
+    };
+    body.push(prop("Seams", colored(seams, if check > 0 { theme::warn() } else { theme::ink() })));
+    body.push(section("PIECES", Some(pieces.len().to_string())));
+    if pieces.is_empty() {
+        body.push(note("Draw a piece with the pen (P)"));
+    }
+    for (i, p) in pieces.iter().enumerate() {
+        let detail = format!("{} pts{}{}", p.points.len(), if p.closed { "" } else { " · open" }, if s.pattern.is_linked(i) { " · linked" } else { "" });
+        body.push(
+            row().key(&format!("piece-row-{i}")).role("button").label(&p.name).w_full().h(theme::ROW_H).px(8.0).items_center().gap(theme::GAP).radius(6.0)
+                .hover(theme::raised())
+                .on_press(move |s: &mut State| s.sel = Selection::piece(i))
+                .child(el().size(10.0, 10.0).radius(3.0).fill(theme::paper()).border(1.0, theme::muted()))
+                .child(text(p.name.clone()).font(type_::BODY).color(theme::ink()))
+                .child(spacer())
+                .child(text(detail).font(type_::LABEL).color(theme::faint())),
+        );
+    }
+    ui::card(vec![ui::here("Pattern")], body)
+}
+
+/// The selected piece: name, measurements, symmetry, seam allowance,
+/// transforms and its segment table.
+fn piece_card(s: &State, pi: usize) -> El {
+    let u = s.settings.lengths();
+    let piece = &s.pattern.pieces[pi];
+    let mut body = vec![
+        ui::text_field(s, "piece-name", &piece.name, move |s, t| {
+            if !t.is_empty() {
+                let name = t.to_string();
+                s.edit(|p| p.pieces[pi].name = name);
+            }
+        }),
+        subtitle(format!("{} points · {}", piece.points.len(), if piece.closed { "closed" } else { "open" })),
+    ];
+    if piece.closed {
+        body.push(prop("Area", value(s.settings.units.format_area(piece.area().abs()))));
+    }
+    body.push(prop("Perimeter", value(u.format(piece.perimeter()))));
+    body.extend(symmetry(s, pi));
+    if piece.closed {
+        body.extend(allowance(s, pi));
+    }
+    body.extend(transform(s));
+    body.extend(segments(s, pi));
+    ui::card(vec![pattern_crumb(), ui::here(&piece.name)], body)
+}
+
+fn symmetry(s: &State, pi: usize) -> Option<El> {
+    let pieces = &s.pattern.pieces;
+    let links: Vec<String> = s.pattern.symmetries.iter().filter(|m| m.touches(pi)).map(|m| {
+        let other = &pieces[if m.a == pi { m.b } else { m.a }].name;
+        match (m.is_halves(), m.axis().is_some()) {
+            (true, _) => "Linked halves".to_owned(),
+            (false, true) => format!("Mirrors {other}"),
+            (false, false) => format!("Copy of {other}"),
+        }
+    }).collect();
+    (!links.is_empty()).then(|| prop("Symmetry", hstack([value(links.join(", ")), link("unlink", "Unlink", State::unlink)])))
+}
+
+fn allowance(s: &State, pi: usize) -> Vec<El> {
+    let u = s.settings.lengths();
+    let piece = &s.pattern.pieces[pi];
+    let mut out = Vec::new();
+    if !piece.has_allowance() {
+        let w = s.settings.seam_allowance;
+        out.push(prop("Allowance", button("add-allowance", &format!("Add {}", u.format(w)), move |s| s.set_allowance(pi, w))));
+        return out;
+    }
+    out.push(prop("Allowance", hstack([
+        link("remove-allowance", "Remove", move |s| s.set_allowance(pi, 0.0)),
+        length(s, "piece-allowance", piece.seam_allowance, move |s, v| s.edit(|p| p.pieces[pi].seam_allowance = v.max(0.0))),
+    ])));
+    let own = piece.points.iter().filter(|p| p.allowance.is_some()).count();
+    if own > 0 {
+        let t = if own == 1 { "1 segment has its own".to_string() } else { format!("{own} segments have their own") };
+        out.push(prop(&t, link("reset-allowance", "Reset ↺", move |s| s.edit(|p| p.pieces[pi].clear_allowance_overrides()))));
+    }
+    out
+}
+
+fn transform(s: &State) -> Vec<El> {
+    let can = s.can_unfold();
+    let fold = "Select a straight edge of a closed piece first";
+    vec![
+        section("TRANSFORM", None),
+        prop("Rotate", hstack([
+            button("rot-cw", "↻", |s| s.rotate(-90.0)),
+            button("rot-ccw", "↺", |s| s.rotate(90.0)),
+            number(s, "rotate-angle", s.rotate_angle, "°", |s, v| s.rotate_angle = v),
+            button("rot-apply", "Apply", |s| s.rotate(s.rotate_angle)),
+        ])),
+        prop("Flip", hstack([button("flip-h", "Horizontal", |s| s.flip(true)), button("flip-v", "Vertical", |s| s.flip(false))])),
+        prop("Copy", hstack([button("duplicate", "Duplicate", |s| s.duplicate(false)), button("mirrored", "Mirrored", |s| s.duplicate(true))])),
+        prop("Unfold", hstack([
+            action("unfold", "Unfold", can, if can { "Mirror across the selected straight edge and merge (U)" } else { fold }, |s| s.unfold(false)),
+            action("unfold-sym", "Symmetric", can, if can { "Unfold and keep the halves linked (Shift+U)" } else { fold }, |s| s.unfold(true)),
+        ])),
+    ]
+}
+
+/// Seam badges `(tag, seam)` along segment `seg` of piece `pi`.
+fn badges(s: &State, pi: usize, seg: usize) -> Vec<(String, usize)> {
+    let n = s.pattern.pieces[pi].segment_count();
+    let mut out = Vec::new();
+    for (si, seam) in s.pattern.seams.iter().enumerate() {
+        for (side, span) in ["A", "B"].into_iter().zip(seam.spans()) {
+            if span.on_outline_of(pi) && span.covers_segment(n, seg) {
+                out.push((format!("{}{side}", si + 1), si));
+            }
+        }
+    }
+    out
+}
+
+fn segments(s: &State, pi: usize) -> Vec<El> {
+    let piece = &s.pattern.pieces[pi];
+    let n = piece.segment_count();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut out = vec![
+        section("SEGMENTS", Some(n.to_string())),
+        prop("Length edits move", segmented("moves", &["End", "Start"], Some(usize::from(s.settings.length_moves_start)), |s, i| {
+            s.settings.length_moves_start = i == 1;
+            s.save_settings();
+        })),
+    ];
+    for seg in 0..n {
+        let selected = s.sel.segments.contains(&(pi, seg));
+        let curved = piece.segment_is_curved(seg);
+        let tag = el().key(&format!("seg-{seg}")).role("button").label(&format!("s{seg}")).w(44.0).h(26.0).radius(5.0).items_center().justify_center()
+            .fill(if selected { theme::accent() } else { theme::raised() })
+            .hover(if selected { theme::accent() } else { theme::raised_hover() })
+            .on_press_tx(move |s: &mut State, tx| s.sel.select_segment(pi, seg, tx.mods().shift))
+            .child(text(format!("s{seg}{}", if curved { "~" } else { "" })).font(crate::MONO).color(if selected { theme::on_accent() } else { theme::ink() }));
+        let mut r = row().w_full().min_h(theme::ROW_H).items_center().gap(6.0)
+            .child(tag)
+            .child(length(s, &format!("seg-len-{seg}"), piece.segment_length(seg), move |s, v| s.set_segment_length(pi, seg, v)));
+        if piece.closed {
+            let own = piece.points[seg].allowance.is_some();
+            r = r.child(text(if own { "own" } else { "" }).font(type_::LABEL).color(theme::accent()));
+        }
+        r = r.child(spacer());
+        for (t, si) in badges(s, pi, seg) {
+            r = r.child(ui::pill(t, theme::seam(si)));
+        }
+        out.push(r);
+    }
+    if !s.sel.segments.is_empty() {
+        let any_curved = s.sel.segments.iter().any(|&(p, sg)| s.pattern.pieces[p].segment_is_curved(sg));
+        out.push(row().pt(6.0).child(action("straighten", "Remove curvature", any_curved, "Make the selected edges straight (Shift+C)", State::straighten)));
+    }
+    out
+}
+
+/// One edge: its length, shape and allowance, and the seams along it.
+fn segment_card(s: &State, pi: usize, seg: usize) -> El {
+    let piece = &s.pattern.pieces[pi];
+    let (a, b) = piece.segment_ends(seg);
+    let curved = piece.segment_is_curved(seg);
+    let mut body = vec![
+        title(format!("s{seg}")),
+        subtitle(format!("{} · p{a} to p{b}", piece.name)),
+        prop("Length", length(s, "segment-length", piece.segment_length(seg), move |s, v| s.set_segment_length(pi, seg, v))),
+        prop("Edits move", segmented("edit-moves", &["End", "Start"], Some(usize::from(s.settings.length_moves_start)), |s, i| {
+            s.settings.length_moves_start = i == 1;
+            s.save_settings();
+        })),
+        prop("Shape", segmented("seg-shape", &["Straight", "Curve"], Some(usize::from(curved)), move |s, i| {
+            if i == 0 {
+                s.edit(|p| p.pieces[pi].straighten_segment(seg));
+            } else {
+                s.edit(|p| bend_outward(&mut p.pieces[pi], seg));
+            }
+        })),
+    ];
+    if piece.closed {
+        let own = piece.points[seg].allowance.is_some();
+        let mut items = vec![];
+        if own {
+            items.push(link("seg-allowance-reset", "own ↺", move |s| s.edit(|p| p.pieces[pi].points[seg].allowance = None)));
+        } else {
+            items.push(text("from piece").font(type_::LABEL).color(theme::faint()));
+        }
+        items.push(length(s, "segment-allowance", piece.segment_allowance(seg), move |s, v| s.edit(|p| p.pieces[pi].points[seg].allowance = Some(v.max(0.0)))));
+        body.push(prop("Allowance", hstack(items)));
+    }
+    body.extend(sewn_to(s, pi, seg));
+    ui::card(vec![pattern_crumb(), piece_crumb(s, pi), ui::here(&format!("s{seg}"))], body)
+}
+
+fn sewn_to(s: &State, pi: usize, seg: usize) -> Vec<El> {
+    let pieces = &s.pattern.pieces;
+    let n = pieces[pi].segment_count();
+    let seams: Vec<(usize, usize)> = s.pattern.seams.iter().enumerate().flat_map(|(si, seam)| {
+        seam.spans().into_iter().enumerate().filter(|(_, sp)| sp.on_outline_of(pi) && sp.covers_segment(n, seg)).map(move |(side, _)| (si, side))
+    }).collect();
+    let mut out = vec![section("SEWN TO", (!seams.is_empty()).then(|| seams.len().to_string()))];
+    if seams.is_empty() {
+        out.push(note("Not sewn yet. Sew it to another edge with the sewing tool (S)."));
+        return out;
+    }
+    let u = s.settings.lengths();
+    for (si, side) in seams {
+        let spans = s.pattern.seams[si].spans();
+        let (mine, theirs) = (spans[side], spans[1 - side]);
+        let (lm, lt) = (mine.length(pieces), theirs.length(pieces));
+        let other = pieces[theirs.piece].name.clone();
+        out.push(
+            row().key(&format!("sewn-{si}")).role("button").label(&other).h(theme::ROW_H).items_center().gap(theme::GAP).on_press(move |s: &mut State| s.sel.select_seam(si, false))
+                .child(ui::pill((si + 1).to_string(), theme::seam(si)))
+                .child(text(format!("{other} · seam {}", si + 1)).font(type_::BODY).color(theme::ink())),
+        );
+        out.push(prop("This edge", value(u.format(lm))));
+        out.push(prop(&other, value(u.format(lt))));
+        out.push(prop("Difference", colored(u.number(lm - lt), diff_color(s, lm - lt))));
+        if (lm - lt).abs() > 1e-6 {
+            out.push(row().pb(6.0).child(ui::primary(&format!("match-{si}"), &format!("Match to {}", u.format(lt)), move |s| s.match_seam(si, side, seg))));
+        }
+    }
+    out
+}
+
+/// Curve a straight segment gently outward: its middle bows out by an
+/// eighth of its length, away from the inside of a closed piece.
+fn bend_outward(piece: &mut Piece, seg: usize) {
+    let (a, b) = piece.segment_ends(seg);
+    let chord = piece.points[b].pos - piece.points[a].pos;
+    let side = if piece.closed && piece.area() < 0.0 { -1.0 } else { 1.0 };
+    let outward = Vec2::new(chord.y, -chord.x) * (side / 8.0);
+    let handles = piece.segment_handles(seg);
+    piece.bend_segment(seg, 0.5, handles, outward);
+}
+
+const KINDS: [(LineKind, &str); 4] = [
+    (LineKind::Mark, "Mark"),
+    (LineKind::Stitch, "Stitch"),
+    (LineKind::DEFAULT_FOLD, "Fold"),
+    (LineKind::LengthenShorten, "L/S"),
+];
+
+/// One internal line: what it marks, a fold's angle, its length, and the
+/// reshaping it allows.
+fn line_card(s: &State, pi: usize, li: usize) -> El {
+    let piece = &s.pattern.pieces[pi];
+    let line = &piece.internals[li];
+    let name = format!("Line {}", li + 1);
+    let mut body = vec![
+        title(&name),
+        subtitle(format!("{} · {} points · {}", piece.name, line.points.len(), if line.closed { "closed" } else { "open" })),
+        prop("Length", value(s.settings.lengths().format(line.perimeter()))),
+    ];
+    if !line.closed {
+        let ends = match line.anchors {
+            [Some(_), Some(_)] => "both on the outline",
+            [Some(_), None] => "start on the outline",
+            [None, Some(_)] => "end on the outline",
+            [None, None] => "free",
+        };
+        body.push(prop("Ends", text(ends).font(type_::BODY).color(theme::muted())));
+    }
+    let chosen = KINDS.iter().position(|(k, _)| std::mem::discriminant(k) == std::mem::discriminant(&line.kind));
+    let labels: Vec<&str> = KINDS.iter().map(|k| k.1).collect();
+    body.push(prop("Marks", segmented("line-kind", &labels, chosen, move |s, i| {
+        s.edit(|p| p.pieces[pi].internals[li].kind = KINDS[i].0);
+    })));
+    if let LineKind::Fold { angle } = line.kind {
+        body.push(prop("Fold angle", number(s, "fold-angle", angle, "°", move |s, v| {
+            s.edit(|p| p.pieces[pi].internals[li].kind = LineKind::Fold { angle: v.clamp(0.0, 360.0) });
+        })));
+    }
+    if line.points.len() >= 3 {
+        body.push(switch("line-closed", "Closed", line.closed, move |s| s.edit(|p| {
+            let l = &mut p.pieces[pi].internals[li];
+            l.closed = !l.closed;
+        })));
+    }
+    body.push(row().pt(6.0).child(button("delete-line", "Delete line", State::delete_selection)));
+    body.extend(reshape(s, pi, li));
+    ui::card(vec![pattern_crumb(), piece_crumb(s, pi), ui::here(&name)], body)
+}
+
+/// Cut, lengthen or spread the piece along a line from outline to outline.
+fn reshape(s: &State, pi: usize, li: usize) -> Vec<El> {
+    let piece = &s.pattern.pieces[pi];
+    let line = &piece.internals[li];
+    let mut out = vec![section("RESHAPE", None)];
+    if !piece.closed || line.closed || line.anchors.iter().any(Option::is_none) {
+        out.push(note("A line from the outline to the outline can cut, lengthen or spread the piece"));
+        return out;
+    }
+    out.push(prop("Amount", length(s, "reshape-amount", s.settings.reshape_amount, |s, v| {
+        s.settings.reshape_amount = v.max(0.0);
+        s.save_settings();
+    })));
+    out.push(prop("Length", hstack([
+        button("lengthen", "Lengthen", move |s| s.reshape(pi, li, false, 1.0)),
+        button("shorten", "Shorten", move |s| s.reshape(pi, li, false, -1.0)),
+    ])));
+    out.push(prop("Pivot", segmented("pivot", &["Start", "End"], Some(s.spread_pivot), |s, i| s.spread_pivot = i)));
+    out.push(prop("Spread", hstack([
+        button("spread", "Open", move |s| s.reshape(pi, li, true, 1.0)),
+        button("overlap", "Overlap", move |s| s.reshape(pi, li, true, -1.0)),
+    ])));
+    out.push(switch("sew-cuts", "Sew cut edges back together", s.settings.sew_cuts, |s| {
+        s.settings.sew_cuts = !s.settings.sew_cuts;
+        s.save_settings();
+    }));
+    out.push(row().pt(4.0).child(button("cut", "Cut piece along line", move |s| s.cut(pi, li))));
+    out
+}
+
+fn hole_card(s: &State, pi: usize, h: usize) -> El {
+    let at = s.pattern.pieces[pi].drill_holes[h];
+    let name = format!("Hole {}", h + 1);
+    let body = vec![
+        title(&name),
+        subtitle(format!("A drill hole in {}", s.pattern.pieces[pi].name)),
+        prop("X", length(s, "hole-x", at.x, move |s, v| s.edit(|p| p.pieces[pi].drill_holes[h].x = v))),
+        prop("Y", length(s, "hole-y", at.y, move |s, v| s.edit(|p| p.pieces[pi].drill_holes[h].y = v))),
+        row().pt(6.0).child(button("delete-hole", "Delete hole", State::delete_selection)),
+    ];
+    ui::card(vec![pattern_crumb(), piece_crumb(s, pi), ui::here(&name)], body)
+}
+
+fn kind_choice(kinds: &[PointKind]) -> Option<usize> {
+    match kinds {
+        [first, ..] if kinds.iter().all(|k| k == first) => Some(usize::from(*first == PointKind::Curve)),
+        _ => None,
+    }
+}
+
+fn points_card(s: &State) -> El {
+    let n = s.sel.points.len();
+    let piece = s.sel.points[0].piece;
+    let one = s.sel.points.iter().all(|r| r.piece == piece);
+    let kinds: Vec<PointKind> = s.sel.points.iter().map(|r| r.get(&s.pattern).kind).collect();
+    let any_handles = s.sel.points.iter().any(|r| r.get(&s.pattern).has_handles());
+    let body = vec![
+        title(format!("{n} points")),
+        subtitle(if one { s.pattern.pieces[piece].name.clone() } else { "on several pieces".into() }),
+        prop("Type", segmented("points-kind", &["Corner", "Smooth"], kind_choice(&kinds), |s, i| {
+            s.set_point_kind(if i == 0 { PointKind::Turn } else { PointKind::Curve })
+        })),
+        prop("Handles", action("clear-handles", "Clear", any_handles, "Back to automatic smoothing", State::clear_handles)),
+    ];
+    let mut crumbs = vec![pattern_crumb()];
+    if one {
+        crumbs.push(piece_crumb(s, piece));
+    }
+    crumbs.push(ui::here(&format!("{n} points")));
+    ui::card(crumbs, body)
+}
+
+fn point_card(s: &State, r: PointRef) -> El {
+    let p = *r.get(&s.pattern);
+    let piece = &s.pattern.pieces[r.piece];
+    let on = match r.line {
+        Some(li) => format!("internal line {} of {}", li + 1, piece.name),
+        None => piece.name.clone(),
+    };
+    let kind = if p.kind == PointKind::Curve { "smooth point" } else { "corner" };
+    let set = move |s: &mut State, f: &dyn Fn(&mut Vec2, f64), v: f64| {
+        let before = s.pattern.clone();
+        s.checkpoint();
+        f(&mut r.path_mut(&mut s.pattern).points_mut()[r.point].pos, v);
+        if r.line.is_none() {
+            s.pattern.mirror_changes(&before, Some((r.piece, r.point)));
+        }
+        s.pattern.follow_anchors(&before);
+        s.edited();
+    };
+    let handles = if p.has_handles() {
+        button("clear-handle", "Clear", State::clear_handles)
+    } else {
+        text(if p.kind == PointKind::Curve { "automatic" } else { "none" }).font(type_::BODY).color(theme::muted())
+    };
+    let body = vec![
+        title(format!("p{}", r.point)),
+        subtitle(format!("A {kind} of {on}")),
+        prop("X", length(s, "point-x", p.pos.x, move |s, v| set(s, &|pos, v| pos.x = v, v))),
+        prop("Y", length(s, "point-y", p.pos.y, move |s, v| set(s, &|pos, v| pos.y = v, v))),
+        prop("Type", segmented("point-kind", &["Corner", "Smooth"], Some(usize::from(p.kind == PointKind::Curve)), |s, i| {
+            s.set_point_kind(if i == 0 { PointKind::Turn } else { PointKind::Curve })
+        })),
+        prop("Handles", handles),
+    ];
+    ui::card(vec![pattern_crumb(), piece_crumb(s, r.piece), ui::here(&format!("p{}", r.point))], body)
+}
+
+fn seam_card(s: &State, i: usize) -> El {
+    let seam = s.pattern.seams[i];
+    let pieces = &s.pattern.pieces;
+    let u = s.settings.lengths();
+    let [la, lb] = seam.spans().map(|sp| sp.length(pieces));
+    let mut body = vec![
+        hstack([ui::pill((i + 1).to_string(), theme::seam(i)), title(format!("{} ↔ {}", pieces[seam.a.piece].name, pieces[seam.b.piece].name))]),
+        subtitle(format!("Seam {}", i + 1)),
+    ];
+    for (label, sp, len) in [("Edge A", seam.a, la), ("Edge B", seam.b, lb)] {
+        let p = &pieces[sp.piece];
+        let on = match sp.line.and_then(|id| p.line_index(id)) {
+            Some(li) => format!("{} line {}", p.name, li + 1),
+            None => p.name.clone(),
+        };
+        body.push(prop(&format!("{label} · {on}"), value(u.format(len))));
+    }
+    body.push(prop("Difference", colored(u.number(la - lb), diff_color(s, la - lb))));
+    let b_closed = pieces[seam.b.piece].closed;
+    body.push(prop("Edge B", hstack([
+        button("seam-flip", "Flip", move |s| s.edit(|p| p.seams[i].b = p.seams[i].b.reversed())),
+        action("seam-other", "Other way", b_closed, "Take the other way around piece B", move |s| s.edit(|p| p.seams[i].b.forward = !p.seams[i].b.forward)),
+    ])));
+    body.push(row().pt(6.0).child(button("delete-seam", "Delete seam", State::delete_selection)));
+    ui::card(vec![pattern_crumb(), ui::here(&format!("Seam {}", i + 1))], body)
+}
+
+fn seams_card(s: &State) -> El {
+    let n = s.sel.seams.len();
+    let pieces = &s.pattern.pieces;
+    let u = s.settings.lengths();
+    let mut totals = [0.0; 2];
+    let mut body = vec![title(format!("{n} seams"))];
+    for &i in &s.sel.seams {
+        let seam = &s.pattern.seams[i];
+        let [la, lb] = seam.spans().map(|sp| sp.length(pieces));
+        totals[0] += la;
+        totals[1] += lb;
+        body.push(row().h(theme::ROW_H).items_center().gap(theme::GAP)
+            .child(ui::pill((i + 1).to_string(), theme::seam(i)))
+            .child(text(format!("{} ↔ {}", pieces[seam.a.piece].name, pieces[seam.b.piece].name)).font(type_::BODY).color(theme::ink())));
+    }
+    body.push(prop("Edges A", value(u.format(totals[0]))));
+    body.push(prop("Edges B", value(u.format(totals[1]))));
+    body.push(prop("Difference", colored(u.number(totals[0] - totals[1]), diff_color(s, totals[0] - totals[1]))));
+    body.push(row().pt(6.0).gap(6.0)
+        .child(button("seams-flip", "Flip B", |s| {
+            let sel = s.sel.seams.clone();
+            s.edit(|p| sel.iter().for_each(|&i| p.seams[i].b = p.seams[i].b.reversed()));
+        }))
+        .child(button("seams-swap", "Swap A/B", |s| {
+            let sel = s.sel.seams.clone();
+            s.edit(|p| sel.iter().for_each(|&i| {
+                let seam = &mut p.seams[i];
+                std::mem::swap(&mut seam.a, &mut seam.b);
+            }));
+        }))
+        .child(button("seams-delete", &format!("Delete {n}"), State::delete_selection)));
+    ui::card(vec![pattern_crumb(), ui::here(&format!("{n} seams"))], body)
+}
+
+/// Every seam, its pieces and length difference; a click selects it.
+fn seam_list(s: &State) -> El {
+    let mut c = col().w_full().gap(2.0);
+    if s.pattern.seams.is_empty() {
+        if s.tool.sewing() {
+            c = c.child(section("SEAMS", None)).child(note("No seams yet. Sew edges with free sewing (S) or M:N sewing (M)."));
+        }
+        return c;
+    }
+    let pieces = &s.pattern.pieces;
+    let check = seams_to_check(s);
+    let summary = match check {
+        0 => s.pattern.seams.len().to_string(),
+        n => format!("{} · {n} to check", s.pattern.seams.len()),
+    };
+    c = c.child(section("SEAMS", Some(summary)));
+    let u = s.settings.lengths();
+    for (i, seam) in s.pattern.seams.iter().enumerate() {
+        let [la, lb] = seam.spans().map(|sp| sp.length(pieces));
+        let selected = s.sel.seams.contains(&i);
+        c = c.child(
+            row().key(&format!("seam-row-{i}")).role("button").label(&format!("Seam {}", i + 1)).w_full().h(theme::ROW_H).px(6.0).items_center().gap(theme::GAP).radius(6.0)
+                .fill(if selected { theme::selected_fill() } else { theme::with_alpha(theme::panel(), 0.0) })
+                .hover(theme::raised())
+                .on_press_tx(move |s: &mut State, tx| s.sel.select_seam(i, tx.mods().shift))
+                .child(ui::pill((i + 1).to_string(), theme::seam(i)))
+                .child(text(format!("{} ↔ {}", pieces[seam.a.piece].name, pieces[seam.b.piece].name)).font(type_::BODY).color(theme::ink()).truncate())
+                .child(spacer())
+                .child(colored(u.number(la - lb), diff_color(s, la - lb))),
+        );
+    }
+    c
+}
+
+/// Snapping, units, display and drafting defaults.
+fn drafting(s: &State) -> El {
+    let st = &s.settings;
+    let mut c = col().w_full().gap(2.0)
+        .child(section("UNITS & DISPLAY", None))
+        .child(prop("Units", segmented("units", &["mm", "in"], Some(usize::from(st.units != clothes3d_core::units::Units::Millimeters)), |s, i| {
+            if usize::from(s.settings.units != clothes3d_core::units::Units::Millimeters) != i {
+                s.settings.toggle_units();
+                s.save_settings();
+            }
+        })))
+        .child(switch("show-lengths", "Edge lengths (L)", st.show_lengths, |s| toggle(s, |st| &mut st.show_lengths)))
+        .child(switch("show-allowance", "Seam allowance", st.show_allowance, |s| toggle(s, |st| &mut st.show_allowance)))
+        .child(section("SNAPPING", None))
+        .child(switch("snap-points", "Snap to points", st.snap_points, |s| toggle(s, |st| &mut st.snap_points)))
+        .child(switch("snap-grid", "Snap to grid (G)", st.snap_grid, |s| toggle(s, |st| &mut st.snap_grid)));
+    if st.snap_grid {
+        c = c.child(prop("Grid step", length(s, "snap-step", st.snap_step, |s, v| {
+            s.settings.snap_step = v.max(0.1);
+            s.save_settings();
+        })));
+    }
+    c.child(section("SEWING", None))
+        .child(switch("snap-match", "Snap to matching length", st.snap_match, |s| toggle(s, |st| &mut st.snap_match)))
+        .child(prop("Tolerance", length(s, "tolerance", st.seam_tolerance, |s, v| {
+            s.settings.seam_tolerance = v.max(0.0);
+            s.save_settings();
+        })))
+        .child(section("DRAFTING", None))
+        .child(prop("New allowance", length(s, "default-allowance", st.seam_allowance, |s, v| {
+            s.settings.seam_allowance = v.max(0.0);
+            s.save_settings();
+        })))
+        .child(prop("Dart width", length(s, "dart-width", st.dart_width, |s, v| {
+            s.settings.dart_width = v.max(0.1);
+            s.save_settings();
+        })))
+}
+
+fn toggle(s: &mut State, f: impl Fn(&mut clothes3d_core::settings::Settings) -> &mut bool) {
+    let b = f(&mut s.settings);
+    *b = !*b;
+    s.save_settings();
+}
+
+/// Fabric and simulation.
+fn drape(s: &State) -> El {
+    let chosen = FabricPreset::ALL.iter().position(|f| *f == s.fabric);
+    let labels: Vec<&str> = FabricPreset::ALL.iter().map(|f| f.name()).collect();
+    let paused = s.sim.as_ref().is_some_and(|sim| sim.paused());
+    col().w_full().gap(2.0)
+        .child(section("DRAPE", None))
+        .child(prop("Fabric", segmented("fabric", &labels, chosen, |s, i| s.set_fabric(FabricPreset::ALL[i]))))
+        .child(note(s.fabric.description()))
+        .child(switch("gravity", "Gravity", s.sim_settings.gravity, |s| {
+            s.sim_settings.gravity = !s.sim_settings.gravity;
+            if let Some(sim) = &mut s.sim {
+                sim.set_settings(s.sim_settings);
+            }
+        }))
+        .child(switch("strain", "Strain map", s.show_strain, |s| s.show_strain = !s.show_strain))
+        .child(row().pt(6.0).gap(6.0)
+            .child(button(if paused { "resume" } else { "pause" }, if paused { "Resume" } else { "Pause" }, |s| {
+                if let Some(sim) = &mut s.sim {
+                    sim.set_paused(!sim.paused());
+                }
+            }))
+            .child(button("restart", "Restart drape", |s| {
+                if let Some(sim) = &mut s.sim {
+                    sim.reset();
+                }
+            })))
+}

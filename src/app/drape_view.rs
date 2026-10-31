@@ -2,8 +2,8 @@
 //! garment, the overlay controls, and the drape section of the inspector.
 
 use super::*;
-use crate::drape::render::{Scene, Vertex};
-use crate::drape::{DrapeFrame, DrapeRenderer, DrapeSim, FabricPreset, OrbitCamera, SeamGap, SimSettings, body};
+use crate::drape::render::Scene;
+use crate::drape::{CameraInRect, DrapeFrame, DrapeRenderer, DrapeSim, FabricPreset, OrbitCamera, SeamGap, SimSettings, body, vertex};
 use crate::model::Arrangement;
 use clothes3d_sim::glam::Vec3;
 
@@ -129,7 +129,7 @@ impl App {
     pub(super) fn sync_drape(&mut self, ctx: &egui::Context) {
         if self.viewports.iter().any(Viewport::is_drape) {
             let (fabric, settings) = (self.fabric, self.sim_settings);
-            let sim = self.drape.get_or_insert_with(|| DrapeSim::new(ctx.clone(), fabric, settings));
+            let sim = self.drape.get_or_insert_with(|| DrapeSim::new({ let ctx = ctx.clone(); move || ctx.request_repaint() }, fabric, settings));
             sim.set_settings(settings);
             sim.update_pattern(&self.pattern);
         } else {
@@ -190,7 +190,7 @@ impl App {
 
         if response.drag_started_by(PointerButton::Primary) && !shift {
             let hit = press.and_then(|p| {
-                let (origin, dir) = cam.ray(rect, p);
+                let (origin, dir) = cam.ray_in(rect, p);
                 pick(&frame, origin, dir).map(|h| (h, origin, dir))
             });
             self.drape_drag = Some(match hit {
@@ -210,13 +210,13 @@ impl App {
         match &self.drape_drag {
             &Some(DrapeDrag::Slide { piece: pi, grab, start }) if response.dragged_by(PointerButton::Primary) => {
                 if let Some(pos) = pointer {
-                    let (origin, dir) = cam.ray(rect, pos);
+                    let (origin, dir) = cam.ray_in(rect, pos);
                     self.slide(pi, grab, start, origin, dir, scroll);
                 }
             }
             Some(DrapeDrag::Pull { grab, anchor, normal }) if response.dragged_by(PointerButton::Primary) => {
                 if let (Some(pos), Some(sim)) = (pointer, &mut self.drape) {
-                    let (origin, dir) = cam.ray(rect, pos);
+                    let (origin, dir) = cam.ray_in(rect, pos);
                     let along = dir.dot(*normal);
                     if along.abs() > 1e-6 {
                         let target = origin + dir * ((*anchor - origin).dot(*normal) / along);
@@ -263,7 +263,7 @@ impl App {
                 self.arrange_on(pi, point);
                 return;
             }
-            let (origin, dir) = cam.ray(rect, pos);
+            let (origin, dir) = cam.ray_in(rect, pos);
             match pick(&frame, origin, dir) {
                 Some(h) if h.piece < self.pattern.pieces.len() => {
                     self.clear_selection();
@@ -319,7 +319,7 @@ impl App {
     fn arrangement_point_at(&self, rect: Rect, cam: OrbitCamera, pos: Pos2) -> Option<&'static str> {
         body::arrangement_points()
             .into_iter()
-            .filter_map(|p| Some((p.id, cam.project(rect, p.position().0.as_vec3())?.distance(pos))))
+            .filter_map(|p| Some((p.id, cam.project_in(rect, p.position().0.as_vec3())?.distance(pos))))
             .filter(|&(_, d)| d < DOT_REACH)
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(id, _)| id)
@@ -382,7 +382,7 @@ impl App {
             if self.selected_piece == Some(piece as usize) {
                 color = color.lerp_to_gamma(theme::ACCENT, 0.35);
             }
-            scene.vertices.push(Vertex::new(p, normal.normalize_or(Vec3::Y), color));
+            scene.vertices.push(vertex(p, normal.normalize_or(Vec3::Y), color));
         }
         scene.indices.extend(frame.triangles.iter().flatten());
 
@@ -524,7 +524,7 @@ impl App {
             }
             let (at, out) = point.position();
             let (at, out) = (at.as_vec3(), out.as_vec3());
-            let (Some(dot), Some(tip)) = (cam.project(rect, at), cam.project(rect, at + out * 0.06)) else { continue };
+            let (Some(dot), Some(tip)) = (cam.project_in(rect, at), cam.project_in(rect, at + out * 0.06)) else { continue };
             let facing = out.dot(cam.eye() - at) > 0.0;
             let lit = chosen || (self.arranging && hovered == Some(point.id));
             let base = if lit { theme::ACCENT } else { theme::INK };
@@ -780,7 +780,7 @@ fn ribbon(scene: &mut Scene, eye: Vec3, p: Vec3, q: Vec3, width: f32, color: Col
     let lift = to_eye * SEAM_LIFT;
     let base = scene.vertices.len() as u32;
     for corner in [p - side, p + side, q + side, q - side] {
-        scene.vertices.push(Vertex::new(corner + lift, Vec3::ZERO, color));
+        scene.vertices.push(vertex(corner + lift, Vec3::ZERO, color));
     }
     scene.indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
 }
@@ -928,7 +928,7 @@ mod tests {
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
         let cam = OrbitCamera::default();
         let front = body::arrangement_point("front").unwrap().position().0.as_vec3();
-        let at = cam.project(rect, front).unwrap();
+        let at = cam.project_in(rect, front).unwrap();
         assert_eq!(app.arrangement_point_at(rect, cam, at), Some("front"));
         assert_eq!(app.arrangement_point_at(rect, cam, at + egui::vec2(40.0, 40.0)), None);
         app.arrange_on(0, "back");

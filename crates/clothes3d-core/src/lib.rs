@@ -1,6 +1,7 @@
 //! Platform-independent core of clothes3d: the pattern data model and free
-//! sewing logic. No I/O or UI dependencies, so it builds for native and
-//! `wasm32-unknown-unknown` alike.
+//! sewing logic, plus the units and settings every front end shares. No UI
+//! dependencies, so it builds for native and `wasm32-unknown-unknown` alike;
+//! the settings file is the only I/O.
 
 pub mod allowance;
 pub mod curves;
@@ -10,5 +11,7 @@ pub mod join;
 pub mod mesh;
 pub mod model;
 pub mod sewing;
+pub mod settings;
 pub mod symmetry;
 pub mod tools;
+pub mod units;
