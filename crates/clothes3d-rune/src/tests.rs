@@ -595,3 +595,35 @@ fn a_point_card_lists_its_edges_and_matches_their_seams() {
     assert!(seam_off(&rt.state) < 1e-6, "matched");
     assert!(rt.find("here-match-1").is_none(), "nothing left to match");
 }
+
+#[test]
+fn the_action_bar_acts_on_the_selection() {
+    let mut rt = runtime();
+    assert!(rt.find("action-bar").is_none(), "nothing selected, no bar");
+    rt.update(|s, _| s.sel.select_point(outline(0, 5), false));
+    rt.frame(1.0 / 60.0);
+    let before = outline(0, 5).get(&rt.state.pattern).kind;
+    let at = rt.find("bar-kind").expect("the point's bar");
+    click(&mut rt, at);
+    assert_ne!(outline(0, 5).get(&rt.state.pattern).kind, before, "toggled corner / smooth");
+
+    rt.update(|s, _| s.sel = Selection::piece(1));
+    rt.frame(1.0 / 60.0);
+    let before = rt.state.pattern.pieces[1].points[0].pos;
+    let at = rt.find("bar-rotate").expect("the piece's bar");
+    click(&mut rt, at);
+    assert_ne!(rt.state.pattern.pieces[1].points[0].pos, before, "rotated");
+}
+
+#[test]
+fn pointing_at_a_seam_row_lights_the_seam() {
+    let mut rt = runtime();
+    let (x, y) = rt.find("seam-row-1").expect("seam row");
+    rt.pointer_move(x, y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.seam_hover, Some(1));
+    let (x, y) = rt.find("pattern-0").unwrap();
+    rt.pointer_move(x, y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.seam_hover, None);
+}

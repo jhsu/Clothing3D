@@ -296,6 +296,9 @@ fn pattern_body(s: &State, cx: &mut Cx<State>, id: usize) -> El {
         let [w, h] = plan::tag_size(&label);
         body = body.child(tag([p[0] - w / 2.0, p[1] - h / 2.0], label, ink));
     }
+    if let Some(bar) = crate::actions::view(s, id, plan, size) {
+        body = body.child(bar);
+    }
     // What's being measured or typed, beside the pointer.
     if let Some((_, at)) = s.pointer.filter(|p| p.0 == id) {
         let readout = if !s.typed.is_empty() {

@@ -340,6 +340,7 @@ fn sewn_to(s: &State, pi: usize, seg: usize) -> Vec<El> {
         let other = pieces[theirs.piece].name.clone();
         out.push(
             row().key(&format!("sewn-{si}")).role("button").label(&other).h(theme::ROW_H).items_center().gap(theme::GAP).on_press(move |s: &mut State| s.sel.select_seam(si, false))
+                .on_hover_change(light(si))
                 .child(ui::pill((si + 1).to_string(), theme::seam(si)))
                 .child(text(format!("{other} · seam {}", si + 1)).font(type_::BODY).color(theme::ink())),
         );
@@ -355,7 +356,7 @@ fn sewn_to(s: &State, pi: usize, seg: usize) -> Vec<El> {
 
 /// Curve a straight segment gently outward: its middle bows out by an
 /// eighth of its length, away from the inside of a closed piece.
-fn bend_outward(piece: &mut Piece, seg: usize) {
+pub fn bend_outward(piece: &mut Piece, seg: usize) {
     let (a, b) = piece.segment_ends(seg);
     let chord = piece.points[b].pos - piece.points[a].pos;
     let side = if piece.closed && piece.area() < 0.0 { -1.0 } else { 1.0 };
@@ -561,6 +562,7 @@ fn point_edges(s: &State, pi: usize, point: usize) -> Vec<El> {
         let mut r = row().key(&format!("here-{si}")).role("button").label(&format!("Seam {}", si + 1)).w_full().min_h(theme::ROW_H).px(4.0).items_center().gap(theme::GAP).radius(6.0)
             .hover(theme::raised())
             .on_press(move |s: &mut State| s.sel.select_seam(si, false))
+            .on_hover_change(light(si))
             .child(ui::pill((si + 1).to_string(), theme::seam(si)))
             .child(text(format!("s{seg} ↔ {other}")).font(type_::BODY).color(theme::ink()).truncate())
             .child(spacer())
@@ -645,6 +647,22 @@ fn seams_card(s: &State) -> El {
     ui::card(vec![pattern_crumb(), ui::here(&format!("{n} seams"))], body)
 }
 
+/// Pointing at a seam's row lights the seam on the canvas.
+fn light(i: usize) -> impl Fn(&mut State, bool, &mut rune::Tx) + 'static {
+    move |s, inside, _| {
+        if inside {
+            s.seam_hover = Some(i);
+        } else if s.seam_hover == Some(i) {
+            s.seam_hover = None;
+        }
+    }
+}
+
+/// Seam `i` is under the pointer on a canvas.
+fn lit(s: &State, i: usize) -> bool {
+    matches!(s.hover, Some((_, crate::edit::Hit::Seam(h))) if h == i)
+}
+
 /// Every seam (or only piece `only`'s), its pieces and length difference;
 /// a click selects it.
 fn seam_list(s: &State, only: Option<usize>) -> El {
@@ -675,9 +693,10 @@ fn seam_list(s: &State, only: Option<usize>) -> El {
         let selected = s.sel.seams.contains(&i);
         c = c.child(
             row().key(&format!("seam-row-{i}")).role("button").label(&format!("Seam {}", i + 1)).w_full().h(theme::ROW_H).px(6.0).items_center().gap(theme::GAP).radius(6.0)
-                .fill(if selected { theme::selected_fill() } else { theme::with_alpha(theme::panel(), 0.0) })
+                .fill(if selected { theme::selected_fill() } else if lit(s, i) { theme::raised() } else { theme::with_alpha(theme::panel(), 0.0) })
                 .hover(theme::raised())
                 .on_press_tx(move |s: &mut State, tx| s.sel.select_seam(i, tx.mods().shift))
+                .on_hover_change(light(i))
                 .child(ui::pill((i + 1).to_string(), theme::seam(i)))
                 .child(text(format!("{} ↔ {}", pieces[seam.a.piece].name, pieces[seam.b.piece].name)).font(type_::BODY).color(theme::ink()).truncate())
                 .child(spacer())

@@ -9,6 +9,7 @@
 //! `cargo run -p clothes3d-rune [pattern.json]`; without a file it opens
 //! `examples/sewing.json`. Headless: `-- --snap out.png [--scene stress]`.
 
+mod actions;
 mod commands;
 mod edit;
 mod gfx;
@@ -102,6 +103,8 @@ pub struct State {
     /// The inspector shows settings while the selection is still what it
     /// was when they were opened; selecting something else shows it.
     settings_for: Option<inspector::Subject>,
+    /// The seam whose inspector row the pointer is over, lit on the canvas.
+    seam_hover: Option<usize>,
     fabric: FabricPreset,
     sim_settings: SimSettings,
     /// No drape thread (the stress scene, for clean frame timings).
@@ -172,6 +175,7 @@ impl State {
             orbit_seen: [0.0; 2],
             show_strain: false,
             settings_for: None,
+            seam_hover: None,
             fabric: FabricPreset::default(),
             sim_settings: SimSettings::default(),
             sim_off: false,
@@ -363,6 +367,12 @@ fn point(s: &mut State) {
     s.sel.select_point(PointRef { piece: 0, line: None, point: 5 }, false);
 }
 
+/// The sample with its uneven seam's inspector row pointed at.
+fn seam_hover(s: &mut State) {
+    s.sim_off = true;
+    s.seam_hover = Some(1);
+}
+
 /// A heavy pattern for timing the editor: a grid of 64 wobbly pieces with 40
 /// smooth points each (2,560 points), with no drape thread running.
 fn stress(s: &mut State) {
@@ -397,7 +407,7 @@ fn main() {
             setup: Some(setup),
             poll: Some(poll),
             on_key: Some(commands::on_key),
-            scenes: &[("stress", stress), ("point", point)],
+            scenes: &[("stress", stress), ("point", point), ("seam-hover", seam_hover)],
             ..AppSpec::new("clothes3d (Rune)", (1440.0, 900.0), State::from_args, view)
         },
         gfx::Gfx::default(),

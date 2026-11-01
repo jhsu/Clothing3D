@@ -126,6 +126,13 @@ pub fn shape(s: &State, pane: usize, plan: Plan, size: [f32; 2]) -> Shape {
         let chosen = s.sel.seams.contains(&si);
         let hot = hovered(Hit::Seam(si));
         let width = if chosen { 5.0 } else if hot || sewing { 3.5 } else { 2.5 };
+        // Pointed at in the inspector: a glow under both sides.
+        if s.seam_hover == Some(si) {
+            for side in seam.spans() {
+                let pts: Vec<[f32; 2]> = side.polyline(&pattern.pieces).into_iter().map(at).collect();
+                shape = shape.stroke(pts, width + 9.0, theme::with_alpha(theme::seam(si), 0.35));
+            }
+        }
         for side in seam.spans() {
             if sewing || chosen {
                 shape = crate::sew::span(shape, &pattern.pieces, plan, &side, width, theme::seam(si));
