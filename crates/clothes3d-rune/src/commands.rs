@@ -46,6 +46,10 @@ pub enum Command {
     ToggleSimulation,
     ResetDrape,
     ToggleGravity,
+    ScaleUp,
+    ScaleDown,
+    ScaleReset,
+    Settings,
 }
 
 /// Palette rows: command, label, shortcut. Tools first, the most common use.
@@ -93,6 +97,10 @@ pub const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::ToggleSimulation, "Pause / resume drape", "Space"),
     (Command::ResetDrape, "Restart drape", ""),
     (Command::ToggleGravity, "Toggle gravity", ""),
+    (Command::ScaleUp, "Make interface larger", "Ctrl+Shift++"),
+    (Command::ScaleDown, "Make interface smaller", "Ctrl+Shift+-"),
+    (Command::ScaleReset, "Reset interface size", "Ctrl+0"),
+    (Command::Settings, "Show settings", "Ctrl+,"),
 ];
 
 pub fn enabled(s: &State, cmd: Command) -> bool {
@@ -110,6 +118,9 @@ pub fn enabled(s: &State, cmd: Command) -> bool {
         Command::AddAllowance => s.sel.piece.is_some_and(|pi| s.pattern.pieces[pi].closed),
         Command::RemoveAllowance => s.sel.piece.is_some_and(|pi| s.pattern.pieces[pi].has_allowance()),
         Command::ToggleSimulation | Command::ResetDrape | Command::ToggleGravity => s.sim.is_some(),
+        Command::ScaleUp => s.settings.ui_scale < crate::MAX_SCALE - 1e-3,
+        Command::ScaleDown => s.settings.ui_scale > crate::MIN_SCALE + 1e-3,
+        Command::ScaleReset => s.settings.ui_scale != 1.0,
         _ => true,
     }
 }
@@ -188,6 +199,16 @@ pub fn run(s: &mut State, cmd: Command, tx: &mut Tx) {
                 sim.set_settings(s.sim_settings);
             }
         }
+        Command::ScaleUp => {
+            let k = st.ui_scale + crate::SCALE_STEP;
+            s.set_scale(k);
+        }
+        Command::ScaleDown => {
+            let k = st.ui_scale - crate::SCALE_STEP;
+            s.set_scale(k);
+        }
+        Command::ScaleReset => s.set_scale(1.0),
+        Command::Settings => crate::inspector::toggle_settings(s),
     }
     if checked(s, cmd).is_some() || cmd == Command::ToggleUnits {
         s.save_settings();
@@ -208,6 +229,11 @@ fn shortcut(s: &State, e: &KeyEvent) -> Option<Command> {
             _ if cmd('s') => Some(Command::Save),
             _ if cmd('d') && m.shift => Some(Command::DuplicateMirrored),
             _ if cmd('d') => Some(Command::Duplicate),
+            // Shift or not: Ctrl+Shift+= arrives as '+' and Ctrl+Shift+- as '_'.
+            _ if cmd('+') || cmd('=') => Some(Command::ScaleUp),
+            _ if cmd('-') || cmd('_') => Some(Command::ScaleDown),
+            _ if cmd('0') => Some(Command::ScaleReset),
+            _ if cmd(',') => Some(Command::Settings),
             _ => None,
         };
     }

@@ -1,7 +1,7 @@
-//! The inspector, right of the panes: one card about whatever is selected
-//! (the most specific part wins), or the whole pattern when nothing is,
-//! then the seam list and the drafting and drape settings. The same cards
-//! as the egui app's inspector.
+//! The inspector, right of the panes. Its Selection side is one card about
+//! whatever is selected (the most specific part wins), or the whole pattern
+//! when nothing is, and only the seams that concern it. Units, snapping,
+//! drafting and drape settings sit on the Settings side.
 
 use clothes3d_core::curves::CurveEdit;
 use clothes3d_core::model::{LineKind, Piece, PointKind, Polycurve, Vec2};
@@ -50,23 +50,44 @@ pub fn subject(sel: &Selection) -> Subject {
 }
 
 pub fn view(s: &State) -> El {
-    let card = match subject(&s.sel) {
-        Subject::Pattern => pattern_card(s),
-        Subject::Piece(pi) => piece_card(s, pi),
-        Subject::Segment(pi, seg) => segment_card(s, pi, seg),
-        Subject::Line(pi, li) => line_card(s, pi, li),
-        Subject::Hole(pi, h) => hole_card(s, pi, h),
-        Subject::Point(r) => point_card(s, r),
-        Subject::Points => points_card(s),
-        Subject::Seam(i) => seam_card(s, i),
-        Subject::Seams => seams_card(s),
-    };
-    let mut body = col().w_full().padding(theme::PAD + 4.0).gap(2.0).child(card);
-    body = body.child(seam_list(s));
-    body = body.child(drafting(s));
-    body = body.child(drape(s));
+    let now = subject(&s.sel);
+    let settings = s.settings_for == Some(now);
+    let mut body = col().w_full().padding(theme::PAD + 4.0).gap(2.0);
+    if settings {
+        body = body.child(drafting(s)).child(drape(s));
+    } else {
+        body = body.child(match now {
+            Subject::Pattern => pattern_card(s),
+            Subject::Piece(pi) => piece_card(s, pi),
+            Subject::Segment(pi, seg) => segment_card(s, pi, seg),
+            Subject::Line(pi, li) => line_card(s, pi, li),
+            Subject::Hole(pi, h) => hole_card(s, pi, h),
+            Subject::Point(r) => point_card(s, r),
+            Subject::Points => points_card(s),
+            Subject::Seam(i) => seam_card(s, i),
+            Subject::Seams => seams_card(s),
+        });
+        // Every seam for the pattern, seams and sewing; a piece's own; none
+        // where the card already lists the seams along its edges.
+        body = body.child(match now {
+            _ if s.tool.sewing() => seam_list(s, None),
+            Subject::Pattern | Subject::Seam(_) | Subject::Seams => seam_list(s, None),
+            Subject::Piece(pi) => seam_list(s, Some(pi)),
+            _ => col(),
+        });
+    }
+    let tabs = ui::segmented("inspector-tab", &["Selection", "Settings"], Some(usize::from(settings)), move |s, i| {
+        s.settings_for = (i == 1).then(|| subject(&s.sel));
+    });
     col().key("inspector").w(theme::INSPECTOR_W).h_full().min_h(0.0).fill(theme::panel())
+        .child(row().w_full().px(theme::PAD + 4.0).pt(theme::PAD).pb(4.0).child(tabs))
         .child(el().w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(body))
+}
+
+/// Show the settings, or back to the selection.
+pub fn toggle_settings(s: &mut State) {
+    let now = subject(&s.sel);
+    s.settings_for = if s.settings_for == Some(now) { None } else { Some(now) };
 }
 
 fn pattern_crumb() -> El {
@@ -78,11 +99,13 @@ fn piece_crumb(s: &State, pi: usize) -> El {
 }
 
 fn seams_to_check(s: &State) -> usize {
-    let pieces = &s.pattern.pieces;
-    s.pattern.seams.iter().filter(|seam| {
-        let [la, lb] = seam.spans().map(|sp| sp.length(pieces));
-        (la - lb).abs() > s.settings.seam_tolerance
-    }).count()
+    (0..s.pattern.seams.len()).filter(|&i| over_tolerance(s, i)).count()
+}
+
+/// Seam `i`'s two sides differ by more than the tolerance.
+fn over_tolerance(s: &State, i: usize) -> bool {
+    let [la, lb] = s.pattern.seams[i].spans().map(|sp| sp.length(&s.pattern.pieces));
+    (la - lb).abs() > s.settings.seam_tolerance
 }
 
 fn diff_color(s: &State, d: f64) -> rune::Color {
@@ -236,13 +259,7 @@ fn segments(s: &State, pi: usize) -> Vec<El> {
         })),
     ];
     for seg in 0..n {
-        let selected = s.sel.segments.contains(&(pi, seg));
-        let curved = piece.segment_is_curved(seg);
-        let tag = el().key(&format!("seg-{seg}")).role("button").label(&format!("s{seg}")).w(44.0).h(26.0).radius(5.0).items_center().justify_center()
-            .fill(if selected { theme::accent() } else { theme::raised() })
-            .hover(if selected { theme::accent() } else { theme::raised_hover() })
-            .on_press_tx(move |s: &mut State, tx| s.sel.select_segment(pi, seg, tx.mods().shift))
-            .child(text(format!("s{seg}{}", if curved { "~" } else { "" })).font(crate::MONO).color(if selected { theme::on_accent() } else { theme::ink() }));
+        let tag = segment_tag(s, pi, seg);
         let mut r = row().w_full().min_h(theme::ROW_H).items_center().gap(6.0)
             .child(tag)
             .child(length(s, &format!("seg-len-{seg}"), piece.segment_length(seg), move |s, v| s.set_segment_length(pi, seg, v)));
@@ -299,12 +316,17 @@ fn segment_card(s: &State, pi: usize, seg: usize) -> El {
     ui::card(vec![pattern_crumb(), piece_crumb(s, pi), ui::here(&format!("s{seg}"))], body)
 }
 
+/// Seams along segment `seg` of piece `pi`, with which side of each it is.
+fn along(s: &State, pi: usize, seg: usize) -> Vec<(usize, usize)> {
+    let n = s.pattern.pieces[pi].segment_count();
+    s.pattern.seams.iter().enumerate().flat_map(|(si, seam)| {
+        seam.spans().into_iter().enumerate().filter(|(_, sp)| sp.on_outline_of(pi) && sp.covers_segment(n, seg)).map(move |(side, _)| (si, side))
+    }).collect()
+}
+
 fn sewn_to(s: &State, pi: usize, seg: usize) -> Vec<El> {
     let pieces = &s.pattern.pieces;
-    let n = pieces[pi].segment_count();
-    let seams: Vec<(usize, usize)> = s.pattern.seams.iter().enumerate().flat_map(|(si, seam)| {
-        seam.spans().into_iter().enumerate().filter(|(_, sp)| sp.on_outline_of(pi) && sp.covers_segment(n, seg)).map(move |(side, _)| (si, side))
-    }).collect();
+    let seams = along(s, pi, seg);
     let mut out = vec![section("SEWN TO", (!seams.is_empty()).then(|| seams.len().to_string()))];
     if seams.is_empty() {
         out.push(note("Not sewn yet. Sew it to another edge with the sewing tool (S)."));
@@ -485,7 +507,7 @@ fn point_card(s: &State, r: PointRef) -> El {
     } else {
         text(if p.kind == PointKind::Curve { "automatic" } else { "none" }).font(type_::BODY).color(theme::muted())
     };
-    let body = vec![
+    let mut body = vec![
         title(format!("p{}", r.point)),
         subtitle(format!("A {kind} of {on}")),
         prop("X", length(s, "point-x", p.pos.x, move |s, v| set(s, &|pos, v| pos.x = v, v))),
@@ -495,7 +517,71 @@ fn point_card(s: &State, r: PointRef) -> El {
         })),
         prop("Handles", handles),
     ];
+    if r.line.is_none() {
+        body.extend(point_edges(s, r.piece, r.point));
+    }
     ui::card(vec![pattern_crumb(), piece_crumb(s, r.piece), ui::here(&format!("p{}", r.point))], body)
+}
+
+/// The outline edges meeting at point `point`, their lengths, and the
+/// seams along them with how far each is off.
+fn point_edges(s: &State, pi: usize, point: usize) -> Vec<El> {
+    let piece = &s.pattern.pieces[pi];
+    let n = piece.segment_count();
+    let before = if piece.closed { Some((point + n - 1) % n) } else { point.checked_sub(1) };
+    let after = (point < n).then_some(point);
+    let edges: Vec<usize> = before.into_iter().chain(after).filter(|&seg| seg < n).collect();
+    if edges.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![section("EDGES", None)];
+    let mut seams = Vec::new();
+    for &seg in &edges {
+        let (a, b) = piece.segment_ends(seg);
+        let other = if a == point { b } else { a };
+        let mut r = row().w_full().min_h(theme::ROW_H).items_center().gap(6.0)
+            .child(segment_tag(s, pi, seg))
+            .child(text(format!("to p{other}")).font(type_::LABEL).color(theme::faint()))
+            .child(spacer());
+        for (t, si) in badges(s, pi, seg) {
+            r = r.child(ui::pill(t, theme::seam(si)));
+        }
+        out.push(r.child(length(s, &format!("edge-len-{seg}"), piece.segment_length(seg), move |s, v| s.set_segment_length(pi, seg, v))));
+        seams.extend(along(s, pi, seg).into_iter().map(|(si, side)| (si, side, seg)));
+    }
+    if seams.is_empty() {
+        return out;
+    }
+    out.push(section("SEAMS HERE", Some(seams.len().to_string())));
+    let (pieces, u) = (&s.pattern.pieces, s.settings.lengths());
+    for (si, side, seg) in seams {
+        let spans = s.pattern.seams[si].spans();
+        let (lm, lt) = (spans[side].length(pieces), spans[1 - side].length(pieces));
+        let other = &pieces[spans[1 - side].piece].name;
+        let mut r = row().key(&format!("here-{si}")).role("button").label(&format!("Seam {}", si + 1)).w_full().min_h(theme::ROW_H).px(4.0).items_center().gap(theme::GAP).radius(6.0)
+            .hover(theme::raised())
+            .on_press(move |s: &mut State| s.sel.select_seam(si, false))
+            .child(ui::pill((si + 1).to_string(), theme::seam(si)))
+            .child(text(format!("s{seg} ↔ {other}")).font(type_::BODY).color(theme::ink()).truncate())
+            .child(spacer())
+            .child(colored(u.number(lm - lt), diff_color(s, lm - lt)));
+        if (lm - lt).abs() > s.settings.seam_tolerance {
+            r = r.child(ui::button(&format!("here-match-{si}"), "Match", move |s| s.match_seam(si, side, seg)));
+        }
+        out.push(r);
+    }
+    out
+}
+
+/// A segment's tag; a click selects it, Shift adds it.
+fn segment_tag(s: &State, pi: usize, seg: usize) -> El {
+    let selected = s.sel.segments.contains(&(pi, seg));
+    let curved = s.pattern.pieces[pi].segment_is_curved(seg);
+    el().key(&format!("seg-{seg}")).role("button").label(&format!("s{seg}")).w(44.0).h(26.0).radius(5.0).items_center().justify_center()
+        .fill(if selected { theme::accent() } else { theme::raised() })
+        .hover(if selected { theme::accent() } else { theme::raised_hover() })
+        .on_press_tx(move |s: &mut State, tx| s.sel.select_segment(pi, seg, tx.mods().shift))
+        .child(text(format!("s{seg}{}", if curved { "~" } else { "" })).font(crate::MONO).color(if selected { theme::on_accent() } else { theme::ink() }))
 }
 
 fn seam_card(s: &State, i: usize) -> El {
@@ -559,24 +645,32 @@ fn seams_card(s: &State) -> El {
     ui::card(vec![pattern_crumb(), ui::here(&format!("{n} seams"))], body)
 }
 
-/// Every seam, its pieces and length difference; a click selects it.
-fn seam_list(s: &State) -> El {
+/// Every seam (or only piece `only`'s), its pieces and length difference;
+/// a click selects it.
+fn seam_list(s: &State, only: Option<usize>) -> El {
     let mut c = col().w_full().gap(2.0);
-    if s.pattern.seams.is_empty() {
+    let shown: Vec<usize> = (0..s.pattern.seams.len())
+        .filter(|&i| only.is_none_or(|pi| s.pattern.seams[i].spans().iter().any(|sp| sp.piece == pi)))
+        .collect();
+    if shown.is_empty() {
+        if only.is_some() {
+            return c.child(section("SEAMS", None)).child(note("Not sewn to anything yet. Sew its edges with the sewing tool (S)."));
+        }
         if s.tool.sewing() {
             c = c.child(section("SEAMS", None)).child(note("No seams yet. Sew edges with free sewing (S) or M:N sewing (M)."));
         }
         return c;
     }
     let pieces = &s.pattern.pieces;
-    let check = seams_to_check(s);
+    let check = shown.iter().filter(|&&i| over_tolerance(s, i)).count();
     let summary = match check {
-        0 => s.pattern.seams.len().to_string(),
-        n => format!("{} · {n} to check", s.pattern.seams.len()),
+        0 => shown.len().to_string(),
+        n => format!("{} · {n} to check", shown.len()),
     };
     c = c.child(section("SEAMS", Some(summary)));
     let u = s.settings.lengths();
-    for (i, seam) in s.pattern.seams.iter().enumerate() {
+    for i in shown {
+        let seam = &s.pattern.seams[i];
         let [la, lb] = seam.spans().map(|sp| sp.length(pieces));
         let selected = s.sel.seams.contains(&i);
         c = c.child(

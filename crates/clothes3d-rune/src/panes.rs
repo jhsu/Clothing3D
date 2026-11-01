@@ -292,8 +292,9 @@ fn pattern_body(s: &State, cx: &mut Cx<State>, id: usize) -> El {
             .on_wheel(edit::pane_wheel(id))
             .on_magnify(edit::pane_magnify(id))
             .on_secondary_press_local(crate::menu::open(id)));
-    for (p, label) in plan::length_labels(s, plan, size) {
-        body = body.child(tag(p, label, theme::muted()));
+    for (p, label, ink) in plan::length_labels(s, plan, size) {
+        let [w, h] = plan::tag_size(&label);
+        body = body.child(tag([p[0] - w / 2.0, p[1] - h / 2.0], label, ink));
     }
     // What's being measured or typed, beside the pointer.
     if let Some((_, at)) = s.pointer.filter(|p| p.0 == id) {
@@ -307,15 +308,15 @@ fn pattern_body(s: &State, cx: &mut Cx<State>, id: usize) -> El {
             None
         };
         if let Some((t, c)) = readout {
-            body = body.child(tag([at[0] + 18.0, at[1] + 22.0], t, c));
+            body = body.child(tag([at[0] + 14.0, at[1] + 14.0], t, c));
         }
     }
     body
 }
 
-/// A small label centred on `p`, ignoring the pointer.
+/// A small label with its top-left corner at `p`, ignoring the pointer.
 fn tag(p: [f32; 2], label: String, ink: rune::Color) -> El {
-    el().absolute(p[0] - 24.0, p[1] - 9.0).inert().px(5.0).py(1.0).radius(4.0).fill(theme::with_alpha(theme::chrome(), 0.85))
+    el().absolute(p[0], p[1]).inert().px(5.0).py(1.0).radius(4.0).fill(theme::with_alpha(theme::chrome(), 0.85))
         .child(text(label).font(crate::MONO_SMALL).color(ink))
 }
 

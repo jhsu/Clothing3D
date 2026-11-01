@@ -23,7 +23,9 @@ pub fn open(pane: usize) -> impl Fn(&mut State, PointerEvent, &mut Tx) {
     move |s, e, _| {
         let plan = s.plan(pane);
         let edge = pick_outline(&s.pattern, plan, [e.x, e.y]).map(|(pi, seg, t, _)| (pi, seg, t));
-        s.menu = Some(ContextMenu { at: e.window(), edge });
+        // The menu mounts inside the scaled interface, so in its points.
+        let (at, k) = (e.window(), s.ui_scale());
+        s.menu = Some(ContextMenu { at: PointerPress { x: at.x / k, y: at.y / k }, edge });
     }
 }
 

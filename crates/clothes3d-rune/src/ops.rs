@@ -266,6 +266,18 @@ impl State {
         }
     }
 
+    /// Sets how large the interface draws, within [`crate::MIN_SCALE`] and
+    /// [`crate::MAX_SCALE`], and keeps it for next time.
+    pub fn set_scale(&mut self, k: f64) {
+        let k = (k.clamp(crate::MIN_SCALE, crate::MAX_SCALE) * 20.0).round() / 20.0;
+        if k == self.settings.ui_scale {
+            return;
+        }
+        self.settings.ui_scale = k;
+        self.message(format!("Interface size {:.0}%", k * 100.0));
+        self.save_settings();
+    }
+
     /// Move the selected points, else the hole, else the piece, by `d`.
     pub fn nudge(&mut self, d: clothes3d_core::model::Vec2) {
         let sel = self.sel.clone();

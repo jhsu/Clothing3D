@@ -544,3 +544,54 @@ fn the_context_menu_inserts_a_point_on_the_edge_under_it() {
     assert_eq!(rt.state.pattern.pieces[0].points.len(), n + 1);
     assert!(rt.state.menu.is_none());
 }
+
+#[test]
+fn ctrl_shift_plus_and_minus_scale_the_interface_and_clicks_still_land() {
+    let mut rt = runtime();
+    let shift = rune::Mods { cmd: true, ctrl: true, shift: true, ..Default::default() };
+    // Ctrl+Shift+= types '+'; Ctrl+Shift+- types '_'.
+    key(&mut rt, rune::Key::Command('+'), shift);
+    key(&mut rt, rune::Key::Command('+'), shift);
+    assert_eq!(rt.state.settings.ui_scale, 1.2);
+    rt.frame(1.0);
+    let (r, _) = rt.presented("tool-p").expect("draw tool");
+    assert!(r[3] > 32.0 * 1.15, "the toolbar draws larger: {r:?}");
+    tool(&mut rt, tools::Tool::Draw);
+    key(&mut rt, rune::Key::Command('_'), shift);
+    assert!((rt.state.settings.ui_scale - 1.1).abs() < 1e-9);
+    let (k, m) = ctrl('0');
+    key(&mut rt, k, m);
+    assert_eq!(rt.state.settings.ui_scale, 1.0);
+}
+
+#[test]
+fn settings_show_until_the_selection_changes() {
+    let mut rt = runtime();
+    assert!(rt.find("seam-row-0").is_some(), "nothing selected: the pattern's seams");
+    assert!(rt.find("snap-grid").is_none(), "settings stay out of the way");
+    let (k, m) = ctrl(',');
+    key(&mut rt, k, m);
+    assert!(rt.find("snap-grid").is_some(), "Ctrl+, shows the settings");
+    assert!(rt.find("seam-row-0").is_none());
+    rt.update(|s, _| s.sel.select_point(outline(0, 5), false));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("point-x").is_some(), "selecting something shows it");
+    assert!(rt.find("snap-grid").is_none());
+}
+
+#[test]
+fn a_point_card_lists_its_edges_and_matches_their_seams() {
+    let mut rt = runtime();
+    rt.update(|s, _| s.sel.select_point(outline(0, 5), false));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("edge-len-4").is_some() && rt.find("edge-len-5").is_some(), "both edges at p5");
+    let seam_off = |s: &State| {
+        let [a, b] = s.pattern.seams[1].spans().map(|sp| sp.length(&s.pattern.pieces));
+        (a - b).abs()
+    };
+    assert!(seam_off(&rt.state) > rt.state.settings.seam_tolerance, "the sample's second seam is off");
+    let at = rt.find("here-match-1").expect("a Match button for the seam along s4");
+    click(&mut rt, at);
+    assert!(seam_off(&rt.state) < 1e-6, "matched");
+    assert!(rt.find("here-match-1").is_none(), "nothing left to match");
+}

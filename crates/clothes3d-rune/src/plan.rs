@@ -186,25 +186,53 @@ fn spread_pivot(s: &State, plan: Plan, shape: Shape) -> Shape {
 
 /// Edge length labels at each segment's middle, in pane-local points, for
 /// the panes to place; none past a few hundred, where they'd only clutter.
-pub fn length_labels(s: &State, plan: Plan, size: [f32; 2]) -> Vec<([f32; 2], String)> {
-    if !s.settings.show_lengths {
-        return Vec::new();
-    }
+/// Length labels: `(centre, text, ink)` for every edge with lengths on,
+/// otherwise for the selected edges and the edges beside selected points.
+/// Each sits just outside its edge, clear of the line.
+pub fn length_labels(s: &State, plan: Plan, size: [f32; 2]) -> Vec<([f32; 2], String, Color)> {
     let u = s.settings.lengths();
     let mut out = Vec::new();
-    for piece in &s.pattern.pieces {
-        for seg in 0..piece.segment_count() {
-            let p = plan.to_screen(piece.eval_segment(seg, 0.5));
-            if p[0] < -40.0 || p[1] < -20.0 || p[0] > size[0] + 40.0 || p[1] > size[1] + 20.0 {
+    for (pi, piece) in s.pattern.pieces.iter().enumerate() {
+        let n = piece.segment_count();
+        // Outward is to the right of travel on a counter-clockwise outline (Y up).
+        let side = if piece.closed && piece.area() < 0.0 { -1.0 } else { 1.0 };
+        for seg in 0..n {
+            let picked = s.sel.segments.contains(&(pi, seg)) || near_selected_point(s, pi, seg, n, piece.closed);
+            if !s.settings.show_lengths && !picked {
                 continue;
             }
-            out.push((p, u.format(piece.segment_length(seg))));
+            let mid = piece.eval_segment(seg, 0.5);
+            let p = plan.to_screen(mid);
+            if p[0] < -60.0 || p[1] < -30.0 || p[0] > size[0] + 60.0 || p[1] > size[1] + 30.0 {
+                continue;
+            }
+            let t = piece.eval_segment(seg, 0.55) - piece.eval_segment(seg, 0.45);
+            let len = t.x.hypot(t.y);
+            // Screen Y runs down, so the outward normal's Y flips.
+            let nrm = if len > 1e-9 { [(t.y * side / len) as f32, (t.x * side / len) as f32] } else { [0.0, -1.0] };
+            let label = u.format(piece.segment_length(seg));
+            let [w, h] = tag_size(&label);
+            // Far enough along the normal that the box clears the line.
+            let d = nrm[0].abs() * w / 2.0 + nrm[1].abs() * h / 2.0 + 4.0;
+            let ink = if picked { theme::accent() } else { theme::muted() };
+            out.push(([p[0] + nrm[0] * d, p[1] + nrm[1] * d], label, ink));
             if out.len() > 300 {
                 return out;
             }
         }
     }
     out
+}
+
+/// Whether outline segment `seg` of piece `pi` (of `n`) starts or ends at
+/// a selected point.
+fn near_selected_point(s: &State, pi: usize, seg: usize, n: usize, closed: bool) -> bool {
+    s.sel.points.iter().any(|r| r.piece == pi && r.line.is_none() && (r.point == seg || (closed && (r.point + n - 1) % n == seg) || (!closed && r.point == seg + 1)))
+}
+
+/// A length tag's size in points: [`crate::MONO_SMALL`] digits plus padding.
+pub fn tag_size(label: &str) -> [f32; 2] {
+    [label.chars().count() as f32 * 6.6 + 10.0, 18.0]
 }
 
 /// How far (points) a fill's simplified edge may stray from the outline.

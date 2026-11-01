@@ -45,6 +45,10 @@ use tools::{Drawing, History, Tool};
 pub const DRAPE_MARK: u32 = 0xD0;
 const SAMPLE: &str = include_str!("../../../examples/sewing.json");
 pub const MONO: TextStyle = TextStyle::new(12.5, 400.0).mono();
+/// Interface size bounds and the step Ctrl+Shift+Plus / Minus moves by.
+pub const MIN_SCALE: f64 = 0.7;
+pub const MAX_SCALE: f64 = 2.0;
+pub const SCALE_STEP: f64 = 0.1;
 pub const MONO_SMALL: TextStyle = TextStyle::new(11.0, 400.0).mono();
 
 pub fn drape_key(id: usize) -> String {
@@ -95,6 +99,9 @@ pub struct State {
     /// Pointer travel already applied to a drape camera in this drag.
     orbit_seen: [f32; 2],
     show_strain: bool,
+    /// The inspector shows settings while the selection is still what it
+    /// was when they were opened; selecting something else shows it.
+    settings_for: Option<inspector::Subject>,
     fabric: FabricPreset,
     sim_settings: SimSettings,
     /// No drape thread (the stress scene, for clean frame timings).
@@ -164,12 +171,18 @@ impl State {
             spread_pivot: 0,
             orbit_seen: [0.0; 2],
             show_strain: false,
+            settings_for: None,
             fabric: FabricPreset::default(),
             sim_settings: SimSettings::default(),
             sim_off: false,
             sim: None,
             frame: Arc::default(),
         }
+    }
+
+    /// How large the interface draws.
+    pub fn ui_scale(&self) -> f32 {
+        self.settings.ui_scale.clamp(MIN_SCALE, MAX_SCALE) as f32
     }
 
     /// Size of the element keyed `key` as last laid out.
@@ -229,6 +242,11 @@ fn poll(s: &mut State, _: f64, _: &mut Tx) -> bool {
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
+    // The window's size first: the toolbar fits itself to it. Unknown until
+    // the first layout.
+    if let Some(size) = cx.layout_size("window") {
+        s.sizes.borrow_mut().insert("window".into(), size);
+    }
     let base = col().w_full().h_full().fill(theme::chrome())
         .child(toolbar(s))
         .child(row().w_full().grow(1.0).min_h(0.0).gap(1.0).fill(theme::line())
@@ -237,7 +255,20 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(status(s));
     let mut overlays = menu::view(s);
     overlays.extend(commands::palette(s));
-    rune_kit::root(base, overlays)
+    scaled(s, rune_kit::root(base, overlays))
+}
+
+/// The interface at the user's size: laid out in a window's worth of points
+/// divided by the scale, then drawn that much larger from the top left.
+/// Pointer handlers still get their own layout points.
+fn scaled(s: &State, ui: El) -> El {
+    let k = s.ui_scale();
+    let [w, h] = s.size("window");
+    let window = el().key("window").w_full().h_full();
+    if k == 1.0 {
+        return window.child(ui);
+    }
+    window.child(el().w(w / k).h(h / k).origin(0.0, 0.0).scale(k).child(ui))
 }
 
 fn toolbar(s: &State) -> El {
@@ -248,37 +279,48 @@ fn toolbar(s: &State) -> El {
         }
     });
     let mut tools = row().items_center().gap(2.0).padding(3.0).radius(theme::RADIUS + 2.0).fill(theme::chrome());
+    // Width in interface points: a larger interface, or a narrow window,
+    // drops the file name and shortcut letters, then the title, Undo, Redo,
+    // Open and Save (their keys and the palette still have them).
+    // Before the first layout the width isn't known: assume it's wide.
+    let width = s.sizes.borrow().get("window").map_or(f32::INFINITY, |w| w[0]) / s.ui_scale();
+    let (compact, tight) = (width < 1200.0, width < 900.0);
     for tool in if sewing { &Tool::SEWING[..] } else { &Tool::PATTERN[..] } {
-        tools = tools.child(tool_button(s, *tool));
+        tools = tools.child(tool_button(s, *tool, !compact));
     }
-    row().w_full().h(theme::TOOLBAR_H).items_center().gap(theme::PAD).px(theme::PAD).fill(theme::panel())
-        .child(row().items_center().gap(theme::GAP)
-            .child(text("clothes3d").font(type_::TITLE).color(theme::ink()))
-            .child(text(s.title()).font(MONO).color(theme::faint())))
-        .child(mode)
-        .child(tools)
-        .child(spacer())
-        .child(ui::action("undo", "Undo", s.history.can_undo(), "Ctrl+Z", State::undo))
-        .child(ui::action("redo", "Redo", s.history.can_redo(), "Ctrl+Shift+Z", State::redo))
-        .child(el().w(1.0).h(24.0).fill(theme::line()))
-        .child(ui::button_tx("open", "Open", |s, tx| commands::run(s, Command::Open, tx)))
-        .child(ui::button_tx("save", "Save", |s, tx| commands::run(s, Command::Save, tx)))
-        .child(ui::button_tx("commands", "Commands  Ctrl+K", |s, _| {
-            s.palette = Palette { open: true, ..Palette::default() };
-            s.palette.query.focused = true;
-        }))
+    let mut bar = row().w_full().h(theme::TOOLBAR_H).items_center().gap(theme::PAD).px(theme::PAD).fill(theme::panel());
+    if !tight {
+        let mut name = row().items_center().gap(theme::GAP).child(text("clothes3d").font(type_::TITLE).color(theme::ink()));
+        if !compact {
+            name = name.child(text(s.title()).font(MONO).color(theme::faint()));
+        }
+        bar = bar.child(name);
+    }
+    bar = bar.child(mode).child(tools).child(spacer());
+    if !tight {
+        bar = bar
+            .child(ui::action("undo", "Undo", s.history.can_undo(), "Ctrl+Z", State::undo))
+            .child(ui::action("redo", "Redo", s.history.can_redo(), "Ctrl+Shift+Z", State::redo))
+            .child(el().w(1.0).h(24.0).fill(theme::line()))
+            .child(ui::button_tx("open", "Open", |s, tx| commands::run(s, Command::Open, tx)))
+            .child(ui::button_tx("save", "Save", |s, tx| commands::run(s, Command::Save, tx)));
+    }
+    bar.child(ui::button_tx("commands", if compact { "Commands" } else { "Commands  Ctrl+K" }, |s, _| {
+        s.palette = Palette { open: true, ..Palette::default() };
+        s.palette.query.focused = true;
+    }))
 }
 
-fn tool_button(s: &State, tool: Tool) -> El {
+fn tool_button(s: &State, tool: Tool, shortcut: bool) -> El {
     let on = s.tool == tool;
     let (fill, ink, key_ink) = if on { (theme::accent(), theme::on_accent(), theme::on_accent()) } else { (theme::with_alpha(theme::chrome(), 0.0), theme::ink(), theme::faint()) };
     let label = format!("{} ({})", tool.label(), tool.shortcut().to_uppercase());
-    row().key(&format!("tool-{}", tool.id())).role("button").label(&label).h(32.0).px(12.0).gap(6.0).items_center().radius(theme::RADIUS).fill(fill)
+    let b = row().key(&format!("tool-{}", tool.id())).role("button").label(&label).h(32.0).px(12.0).gap(6.0).items_center().radius(theme::RADIUS).fill(fill)
         .hover(if on { theme::accent() } else { theme::raised() })
         .help(tool.hint(s))
         .on_press(move |s: &mut State| s.set_tool(tool))
-        .child(text(tool.label()).font(type_::LABEL).color(ink))
-        .child(text(tool.shortcut().to_uppercase()).font(MONO_SMALL).color(key_ink))
+        .child(text(tool.label()).font(type_::LABEL).color(ink));
+    if shortcut { b.child(text(tool.shortcut().to_uppercase()).font(MONO_SMALL).color(key_ink)) } else { b }
 }
 
 fn status(s: &State) -> El {
@@ -312,6 +354,13 @@ fn status(s: &State) -> El {
         r = r.child(text(m.clone()).font(type_::LABEL).color(theme::accent()).truncate());
     }
     r.child(spacer()).child(text(selected).font(MONO_SMALL).color(theme::ink()))
+}
+
+/// The sample with a point selected beside an uneven seam, for looking at
+/// the point card and the labels on its edges.
+fn point(s: &mut State) {
+    s.sim_off = true;
+    s.sel.select_point(PointRef { piece: 0, line: None, point: 5 }, false);
 }
 
 /// A heavy pattern for timing the editor: a grid of 64 wobbly pieces with 40
@@ -348,7 +397,7 @@ fn main() {
             setup: Some(setup),
             poll: Some(poll),
             on_key: Some(commands::on_key),
-            scenes: &[("stress", stress)],
+            scenes: &[("stress", stress), ("point", point)],
             ..AppSpec::new("clothes3d (Rune)", (1440.0, 900.0), State::from_args, view)
         },
         gfx::Gfx::default(),
