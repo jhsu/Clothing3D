@@ -88,7 +88,7 @@ pub fn shape(s: &State, pane: usize, plan: Plan, size: [f32; 2]) -> Shape {
                         .stroke_with(simplify(&cut, STROKE_TOLERANCE), true, 1.0, LineCap::Round, theme::cut_line());
                 }
             }
-            let fill = if selected { theme::selected_fill() } else { theme::paper() };
+            let fill = if selected { theme::selected_paper() } else { theme::paper() };
             // Rune triangulates fills by ear clipping on every frame, quadratic in their points:
             // a fill needs far fewer points than the outline stroked over it.
             shape = shape.fill(simplify(&outline, FILL_TOLERANCE), fill);
@@ -193,10 +193,18 @@ fn spread_pivot(s: &State, plan: Plan, shape: Shape) -> Shape {
 
 /// Edge length labels at each segment's middle, in pane-local points, for
 /// the panes to place; none past a few hundred, where they'd only clutter.
-/// Length labels: `(centre, text, ink)` for every edge with lengths on,
+/// A length label: which edge, where its centre sits, its text and ink.
+pub struct LengthLabel {
+    pub edge: (usize, usize),
+    pub at: [f32; 2],
+    pub text: String,
+    pub ink: Color,
+}
+
+/// Length labels for every edge with lengths on,
 /// otherwise for the selected edges and the edges beside selected points.
 /// Each sits just outside its edge, clear of the line.
-pub fn length_labels(s: &State, plan: Plan, size: [f32; 2]) -> Vec<([f32; 2], String, Color)> {
+pub fn length_labels(s: &State, plan: Plan, size: [f32; 2]) -> Vec<LengthLabel> {
     let u = s.settings.lengths();
     let mut out = Vec::new();
     for (pi, piece) in s.pattern.pieces.iter().enumerate() {
@@ -222,7 +230,7 @@ pub fn length_labels(s: &State, plan: Plan, size: [f32; 2]) -> Vec<([f32; 2], St
             // Far enough along the normal that the box clears the line.
             let d = nrm[0].abs() * w / 2.0 + nrm[1].abs() * h / 2.0 + 4.0;
             let ink = if picked { theme::accent() } else { theme::muted() };
-            out.push(([p[0] + nrm[0] * d, p[1] + nrm[1] * d], label, ink));
+            out.push(LengthLabel { edge: (pi, seg), at: [p[0] + nrm[0] * d, p[1] + nrm[1] * d], text: label, ink });
             if out.len() > 300 {
                 return out;
             }

@@ -110,8 +110,7 @@ pub fn pill(t: impl Into<String>, c: Color) -> El {
 /// `raw`, and Enter hands the typed text to `apply` (Esc or clicking away
 /// cancels).
 pub fn field(s: &State, key: &str, shown: String, raw: String, width: f32, apply: impl Fn(&mut State, &str) + 'static) -> El {
-    let editing = s.field.key.as_deref() == Some(key) && s.field.edit.focused;
-    if editing {
+    if editing(s, key) {
         return TextInput::new(&s.field.edit)
             .width(Some(width))
             .height(28.0)
@@ -137,12 +136,20 @@ pub fn field(s: &State, key: &str, shown: String, raw: String, width: f32, apply
     let key_owned = key.to_string();
     el().key(key).role("button").label(&shown).w(width).h(28.0).px(10.0).radius(6.0).items_center()
         .fill(theme::raised()).border(1.0, theme::line()).hover(theme::raised_hover())
-        .on_press(move |s: &mut State| {
-            let mut edit = TextEdit::new(raw.clone());
-            (edit.anchor, edit.focus, edit.focused) = (0, raw.len(), true);
-            s.field = FieldEdit { key: Some(key_owned.clone()), edit };
-        })
+        .on_press(move |s: &mut State| start_edit(s, &key_owned, &raw))
         .child(text(shown).font(MONO).color(theme::ink()).truncate())
+}
+
+/// Starts typing into field `key`, holding `raw` all selected.
+pub fn start_edit(s: &mut State, key: &str, raw: &str) {
+    let mut edit = TextEdit::new(raw.to_string());
+    (edit.anchor, edit.focus, edit.focused) = (0, raw.len(), true);
+    s.field = FieldEdit { key: Some(key.to_string()), edit };
+}
+
+/// Whether field `key` is being typed into.
+pub fn editing(s: &State, key: &str) -> bool {
+    s.field.key.as_deref() == Some(key) && s.field.edit.focused
 }
 
 /// A length field in the user's units.

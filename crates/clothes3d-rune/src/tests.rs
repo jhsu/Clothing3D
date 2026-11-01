@@ -627,3 +627,23 @@ fn pointing_at_a_seam_row_lights_the_seam() {
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.seam_hover, None);
 }
+
+#[test]
+fn double_clicking_a_length_label_types_a_new_length() {
+    let mut rt = runtime();
+    rt.update(|s, _| s.settings.show_lengths = true);
+    rt.frame(1.0 / 60.0);
+    let (x, y) = rt.find("length-0-0-4").expect("the label on s4");
+    for _ in 0..2 {
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.sel.segments, [(0, 4)], "the label's edge is selected");
+    assert!(ui::editing(&rt.state, "length-0-0-4"), "typing in place");
+    typed(&mut rt, "150");
+    key(&mut rt, rune::Key::Enter, rune::Mods::default());
+    assert!((rt.state.pattern.pieces[0].segment_length(4) - 150.0).abs() < 1e-6);
+    assert!(rt.find("length-0-0-4").is_some(), "back to a label");
+}

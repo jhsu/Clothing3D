@@ -42,6 +42,9 @@ pub fn ink() -> Color { srgb(0xE6E8EB) }
 pub fn accent() -> Color { srgb(0x7AA2FF) }
 pub fn on_accent() -> Color { srgb(0x0E1424) }
 pub fn selected_fill() -> Color { srgb(0x283452) }
+/// A selected piece: paper with a faint accent tint, so its points and
+/// handles stay the brightest thing on it.
+pub fn selected_paper() -> Color { srgb(0x30364A) }
 pub fn cut_line() -> Color { srgb(0x5E6470) }
 /// The seam allowance band between the sewing line and the cut line.
 pub fn allowance() -> Color { srgb(0x25272C) }

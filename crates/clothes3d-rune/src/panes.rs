@@ -3,6 +3,7 @@
 //! them. Document, selection and tool state are shared; cameras, hover and
 //! drags are per pane.
 
+use clothes3d_core::model::Polycurve;
 use clothes3d_drape::OrbitCamera;
 use clothes3d_drape::glam::{Vec2, Vec3};
 use rune::tok::type_;
@@ -292,9 +293,8 @@ fn pattern_body(s: &State, cx: &mut Cx<State>, id: usize) -> El {
             .on_wheel(edit::pane_wheel(id))
             .on_magnify(edit::pane_magnify(id))
             .on_secondary_press_local(crate::menu::open(id)));
-    for (p, label, ink) in plan::length_labels(s, plan, size) {
-        let [w, h] = plan::tag_size(&label);
-        body = body.child(tag([p[0] - w / 2.0, p[1] - h / 2.0], label, ink));
+    for l in plan::length_labels(s, plan, size) {
+        body = body.child(length_label(s, id, l));
     }
     if let Some(bar) = crate::actions::view(s, id, plan, size) {
         body = body.child(bar);
@@ -315,6 +315,33 @@ fn pattern_body(s: &State, cx: &mut Cx<State>, id: usize) -> El {
         }
     }
     body
+}
+
+/// An edge's length on the canvas: a click selects the edge, a double-click
+/// types a new length in place (Enter sets it, Esc cancels).
+fn length_label(s: &State, pane: usize, l: plan::LengthLabel) -> El {
+    let (pi, seg) = l.edge;
+    let key = key_for(pane, pi, seg);
+    if crate::ui::editing(s, &key) {
+        const W: f32 = 112.0;
+        let field = crate::ui::length(s, &key, s.pattern.pieces[pi].segment_length(seg), move |s, v| s.set_segment_length(pi, seg, v));
+        return el().absolute(l.at[0] - W / 2.0, l.at[1] - 14.0).w(W).child(field);
+    }
+    let [w, h] = plan::tag_size(&l.text);
+    let raw = s.settings.lengths().number(s.pattern.pieces[pi].segment_length(seg));
+    el().key(&key).role("button").label(&l.text).absolute(l.at[0] - w / 2.0, l.at[1] - h / 2.0)
+        .px(5.0).py(1.0).radius(4.0).fill(theme::with_alpha(theme::chrome(), 0.85)).hover(theme::raised())
+        .help("Double-click to type a length")
+        .on_press_tx(move |s: &mut State, tx| s.sel.select_segment(pi, seg, tx.mods().shift))
+        .on_double_press(move |s: &mut State| {
+            s.sel.select_segment(pi, seg, false);
+            crate::ui::start_edit(s, &key_for(pane, pi, seg), &raw);
+        })
+        .child(text(l.text).font(crate::MONO_SMALL).color(l.ink))
+}
+
+fn key_for(pane: usize, pi: usize, seg: usize) -> String {
+    format!("length-{pane}-{pi}-{seg}")
 }
 
 /// A small label with its top-left corner at `p`, ignoring the pointer.
