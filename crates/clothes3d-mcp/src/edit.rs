@@ -5,10 +5,10 @@
 use rmcp::schemars::{self, JsonSchema};
 use serde::Deserialize;
 
-use crate::curves::{CurveEdit, HandleSide};
-use crate::model::{InternalLine, Isometry, LineKind, Pattern, Piece, Point, PointKind, Polycurve, Vec2};
-use crate::sewing::{EdgeSpan, OutlinePos, Seam, sew_proportionally};
-use crate::units::Units;
+use clothes3d_core::curves::{CurveEdit, HandleSide};
+use clothes3d_core::model::{InternalLine, Isometry, LineKind, Pattern, Piece, Point, PointKind, Polycurve, Vec2};
+use clothes3d_core::sewing::{EdgeSpan, OutlinePos, Seam, sew_proportionally};
+use clothes3d_core::units::Units;
 
 /// A length or coordinate: a number in the user's current units, or a string
 /// that may name its unit (`"90mm"`, `"9 cm"`, `"3 1/2 in"`, `"5/8\""`).
@@ -807,14 +807,14 @@ impl Edit {
                     pattern.pieces[i].arrangement = None;
                     return Ok(Outcome::piece(i));
                 };
-                if crate::drape::body::arrangement_point(point).is_none() {
-                    let ids: Vec<&str> = crate::drape::body::arrangement_points().iter().map(|p| p.id).collect();
+                if clothes3d_drape::body::arrangement_point(point).is_none() {
+                    let ids: Vec<&str> = clothes3d_drape::body::arrangement_points().iter().map(|p| p.id).collect();
                     return Err(format!("no arrangement point {point:?}; the form has {}", ids.join(", ")));
                 }
                 if e.rotation.is_some_and(|r| !r.is_finite()) {
                     return Err("rotation must be a finite number".into());
                 }
-                let a = crate::model::Arrangement {
+                let a = clothes3d_core::model::Arrangement {
                     point: point.clone(),
                     offset: e.offset.as_ref().map(|o| o.mm(u)).transpose()?.unwrap_or_default(),
                     rotation: e.rotation.unwrap_or(0.0),
@@ -1235,8 +1235,8 @@ mod tests {
         let seam = p.seams[0];
         assert_eq!(seam.b.line, Some(p.pieces[0].internals[0].id));
         assert!((seam.b.length(&p.pieces) - 60.0).abs() < 1e-9);
-        let f = crate::mcp::report::Fmt { units: Units::Millimeters };
-        assert_eq!(crate::mcp::report::seam(f, &p, 0, 1.0)["b"]["line"], 0);
+        let f = crate::report::Fmt { units: Units::Millimeters };
+        assert_eq!(crate::report::seam(f, &p, 0, 1.0)["b"]["line"], 0);
         // Lines that don't exist, or positions off the line, are errors.
         for bad in [
             serde_json::json!({"op": "add_seam", "a": {"piece": 1, "segment": 0}, "b": {"piece": 0, "line": 3, "segment": 0}}),

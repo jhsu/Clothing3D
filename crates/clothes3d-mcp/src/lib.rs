@@ -1,16 +1,19 @@
-//! MCP server built into the desktop app, so AI agents can edit the open
-//! pattern live. Serves Streamable HTTP on `127.0.0.1:<port>/mcp`; each tool
-//! call is handed to the UI thread, applied as one undo step and repainted.
+//! The clothes3d MCP server, shared by the desktop front ends, so AI agents
+//! can edit the open pattern live. Serves Streamable HTTP on
+//! `127.0.0.1:<port>/mcp`; each tool call is handed to the UI thread as a
+//! [`Job`] on the app's [`Host`], applied as one undo step and repainted.
 
 mod edit;
 mod render;
 mod report;
 
-use std::sync::mpsc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine;
-use eframe::egui;
+use clothes3d_core::model::Pattern;
+use clothes3d_core::units::Units;
+use clothes3d_drape::DrapeSim;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock};
 use rmcp::schemars::{self, JsonSchema};
@@ -21,12 +24,31 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use crate::app::App;
 pub use edit::{Edit, EditEnv, Outcome, PieceRef, apply_all as apply_edits};
 pub use report::Fmt;
 
+/// The editor as tool calls see it, on its UI thread.
+pub trait Host {
+    fn pattern(&self) -> &Pattern;
+    /// The user's display units.
+    fn units(&self) -> Units;
+    fn seam_tolerance(&self) -> f64;
+    /// Whether setting a segment's length moves its start rather than its end.
+    fn length_moves_start(&self) -> bool;
+    /// Replace the pattern as one undo step; `label` says what the agent did.
+    fn commit(&mut self, label: &str, pattern: Pattern);
+    /// The selection, as `{piece, points: [{piece, point}], segments: [{piece, segment}], seams}`.
+    fn selection(&self) -> Value;
+    /// The drape, if a 3D view is running it.
+    fn drape(&mut self) -> Option<&mut DrapeSim>;
+    fn gravity(&self) -> bool;
+    fn set_gravity(&mut self, on: bool);
+    /// Undo (or redo); false if there was nothing to do.
+    fn undo(&mut self, redo: bool) -> bool;
+}
+
 /// Work for the UI thread.
-pub type Job = Box<dyn FnOnce(&mut App) + Send>;
+pub type Job = Box<dyn FnOnce(&mut dyn Host) + Send>;
 
 /// How long a tool call waits for the UI thread. Frames stop while the
 /// window is hidden on some compositors, so don't wait forever.
@@ -35,18 +57,18 @@ const UI_TIMEOUT: Duration = Duration::from_secs(10);
 /// A running server; dropping it shuts the server down.
 pub struct McpServer {
     pub port: u16,
-    jobs: mpsc::Receiver<Job>,
     cancel: CancellationToken,
 }
 
 impl McpServer {
-    pub fn start(port: u16, ctx: egui::Context) -> Result<Self, String> {
+    /// Listen on `port`, handing each tool call's work to `dispatch`, which
+    /// must get it run on the UI thread soon (queue it and wake the loop).
+    pub fn start(port: u16, dispatch: impl Fn(Job) + Send + Sync + 'static) -> Result<Self, String> {
         let listener = std::net::TcpListener::bind(("127.0.0.1", port))
             .map_err(|e| format!("MCP server couldn't listen on port {port}: {e}"))?;
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-        let (tx, jobs) = mpsc::channel();
         let cancel = CancellationToken::new();
-        let tools = Tools { tool_router: Tools::tool_router(), jobs: tx, ctx };
+        let tools = Tools { tool_router: Tools::tool_router(), dispatch: Arc::new(dispatch) };
         let config = StreamableHttpServerConfig::default()
             .enforce_origin_validation() // no browser pages
             .with_cancellation_token(cancel.clone());
@@ -72,16 +94,11 @@ impl McpServer {
                 });
             })
             .map_err(|e| e.to_string())?;
-        Ok(Self { port, jobs, cancel })
+        Ok(Self { port, cancel })
     }
 
     pub fn url(&self) -> String {
         format!("http://127.0.0.1:{}/mcp", self.port)
-    }
-
-    /// Requests waiting for the UI thread.
-    pub fn pending(&self) -> Vec<Job> {
-        self.jobs.try_iter().collect()
     }
 }
 
@@ -91,13 +108,67 @@ impl Drop for McpServer {
     }
 }
 
+// ------------------------------------------------------------------ hosts
+
+fn fmt(host: &dyn Host) -> Fmt {
+    Fmt { units: host.units() }
+}
+
+/// Apply agent edits to a copy of the pattern; on success it replaces the
+/// pattern as one undo step, on failure nothing changes.
+fn apply(host: &mut dyn Host, label: &str, edits: &[Edit]) -> Result<Outcome, String> {
+    let env = EditEnv { units: host.units(), length_moves_start: host.length_moves_start() };
+    let mut next = host.pattern().clone();
+    // Agent input reaches core code that indexes freely; never take the app down with it.
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| apply_edits(edits, &mut next, &env)))
+        .unwrap_or_else(|_| Err("internal error while editing; nothing was changed".into()))?;
+    host.commit(label, next);
+    Ok(outcome)
+}
+
+/// Control the drape (reset, simulate or pause it; gravity on or off) and
+/// report its latest frame. Fails while no 3D view is open.
+fn drape(host: &mut dyn Host, action: Option<&str>, gravity: Option<bool>) -> Result<Value, String> {
+    let f = fmt(host);
+    if host.drape().is_none() {
+        return Err("no 3D view is open; the drape runs only while one is".into());
+    }
+    if let Some(on) = gravity {
+        host.set_gravity(on);
+    }
+    let on = host.gravity();
+    let sim = host.drape().expect("checked above");
+    match action {
+        None => {}
+        Some("reset") => sim.reset(),
+        Some("simulate") => sim.set_paused(false),
+        Some("pause") => sim.set_paused(true),
+        Some(other) => return Err(format!("unknown action {other:?}: use reset, simulate or pause")),
+    }
+    let frame = sim.frame();
+    Ok(json!({
+        "units": f.name(),
+        "paused": sim.paused(),
+        "gravity": on,
+        "time": frame.sim_time,
+        "sewing": frame.sewing,
+        "aligning": frame.aligning,
+        "settled_after": frame.settled_after,
+        "open_seams": frame.seam_gaps.iter().map(|g| json!({
+            "seam": g.seam,
+            "widest": f.len(g.widest as f64 * 1e3),
+            "twisted": g.twisted,
+            "through_body": g.through_body,
+        })).collect::<Vec<_>>(),
+    }))
+}
+
 // ------------------------------------------------------------------ tools
 
 #[derive(Clone)]
 struct Tools {
     tool_router: rmcp::handler::server::router::tool::ToolRouter<Self>,
-    jobs: mpsc::Sender<Job>,
-    ctx: egui::Context,
+    dispatch: Arc<dyn Fn(Job) + Send + Sync>,
 }
 
 fn fail(msg: impl Into<String>) -> CallToolResult {
@@ -109,15 +180,12 @@ fn ok_json(v: &Value) -> CallToolResult {
 }
 
 impl Tools {
-    /// Run `f` on the UI thread with the app and wait for its result.
-    async fn on_ui<R: Send + 'static>(&self, f: impl FnOnce(&mut App) -> R + Send + 'static) -> Result<R, ErrorData> {
+    /// Run `f` on the UI thread with the host and wait for its result.
+    async fn on_ui<R: Send + 'static>(&self, f: impl FnOnce(&mut dyn Host) -> R + Send + 'static) -> Result<R, ErrorData> {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        self.jobs
-            .send(Box::new(move |app| {
-                let _ = tx.send(f(app));
-            }))
-            .map_err(|_| ErrorData::internal_error("clothes3d is shutting down", None))?;
-        self.ctx.request_repaint();
+        (self.dispatch)(Box::new(move |host| {
+            let _ = tx.send(f(host));
+        }));
         match tokio::time::timeout(UI_TIMEOUT, rx).await {
             Ok(Ok(r)) => Ok(r),
             Ok(Err(_)) => Err(ErrorData::internal_error("clothes3d dropped the request", None)),
@@ -129,8 +197,8 @@ impl Tools {
     }
 
     async fn edit(&self, label: &'static str, edits: Vec<Edit>) -> Result<CallToolResult, ErrorData> {
-        self.on_ui(move |app| match app.mcp_edit(label, &edits) {
-            Ok(out) => ok_json(&app.mcp_outcome(&out)),
+        self.on_ui(move |host| match apply(host, label, &edits) {
+            Ok(out) => ok_json(&outcome_json(fmt(host), host.pattern(), &out, host.seam_tolerance())),
             Err(e) => fail(e),
         })
         .await
@@ -191,7 +259,7 @@ impl Tools {
     /// the seam tolerance. Start here.
     #[tool(annotations(read_only_hint = true))]
     async fn get_pattern(&self) -> Result<CallToolResult, ErrorData> {
-        self.on_ui(|app| ok_json(&app.mcp_overview())).await
+        self.on_ui(|host| ok_json(&overview(host))).await
     }
 
     /// One piece in full: points (x, y, kind turn/curve, Bézier handle
@@ -199,7 +267,7 @@ impl Tools {
     /// Segment i runs from point i to point i+1 (the last closes the outline).
     #[tool(annotations(read_only_hint = true))]
     async fn get_piece(&self, Parameters(p): Parameters<GetPiece>) -> Result<CallToolResult, ErrorData> {
-        self.on_ui(move |app| match app.mcp_piece(&p.piece) {
+        self.on_ui(move |host| match piece_json(fmt(host), host.pattern(), &p.piece) {
             Ok(v) => ok_json(&v),
             Err(e) => fail(e),
         })
@@ -210,7 +278,7 @@ impl Tools {
     /// seam), so requests like "lengthen this edge" can be resolved.
     #[tool(annotations(read_only_hint = true))]
     async fn get_selection(&self) -> Result<CallToolResult, ErrorData> {
-        self.on_ui(|app| ok_json(&app.mcp_selection())).await
+        self.on_ui(|host| ok_json(&host.selection())).await
     }
 
     /// PNG picture of the pattern (or one piece), Y up, with point indices,
@@ -220,17 +288,17 @@ impl Tools {
     #[tool(annotations(read_only_hint = true))]
     async fn render(&self, Parameters(p): Parameters<Render>) -> Result<CallToolResult, ErrorData> {
         let snapshot = self
-            .on_ui(move |app| {
-                let piece = p.piece.as_ref().map(|r| r.resolve(app.pattern())).transpose()?;
+            .on_ui(move |host| {
+                let piece = p.piece.as_ref().map(|r| r.resolve(host.pattern())).transpose()?;
                 Ok::<_, String>((
-                    app.pattern().clone(),
+                    host.pattern().clone(),
                     render::RenderOptions {
                         piece,
                         point_labels: p.point_labels,
                         segment_labels: p.segment_labels,
                         seams: p.seams,
                         size: p.size.unwrap_or(1024),
-                        units: app.mcp_units(),
+                        units: host.units(),
                     },
                 ))
             })
@@ -533,7 +601,7 @@ impl Tools {
     /// last frame, so call again with no action to see a reset take effect.
     #[tool]
     async fn drape(&self, Parameters(p): Parameters<DrapeControl>) -> Result<CallToolResult, ErrorData> {
-        self.on_ui(move |app| match app.mcp_drape(p.action.as_deref(), p.gravity) {
+        self.on_ui(move |host| match drape(host, p.action.as_deref(), p.gravity) {
             Ok(v) => ok_json(&v),
             Err(e) => fail(e),
         })
@@ -543,14 +611,14 @@ impl Tools {
     /// Undo the last change (the agent's or the user's).
     #[tool]
     async fn undo(&self) -> Result<CallToolResult, ErrorData> {
-        self.on_ui(|app| if app.mcp_undo(false) { ok_json(&app.mcp_overview()) } else { fail("nothing to undo") })
+        self.on_ui(|host| if host.undo(false) { ok_json(&overview(host)) } else { fail("nothing to undo") })
             .await
     }
 
     /// Redo the last undone change.
     #[tool]
     async fn redo(&self) -> Result<CallToolResult, ErrorData> {
-        self.on_ui(|app| if app.mcp_undo(true) { ok_json(&app.mcp_overview()) } else { fail("nothing to redo") })
+        self.on_ui(|host| if host.undo(true) { ok_json(&overview(host)) } else { fail("nothing to redo") })
             .await
     }
 }
@@ -572,7 +640,7 @@ impl rmcp::ServerHandler for Tools {}
 
 /// The reply for a successful edit: what was created, the updated pieces in
 /// full, and seams on them that no longer match.
-pub fn outcome_json(app_units: Fmt, pattern: &crate::model::Pattern, out: &Outcome, tolerance: f64) -> Value {
+fn outcome_json(app_units: Fmt, pattern: &Pattern, out: &Outcome, tolerance: f64) -> Value {
     let mut v = json!({ "units": app_units.name() });
     if let Some((kind, index)) = out.created {
         v["created"] = json!({ kind: index });
@@ -592,11 +660,11 @@ pub fn outcome_json(app_units: Fmt, pattern: &crate::model::Pattern, out: &Outco
     v
 }
 
-pub fn overview_json(f: Fmt, pattern: &crate::model::Pattern, tolerance: f64) -> Value {
-    report::overview(f, pattern, tolerance)
+fn overview(host: &dyn Host) -> Value {
+    report::overview(fmt(host), host.pattern(), host.seam_tolerance())
 }
 
-pub fn piece_json(f: Fmt, pattern: &crate::model::Pattern, piece: &PieceRef) -> Result<Value, String> {
+fn piece_json(f: Fmt, pattern: &Pattern, piece: &PieceRef) -> Result<Value, String> {
     let i = piece.resolve(pattern)?;
     let mut v = report::piece_detail(f, pattern, i);
     v["units"] = f.name().into();

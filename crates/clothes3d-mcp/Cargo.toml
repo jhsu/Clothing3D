@@ -1,0 +1,19 @@
+[package]
+name = "clothes3d-mcp"
+description = "The clothes3d MCP server: live pattern editing for AI agents, shared by the desktop front ends"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ab_glyph = "0.2.32"
+axum = { version = "0.8.9", default-features = false, features = ["tokio", "http1"] }
+base64 = "0.23.1"
+clothes3d-core.workspace = true
+clothes3d-drape.workspace = true
+rmcp = { version = "3.5.1", features = ["server", "macros", "transport-streamable-http-server"] }
+serde.workspace = true
+serde_json.workspace = true
+tiny-skia = "0.12.0"
+tokio = { version = "1.53.3", features = ["rt-multi-thread", "net", "sync", "macros", "time"] }
+tokio-util = "0.7.20"

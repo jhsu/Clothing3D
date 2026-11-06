@@ -4,9 +4,8 @@
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, PremultipliedColorU8, Stroke, Transform};
 
-use crate::model::{Pattern, PointKind, Polycurve, Vec2};
-use crate::theme;
-use crate::units::Units;
+use clothes3d_core::model::{Pattern, PointKind, Polycurve, Vec2};
+use clothes3d_core::units::Units;
 
 pub struct RenderOptions {
     /// Only this piece (and seams touching it), or everything.
@@ -131,8 +130,24 @@ fn blend(dst: PremultipliedColorU8, color: Color, coverage: f32) -> Premultiplie
     .unwrap_or(dst)
 }
 
-fn skia(c: eframe::egui::Color32) -> Color {
-    Color::from_rgba8(c.r(), c.g(), c.b(), c.a())
+/// The light pattern-paper palette, as in the desktop app's theme.
+mod theme {
+    pub const UI_FONT: &[u8] = include_bytes!("../../../assets/fonts/inter-tight/InterTight[wght].ttf");
+    pub const PAPER: u32 = 0xFFFFFF;
+    pub const MUTED: u32 = 0x5F6267;
+    pub const INK: u32 = 0x1C1E21;
+    pub const ALLOWANCE: u32 = 0xF1F3F7;
+    pub const CUT_LINE: u32 = 0xAEB4BF;
+    /// Seam identity colors; no blue, which means "selected" in the editors.
+    const SEAMS: [u32; 6] = [0xD6453A, 0xD99A1E, 0x2A9D8F, 0x8B5CC4, 0x5E8C3A, 0x8C6A4F];
+
+    pub fn seam(i: usize) -> u32 {
+        SEAMS[i % SEAMS.len()]
+    }
+}
+
+fn skia(rgb: u32) -> Color {
+    Color::from_rgba8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8, 255)
 }
 
 /// A "nice" scale-bar length in mm, near a fifth of `span_mm`.
@@ -202,7 +217,7 @@ pub fn render_png(pattern: &Pattern, opts: &RenderOptions) -> Result<Vec<u8>, St
                 c.stroke(&path, seg_ink, 1.25, true);
             }
             if opts.point_labels {
-                let (x, y) = c.to_px(crate::sewing::point_at_fraction(&pts, 0.5));
+                let (x, y) = c.to_px(clothes3d_core::sewing::point_at_fraction(&pts, 0.5));
                 c.label(&format!("L{li}"), (x, y), seg_ink, FONT_PX - 1.0);
             }
         }
@@ -244,7 +259,7 @@ pub fn render_png(pattern: &Pattern, opts: &RenderOptions) -> Result<Vec<u8>, St
                     let (nx, ny) = (-dy / len * 8.0, dx / len * 8.0);
                     c.line((a.0 - nx, a.1 - ny), (a.0 + nx, a.1 + ny), color, 2.5);
                 }
-                let mid = crate::sewing::point_at_fraction(&pts, 0.5);
+                let mid = clothes3d_core::sewing::point_at_fraction(&pts, 0.5);
                 let (x, y) = c.to_px(mid);
                 c.label(&format!("seam {si}"), (x, y - 12.0), color, FONT_PX);
             }
@@ -302,11 +317,11 @@ pub fn render_png(pattern: &Pattern, opts: &RenderOptions) -> Result<Vec<u8>, St
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::units::MM_PER_INCH;
+    use clothes3d_core::units::MM_PER_INCH;
 
     #[test]
     fn renders_example_png() {
-        let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/sewing.json")).unwrap();
+        let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/sewing.json")).unwrap();
         let pattern: Pattern = serde_json::from_str(&text).unwrap();
         let opts = RenderOptions {
             piece: None,

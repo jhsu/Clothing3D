@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::curves::{CurveEdit, HandleSide};
 use crate::drape::{DrapeRenderer, DrapeSim, FabricPreset, SimSettings};
-use crate::mcp::{self, McpServer};
+use crate::mcp::McpServer;
 use crate::dxf;
 use crate::palette::{Entry, Palette};
 use crate::settings::Settings;
@@ -3387,49 +3387,33 @@ impl App {
             job(self);
         }
     }
+}
 
-    pub(crate) fn pattern(&self) -> &Pattern {
+impl clothes3d_mcp::Host for App {
+    fn pattern(&self) -> &Pattern {
         &self.pattern
     }
 
-    pub(crate) fn mcp_units(&self) -> Units {
+    fn units(&self) -> Units {
         self.settings.units
     }
 
-    fn mcp_fmt(&self) -> mcp::Fmt {
-        mcp::Fmt { units: self.settings.units }
+    fn seam_tolerance(&self) -> f64 {
+        self.settings.seam_tolerance
     }
 
-    /// Apply agent edits to a copy of the pattern; on success it replaces the
-    /// pattern as one undo step, on failure nothing changes.
-    pub(crate) fn mcp_edit(&mut self, label: &str, edits: &[mcp::Edit]) -> Result<mcp::Outcome, String> {
-        let env = mcp::EditEnv { units: self.settings.units, length_moves_start: self.settings.length_moves_start };
-        let mut next = self.pattern.clone();
-        // Agent input reaches core code that indexes freely; never take the app down with it.
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            mcp::apply_edits(edits, &mut next, &env)
-        }))
-        .unwrap_or_else(|_| Err("internal error while editing; nothing was changed".into()))?;
+    fn length_moves_start(&self) -> bool {
+        self.settings.length_moves_start
+    }
+
+    fn commit(&mut self, label: &str, pattern: Pattern) {
         self.checkpoint();
-        self.pattern = next;
+        self.pattern = pattern;
         self.after_history_change();
         self.status = format!("AI agent: {label}");
-        Ok(outcome)
     }
 
-    pub(crate) fn mcp_outcome(&self, out: &mcp::Outcome) -> serde_json::Value {
-        mcp::outcome_json(self.mcp_fmt(), &self.pattern, out, self.settings.seam_tolerance)
-    }
-
-    pub(crate) fn mcp_overview(&self) -> serde_json::Value {
-        mcp::overview_json(self.mcp_fmt(), &self.pattern, self.settings.seam_tolerance)
-    }
-
-    pub(crate) fn mcp_piece(&self, piece: &mcp::PieceRef) -> Result<serde_json::Value, String> {
-        mcp::piece_json(self.mcp_fmt(), &self.pattern, piece)
-    }
-
-    pub(crate) fn mcp_selection(&self) -> serde_json::Value {
+    fn selection(&self) -> serde_json::Value {
         serde_json::json!({
             "piece": self.selected_piece,
             "points": self.selected_points.iter().map(|r| serde_json::json!({"piece": r.piece, "point": r.point})).collect::<Vec<_>>(),
@@ -3438,44 +3422,19 @@ impl App {
         })
     }
 
-    /// Undo (or redo); `false` if there was nothing to do.
-    /// Control the drape (reset, simulate or pause it; gravity on or off)
-    /// and report its latest frame. Fails while no 3D view is open.
-    pub(crate) fn mcp_drape(&mut self, action: Option<&str>, gravity: Option<bool>) -> Result<serde_json::Value, String> {
-        if self.drape.is_none() {
-            return Err("no 3D view is open; the drape runs only while one is".into());
-        }
-        if let Some(on) = gravity {
-            self.sim_settings.gravity = on;
-        }
-        let f = self.mcp_fmt();
-        let sim = self.drape.as_mut().unwrap();
-        match action {
-            None => {}
-            Some("reset") => sim.reset(),
-            Some("simulate") => sim.set_paused(false),
-            Some("pause") => sim.set_paused(true),
-            Some(other) => return Err(format!("unknown action {other:?}: use reset, simulate or pause")),
-        }
-        let frame = sim.frame();
-        Ok(serde_json::json!({
-            "units": f.name(),
-            "paused": sim.paused(),
-            "gravity": self.sim_settings.gravity,
-            "time": frame.sim_time,
-            "sewing": frame.sewing,
-            "aligning": frame.aligning,
-            "settled_after": frame.settled_after,
-            "open_seams": frame.seam_gaps.iter().map(|g| serde_json::json!({
-                "seam": g.seam,
-                "widest": f.len(g.widest as f64 * 1e3),
-                "twisted": g.twisted,
-                "through_body": g.through_body,
-            })).collect::<Vec<_>>(),
-        }))
+    fn drape(&mut self) -> Option<&mut DrapeSim> {
+        self.drape.as_mut()
     }
 
-    pub(crate) fn mcp_undo(&mut self, redo: bool) -> bool {
+    fn gravity(&self) -> bool {
+        self.sim_settings.gravity
+    }
+
+    fn set_gravity(&mut self, on: bool) {
+        self.sim_settings.gravity = on;
+    }
+
+    fn undo(&mut self, redo: bool) -> bool {
         let stack = if redo { &self.redo } else { &self.undo };
         if stack.is_empty() {
             return false;

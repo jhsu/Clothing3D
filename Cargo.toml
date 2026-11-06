@@ -11,6 +11,7 @@ license = "MIT"
 [workspace.dependencies]
 clothes3d-core = { path = "crates/clothes3d-core" }
 clothes3d-drape = { path = "crates/clothes3d-drape" }
+clothes3d-mcp = { path = "crates/clothes3d-mcp" }
 clothes3d-sim = { path = "crates/clothes3d-sim" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
@@ -23,21 +24,15 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-ab_glyph = "0.2.32"
-axum = { version = "0.8.9", default-features = false, features = ["tokio", "http1"] }
-base64 = "0.23.1"
 bytemuck = { version = "1", features = ["derive"] }
 clothes3d-core.workspace = true
 clothes3d-drape.workspace = true
+clothes3d-mcp.workspace = true
 clothes3d-sim.workspace = true
 eframe = { version = "0.36.2", features = ["persistence"] }
 rfd = "0.17.2"
-rmcp = { version = "3.5.1", features = ["server", "macros", "transport-streamable-http-server"] }
 serde.workspace = true
 serde_json.workspace = true
-tiny-skia = "0.12.0"
-tokio = { version = "1.53.3", features = ["rt-multi-thread", "net", "sync", "macros"] }
-tokio-util = "0.7.20"
 
 [dev-dependencies]
 ron = "0.12"
@@ -45,7 +40,7 @@ ron = "0.12"
 [profile.dev]
 debug = "line-tables-only"   # backtraces keep file:line; no variable inspection in a debugger
 
-[profile.dev.package.*]
+[profile.dev.package."*"]
 debug = false
 
 # The simulation is far too slow unoptimized; keep it fast in debug builds.

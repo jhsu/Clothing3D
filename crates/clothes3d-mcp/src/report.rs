@@ -2,9 +2,9 @@
 
 use serde_json::{Value, json};
 
-use crate::model::{LineKind, Pattern, Piece, Point, PointKind, Polycurve, Vec2};
-use crate::sewing::EdgeSpan;
-use crate::units::Units;
+use clothes3d_core::model::{LineKind, Pattern, Piece, Point, PointKind, Polycurve, Vec2};
+use clothes3d_core::sewing::EdgeSpan;
+use clothes3d_core::units::Units;
 
 /// Converts mm to the reply's units, rounded to keep replies short.
 #[derive(Clone, Copy)]
@@ -154,7 +154,7 @@ pub fn piece_detail(f: Fmt, pattern: &Pattern, i: usize) -> Value {
 }
 
 fn span(f: Fmt, pattern: &Pattern, s: &EdgeSpan) -> Value {
-    let pos = |p: crate::sewing::OutlinePos| json!({ "segment": p.seg, "t": (p.t * 1e4).round() / 1e4 });
+    let pos = |p: clothes3d_core::sewing::OutlinePos| json!({ "segment": p.seg, "t": (p.t * 1e4).round() / 1e4 });
     let mut v = json!({
         "piece": s.piece,
         "piece_name": pattern.pieces[s.piece].name,
