@@ -9,16 +9,16 @@ use crate::edit::PointRef;
 use crate::inspector::{Subject, bend_outward, subject};
 use crate::plan::Plan;
 use crate::tools::Tool;
-use crate::{State, theme, ui};
+use crate::{State, motion, theme, ui};
 
 const HEIGHT: f32 = 40.0;
-/// Space between the bar and the selection, clear of the length labels
-/// just outside its edges.
-const GAP: f32 = 34.0;
+/// Distances from the selection the bar tries, nearest first, above and
+/// then below it, taking the first clear of every length label.
+const GAPS: [f32; 4] = [14.0, 34.0, 58.0, 90.0];
 
 /// The bar for pattern pane `id` (drawn with `plan`, `size` points), when
 /// there's a selection to act on and nothing else going on.
-pub fn view(s: &State, id: usize, plan: Plan, size: [f32; 2]) -> Option<El> {
+pub fn view(s: &State, id: usize, plan: Plan, size: [f32; 2], labels: &[crate::plan::LengthLabel]) -> Option<El> {
     let quiet = s.drag.is_none() && s.menu.is_none() && s.drawing.is_none() && !s.palette.open;
     if s.active != id || !quiet || !matches!(s.tool, Tool::Select | Tool::Curve | Tool::SelectSeam) {
         return None;
@@ -29,14 +29,29 @@ pub fn view(s: &State, id: usize, plan: Plan, size: [f32; 2]) -> Option<El> {
     let (left, right, top, bottom) = (a[0].min(b[0]), a[0].max(b[0]), a[1].min(b[1]), a[1].max(b[1]));
     let width: f32 = buttons.iter().map(|(_, label, _)| label.chars().count() as f32 * 7.5 + 26.0).sum::<f32>()
         + 4.0 * (buttons.len() as f32 - 1.0) + 10.0;
-    // Above the selection, or below it when there's no room; inside the pane.
-    let x = ((left + right - width) / 2.0).clamp(8.0, (size[0] - width - 8.0).max(8.0));
-    let y = if top - GAP - HEIGHT >= 8.0 { top - GAP - HEIGHT } else { (bottom + GAP).min(size[1] - HEIGHT - 8.0) };
     if right < 0.0 || left > size[0] || bottom < 0.0 || top > size[1] {
         return None;
     }
+    // Centered over the selection, inside the pane, as close as it goes
+    // without covering a length label; above it if there's room.
+    let x = ((left + right - width) / 2.0).clamp(8.0, (size[0] - width - 8.0).max(8.0));
+    let labels: Vec<[f32; 4]> = labels.iter()
+        .map(|l| {
+            let [w, h] = crate::plan::tag_size(&l.text);
+            [l.at[0] - w / 2.0, l.at[1] - h / 2.0, w, h]
+        })
+        .collect();
+    let clear = |y: f32| labels.iter().all(|r| r[0] > x + width || r[0] + r[2] < x || r[1] > y + HEIGHT || r[1] + r[3] < y);
+    let fits = |y: f32| y >= 8.0 && y + HEIGHT <= size[1] - 8.0;
+    let above = GAPS.map(|g| top - g - HEIGHT);
+    let below = GAPS.map(|g| bottom + g);
+    let y = above.iter().chain(&below).copied().find(|&y| fits(y) && clear(y))
+        .or_else(|| above.iter().chain(&below).copied().find(|&y| fits(y)))
+        .unwrap_or((bottom + GAPS[0]).min(size[1] - HEIGHT - 8.0));
+    // It moves with the selection exactly, and grows out of the side facing it.
     let mut bar = row().key("action-bar").absolute(x, y).h(HEIGHT).items_center().gap(4.0).px(5.0).radius(theme::RADIUS + 2.0)
-        .fill(theme::raised()).border(1.0, theme::line_strong());
+        .fill(theme::raised()).border(1.0, theme::line_strong())
+        .instant_changes().transition(motion::pop(y > top));
     for (key, label, f) in buttons {
         bar = bar.child(ui::button(key, &label, f));
     }

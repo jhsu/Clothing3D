@@ -29,7 +29,7 @@ pub fn note(t: impl Into<String>) -> El {
 
 /// A small caps section header with an optional count.
 pub fn section(name: &str, count: Option<String>) -> El {
-    let mut r = row().w_full().items_center().gap(theme::GAP).pt(theme::PAD + 4.0).pb(4.0)
+    let mut r = row().w_full().items_center().gap(theme::GAP).pt(theme::PAD + 2.0).pb(2.0)
         .child(text(name).font(type_::LABEL).color(theme::faint()));
     if let Some(c) = count {
         r = r.child(text(c).font(type_::LABEL).color(theme::faint()));
@@ -37,11 +37,10 @@ pub fn section(name: &str, count: Option<String>) -> El {
     r
 }
 
-/// A label on the left, controls on the right.
+/// A label in the label column, its value just right of it.
 pub fn prop(label: &str, value: El) -> El {
     row().w_full().min_h(theme::ROW_H).items_center().gap(theme::GAP)
-        .child(text(label).font(type_::BODY).color(theme::muted()))
-        .child(spacer())
+        .child(text(label).font(type_::BODY).color(theme::muted()).w(theme::LABEL_W).truncate())
         .child(value)
 }
 
@@ -113,7 +112,7 @@ pub fn field(s: &State, key: &str, shown: String, raw: String, width: f32, apply
     if editing(s, key) {
         return TextInput::new(&s.field.edit)
             .width(Some(width))
-            .height(28.0)
+            .height(26.0)
             .text_style(MONO)
             .on_edit(|s: &mut State| &mut s.field.edit)
             .on_submit(move |s: &mut State, tx: &mut Tx| {
@@ -134,7 +133,7 @@ pub fn field(s: &State, key: &str, shown: String, raw: String, width: f32, apply
             .key(key);
     }
     let key_owned = key.to_string();
-    el().key(key).role("button").label(&shown).w(width).h(28.0).px(10.0).radius(6.0).items_center()
+    el().key(key).role("button").label(&shown).w(width).h(26.0).px(10.0).radius(6.0).items_center()
         .fill(theme::raised()).border(1.0, theme::line()).hover(theme::raised_hover())
         .on_press(move |s: &mut State| start_edit(s, &key_owned, &raw))
         .child(text(shown).font(MONO).color(theme::ink()).truncate())

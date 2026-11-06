@@ -12,6 +12,8 @@ const SIZE: (f32, f32) = (1280.0, 800.0);
 fn runtime() -> Runtime<State> {
     let mut rt = Runtime::new(State::new(), view, SIZE, Env { system_dark: false, scale: 2.0 });
     rt.on_key = Some(commands::on_key);
+    // The app's own tweens step in poll.
+    rt.poll = Some(poll);
     // The first frame lays out; the second fits the pattern to its laid-out pane.
     rt.frame(0.0);
     rt.frame(1.0 / 60.0);
@@ -178,6 +180,8 @@ fn stress_frame_times() {
 
     let at = window_at(&rt, outline(0, 0).get(&rt.state.pattern).pos);
     run(&mut rt, "idle frames", &|_, _| {});
+    // A drape frame, a tween elsewhere, a status message: the view runs, the pattern view doesn't change.
+    run(&mut rt, "view runs, pattern unchanged", &|rt, i| rt.update(move |s: &mut State, _: &mut Tx| s.status = Some(format!("tick {i}"))));
     run(&mut rt, "hover over empty paper (no change)", &|rt, i| rt.pointer_move(at.0 + 300.0 + (i % 7) as f32, at.1 + 300.0));
     rt.pointer_move(at.0, at.1);
     rt.pointer_down(at.0, at.1);
@@ -201,9 +205,43 @@ fn stress_frame_times() {
     let size = rt.state.size("pattern-0");
     let t = Instant::now();
     for _ in 0..50 {
-        std::hint::black_box(plan::shape(&rt.state, 0, rt.state.plan(0), size));
+        std::hint::black_box(plan::base(&rt.state, 0, rt.state.plan(0), size));
     }
     println!("{:<34} {:6.2} ms", "building the pattern shape", t.elapsed().as_secs_f64() * 1000.0 / 50.0);
+    let time = |name: &str, f: &dyn Fn()| {
+        let t = Instant::now();
+        for _ in 0..50 {
+            f();
+        }
+        println!("{:<34} {:6.3} ms", name, t.elapsed().as_secs_f64() * 1000.0 / 50.0);
+    };
+    let st = &rt.state;
+    time("the pane's plan (fit)", &|| { std::hint::black_box(st.plan(0)); });
+    time("length labels", &|| { std::hint::black_box(plan::length_labels(st, st.plan(0), size)); });
+    let labels = plan::length_labels(st, st.plan(0), size);
+    time("action bar", &|| { std::hint::black_box(actions::view(st, 0, st.plan(0), size, &labels)); });
+    time("pattern revision", &|| { std::hint::black_box(st.pattern_revision()); });
+    // What a view pays to find every layer unchanged.
+    time("every layer's version", &|| {
+        let plan = st.plan(0);
+        let n = st.pattern.pieces.len();
+        let mut h = std::hash::DefaultHasher::new();
+        std::hash::Hash::hash(&plan::grid_version(st, plan, size), &mut h);
+        std::hash::Hash::hash(&plan::seams_version(st, 0, plan), &mut h);
+        for pi in 0..n {
+            std::hash::Hash::hash(&plan::piece_version(st, 0, pi, plan), &mut h);
+            std::hash::Hash::hash(&plan::points_version(st, 0, pi, plan), &mut h);
+        }
+        std::hint::black_box(std::hash::Hasher::finish(&h));
+    });
+    // The panels around the canvas, which every view builds again.
+    for (name, f) in [("building the inspector", inspector::view as fn(&State) -> El), ("building the toolbar", toolbar), ("building the status bar", status)] {
+        let t = Instant::now();
+        for _ in 0..50 {
+            std::hint::black_box(f(&rt.state));
+        }
+        println!("{:<34} {:6.2} ms", name, t.elapsed().as_secs_f64() * 1000.0 / 50.0);
+    }
 }
 
 fn click(rt: &mut Runtime<State>, at: (f32, f32)) {
@@ -249,7 +287,9 @@ fn the_draw_tool_draws_a_closed_piece_and_undo_takes_it_back_step_by_step() {
     for c in corners {
         click(&mut rt, c);
     }
-    click(&mut rt, corners[0]);
+    // The first point as drawn: snapping may have moved it off the click.
+    let first = window_at(&rt, rt.state.pattern.pieces.last().unwrap().points[0].pos);
+    click(&mut rt, first);
     let piece = rt.state.pattern.pieces.last().unwrap();
     assert_eq!(rt.state.pattern.pieces.len(), before.pieces.len() + 1);
     assert!(piece.closed && piece.points.len() == 3, "{} points, closed {}", piece.points.len(), piece.closed);
@@ -646,4 +686,229 @@ fn double_clicking_a_length_label_types_a_new_length() {
     key(&mut rt, rune::Key::Enter, rune::Mods::default());
     assert!((rt.state.pattern.pieces[0].segment_length(4) - 150.0).abs() < 1e-6);
     assert!(rt.find("length-0-0-4").is_some(), "back to a label");
+}
+
+#[test]
+fn the_action_bar_keeps_clear_of_length_labels() {
+    let mut rt = runtime();
+    for r in [outline(0, 5), outline(0, 2), outline(1, 0)] {
+        rt.update(move |s, _| s.sel.select_point(r, false));
+        rt.frame(1.0 / 60.0);
+        let (bar, _) = rt.presented("action-bar").expect("the point's bar");
+        let plan = rt.state.plan(0);
+        let size = rt.state.size("pattern-0");
+        let (o, _) = rt.presented("pattern-0").unwrap();
+        for l in plan::length_labels(&rt.state, plan, size) {
+            let [w, h] = plan::tag_size(&l.text);
+            let (x, y) = (o[0] + l.at[0] - w / 2.0, o[1] + l.at[1] - h / 2.0);
+            let apart = x > bar[0] + bar[2] || x + w < bar[0] || y > bar[1] + bar[3] || y + h < bar[1];
+            assert!(apart, "the bar for {r:?} covers {}", l.text);
+        }
+    }
+}
+
+#[test]
+fn the_corner_bar_splits_and_closes_and_the_status_zoom_fits() {
+    let mut rt = runtime();
+    assert!(rt.find("close-0").is_none(), "the only pane can't close");
+    let at = rt.find("right-0").expect("split right");
+    click(&mut rt, at);
+    let at = rt.find("close-0").expect("two panes, each closable");
+    click(&mut rt, at);
+    assert_eq!(rt.state.layout.panes().count(), 1);
+
+    let id = rt.state.layout.panes().next().unwrap().id;
+    rt.update(move |s, _| s.active = id);
+    rt.frame(1.0 / 60.0);
+    let fitted = rt.state.plan(id);
+    rt.update(move |s, _| s.layout.set_plan(id, Plan { zoom: fitted.zoom * 2.0, ..fitted }));
+    rt.frame(1.0 / 60.0);
+    let at = rt.find("status-zoom").expect("zoom readout");
+    click(&mut rt, at);
+    assert!((rt.state.plan(id).zoom - fitted.zoom).abs() < 1e-9, "clicking the zoom fits the pattern again");
+}
+
+#[test]
+fn agents_edit_through_the_host_as_one_undo_step() {
+    use clothes3d_mcp::Host;
+    let mut rt = runtime();
+    let mut next = rt.state.pattern.clone();
+    next.pieces[0].name = "Agent".into();
+    Host::commit(&mut rt.state, "rename piece", next);
+    assert_eq!(rt.state.pattern.pieces[0].name, "Agent");
+    assert!(Host::undo(&mut rt.state, false));
+    assert_ne!(rt.state.pattern.pieces[0].name, "Agent");
+    assert!(Host::undo(&mut rt.state, true));
+    assert_eq!(rt.state.pattern.pieces[0].name, "Agent");
+    assert_eq!(Host::selection(&rt.state)["points"], serde_json::json!([]));
+}
+
+#[test]
+fn the_window_title_marks_unsaved_changes_until_undone() {
+    let mut rt = runtime();
+    assert_eq!(rt.state.shown_title, "Untitled — clothes3d (Rune)");
+    let from = window_at(&rt, outline(0, 0).get(&rt.state.pattern).pos);
+    drag(&mut rt, from, (from.0 + 37.0, from.1 + 23.0));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.shown_title, "Untitled • — clothes3d (Rune)");
+    undo(&mut rt);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.shown_title, "Untitled — clothes3d (Rune)");
+}
+
+
+#[test]
+fn fit_eases_the_view_and_the_length_labels_stay_on_their_edges() {
+    let mut rt = runtime();
+    let at = window_at(&rt, outline(0, 1).get(&rt.state.pattern).pos);
+    click(&mut rt, at);
+    let fit = rt.state.plan(0);
+    rt.update(|s: &mut State, tx: &mut Tx| {
+        tx.instant();
+        s.layout.set_plan(0, Plan { top_left: fit.top_left + Vec2::new(-20.0, 5.0), zoom: fit.zoom * 0.6 });
+    });
+    rt.frame(1.0 / 60.0);
+    let panned = rt.state.plan(0);
+    key(&mut rt, rune::Key::Text("f".into()), rune::Mods::default());
+    let size = rt.state.size("pattern-0");
+    let o = origin(&rt);
+    let mut seen = Vec::new();
+    for _ in 0..30 {
+        let plan = rt.state.plan(0);
+        seen.push(plan.zoom);
+        for l in plan::length_labels(&rt.state, plan, size) {
+            let (r, _) = rt.presented(&format!("length-0-{}-{}", l.edge.0, l.edge.1)).expect("label drawn");
+            let w = plan::tag_size(&l.text)[0];
+            assert!((r[0] - (o[0] + l.at[0] - w / 2.0)).abs() < 0.5, "label off its edge mid-fit");
+        }
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(seen[0] > panned.zoom && seen[0] < fit.zoom, "the first frame is part way");
+    assert!(seen.windows(2).all(|w| w[1] >= w[0]), "zooming in steadily");
+    // An ease-out: over half way in the first quarter of the time.
+    let half = (panned.zoom * fit.zoom).sqrt();
+    assert!(seen[4] > half, "{} by frame 4, half is {half}", seen[4]);
+    assert_eq!(rt.state.plan(0), fit, "it lands on the fit");
+    assert!(rt.state.fitting.is_empty());
+}
+
+#[test]
+fn a_drape_camera_turns_to_a_preset_unless_a_hand_takes_it() {
+    let mut rt = runtime();
+    rt.update(|s: &mut State, _: &mut Tx| s.layout.set_kind(0, true));
+    rt.frame(1.0 / 60.0);
+    let yaw = |rt: &Runtime<State>| rt.state.layout.drapes().next().unwrap().1.yaw;
+    let start = yaw(&rt);
+    rt.update(|s: &mut State, _: &mut Tx| s.turn_camera(0, std::f32::consts::PI));
+    rt.frame(1.0 / 60.0);
+    let first = yaw(&rt);
+    // The short way round, whichever that is, and moving from the first frame.
+    let short = (std::f32::consts::PI - start).rem_euclid(std::f32::consts::TAU).min((start - std::f32::consts::PI).rem_euclid(std::f32::consts::TAU));
+    assert!(first != start && (first - start).abs() < short, "part way round: {start} -> {first}");
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(yaw(&rt), std::f32::consts::PI, "lands on the preset exactly");
+    assert!(rt.state.turning.is_empty());
+
+    // Orbiting mid-turn keeps the orbit.
+    rt.update(|s: &mut State, _: &mut Tx| s.turn_camera(0, 0.0));
+    rt.frame(1.0 / 60.0);
+    rt.update(|s: &mut State, _: &mut Tx| s.layout.cam_mut(0).unwrap().yaw = 1.0);
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(yaw(&rt), 1.0);
+}
+
+/// Each layer of the pattern drawing and its memo version, as the pane builds them.
+fn layers(s: &State) -> Vec<(String, u64, rune::Shape)> {
+    use std::hash::{Hash, Hasher};
+    let hash = |v: &dyn Fn(&mut std::hash::DefaultHasher)| {
+        let mut h = std::hash::DefaultHasher::new();
+        v(&mut h);
+        h.finish()
+    };
+    let (plan, size) = (s.plan(0), s.size("pattern-0"));
+    let mut out = vec![("grid".into(), hash(&|h| plan::grid_version(s, plan, size).hash(h)), plan::grid(s, plan, size))];
+    for pi in 0..s.pattern.pieces.len() {
+        out.push((format!("piece-{pi}"), hash(&|h| plan::piece_version(s, 0, pi, plan).hash(h)), plan::piece_layer(s, 0, pi, plan)));
+        out.push((format!("points-{pi}"), hash(&|h| plan::points_version(s, 0, pi, plan).hash(h)), plan::points_layer(s, 0, pi, plan)));
+    }
+    out.push(("seams".into(), hash(&|h| plan::seams_version(s, 0, plan).hash(h)), plan::seams_layer(s, 0, plan)));
+    out
+}
+
+/// A memoised layer is drawn again only when its version changes, so any
+/// input a layer reads but its version leaves out shows a stale drawing.
+/// Through hovering, picking, dragging, nudging, sewing, settings and undo,
+/// two moments with the same version must draw the same.
+#[test]
+fn every_layer_version_covers_what_the_layer_draws() {
+    let mut rt = runtime();
+    let mut seen: HashMap<(String, u64), rune::Shape> = HashMap::new();
+    let mut moments = 0;
+    let mut check = |rt: &Runtime<State>| {
+        moments += 1;
+        for (layer, version, shape) in layers(&rt.state) {
+            match seen.get(&(layer.clone(), version)) {
+                Some(before) => assert!(*before == shape, "{layer} drew differently under one version (moment {moments})"),
+                None => drop(seen.insert((layer, version), shape)),
+            }
+        }
+    };
+    let [x0, y0] = origin(&rt);
+    let [w, h] = rt.state.size("pattern-0");
+    let sweep = |rt: &mut Runtime<State>, check: &mut dyn FnMut(&Runtime<State>)| {
+        // Over points, edges, handles, seams, lines and paper alike.
+        for j in 0..24 {
+            for i in 0..36 {
+                rt.pointer_move(x0 + w * (i as f32 + 0.5) / 36.0, y0 + h * (j as f32 + 0.5) / 24.0);
+                rt.frame(1.0 / 60.0);
+                check(rt);
+            }
+        }
+        // And exactly onto every point.
+        for (_, p) in edit::all_points(&rt.state.pattern.clone()) {
+            let at = window_at(rt, p.pos);
+            rt.pointer_move(at.0, at.1);
+            rt.frame(1.0 / 60.0);
+            check(rt);
+        }
+    };
+    sweep(&mut rt, &mut check);
+    // Pick things: a point, an edge (whose handles then show), a piece, a seam's row.
+    let p = window_at(&rt, outline(0, 1).get(&rt.state.pattern).pos);
+    click(&mut rt, p);
+    check(&rt);
+    sweep(&mut rt, &mut check);
+    let e = on_edge(&rt, 1, 1, 0.5);
+    click(&mut rt, e);
+    check(&rt);
+    sweep(&mut rt, &mut check);
+    drag(&mut rt, p, (p.0 + 30.0, p.1 + 12.0));
+    check(&rt);
+    key(&mut rt, rune::Key::Right, rune::Mods::default());
+    check(&rt);
+    // The pattern's card lists the seams; pointing at a row lights its seam.
+    rt.update(|s: &mut State, _: &mut Tx| s.sel = Selection::default());
+    rt.frame(1.0 / 60.0);
+    check(&rt);
+    let (x, y) = rt.find("seam-row-1").expect("seam row");
+    rt.pointer_move(x, y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.seam_hover, Some(1));
+    check(&rt);
+    rt.update(|s: &mut State, _: &mut Tx| s.settings.show_allowance = !s.settings.show_allowance);
+    rt.frame(1.0 / 60.0);
+    check(&rt);
+    sweep(&mut rt, &mut check);
+    undo(&mut rt);
+    undo(&mut rt);
+    check(&rt);
+    // Sewing draws seams up front and hides points.
+    key(&mut rt, rune::Key::Tab, rune::Mods::default());
+    check(&rt);
+    sweep(&mut rt, &mut check);
+    assert!(seen.len() > 40, "only {} layer versions seen", seen.len());
 }

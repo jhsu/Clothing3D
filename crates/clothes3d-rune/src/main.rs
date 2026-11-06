@@ -13,8 +13,11 @@ mod actions;
 mod commands;
 mod edit;
 mod gfx;
+mod icons;
 mod inspector;
+mod mcp;
 mod menu;
+mod motion;
 mod ops;
 mod panes;
 mod plan;
@@ -31,7 +34,7 @@ use std::sync::Arc;
 
 use clothes3d_core::model::{Pattern, Piece, Point, PointKind, Vec2};
 use clothes3d_core::settings::Settings;
-use clothes3d_drape::{DrapeFrame, DrapeSim, FabricPreset, SimSettings};
+use clothes3d_drape::{DrapeFrame, DrapeSim, FabricPreset, OrbitCamera, SimSettings};
 use rune::tok::type_;
 use rune::{AppSpec, Cx, El, TextStyle, Tx, Waker, col, el, row, spacer, text};
 
@@ -60,6 +63,11 @@ pub struct State {
     pattern: Pattern,
     /// Where the pattern was opened from or last saved to.
     file: Option<PathBuf>,
+    /// The pattern as it is in `file`, or as an untitled one started: any
+    /// difference is unsaved, marked in the window title.
+    saved: Pattern,
+    /// The window title last set.
+    shown_title: String,
     settings: Settings,
     /// Write settings changes to the user's settings file (off in tests).
     settings_persist: bool,
@@ -105,6 +113,8 @@ pub struct State {
     settings_for: Option<inspector::Subject>,
     /// The seam whose inspector row the pointer is over, lit on the canvas.
     seam_hover: Option<usize>,
+    /// The pane the pointer is over: its corner bar shows in full.
+    pane_hover: Option<usize>,
     fabric: FabricPreset,
     sim_settings: SimSettings,
     /// No drape thread (the stress scene, for clean frame timings).
@@ -113,6 +123,19 @@ pub struct State {
     frame: Arc<DrapeFrame>,
     /// The pattern as of the last [`State::send_pattern`].
     synced: Pattern,
+    /// The MCP server for AI agents.
+    agent: mcp::Agent,
+    /// The pattern as of the last [`State::pattern_revision`], and its number.
+    revision: RefCell<(Pattern, u64)>,
+    /// Each piece as of the last [`State::piece_revision`], with its number,
+    /// and the last number given.
+    piece_revisions: RefCell<(Vec<(Piece, u64)>, u64)>,
+    /// The frame clock as of the last poll (s), for the tweens below.
+    now: f64,
+    /// Pattern panes easing into framing every piece: from where they were.
+    fitting: HashMap<usize, motion::Tween<Plan>>,
+    /// Drape panes' cameras turning to a preset view.
+    turning: HashMap<usize, (motion::Tween<OrbitCamera>, OrbitCamera)>,
 }
 
 impl State {
@@ -122,19 +145,22 @@ impl State {
         let mut s = State::new();
         let args: Vec<String> = std::env::args().skip(1).collect();
         // Headless runs read the user's settings but never write them or the session.
-        let headless = args.iter().any(|a| a == "--snap" || a == "--script" || a == "--scene");
+        // Nor do windowed scenes (fixtures) or `--native --script` runs, which Rune
+        // counts as windowed.
+        let headless = rune::is_headless() || args.iter().any(|a| a == "--scene" || a == "--script");
         let (settings, error) = Settings::load();
         (s.settings, s.settings_persist, s.status) = (settings, !headless, error);
         // A pattern file comes first, before Rune's own flags (`--script x.json` is not one).
         // Without one, and outside headless runs, the last session comes back.
         if let Some(path) = args.first().filter(|a| !a.starts_with('-')) {
-            let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path}: {e}"));
-            s.pattern = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{path}: {e}"));
+            s.pattern = ops::read_pattern(path.as_ref()).unwrap_or_else(|e| panic!("{path}: {e}"));
+            s.saved = s.pattern.clone();
             s.file = Some(path.into());
-        } else if !headless {
-            s.restore_session();
+        } else if !headless && s.restore_session() {
+            // Unsaved edits may have come back with it: compare against its file
+            // as it is on disk (an untitled session is all unsaved).
+            s.saved = s.file.as_deref().and_then(|f| ops::read_pattern(f).ok()).unwrap_or_default();
         }
-        s.pattern.assign_piece_ids();
         s.synced = s.pattern.clone();
         s
     }
@@ -146,6 +172,9 @@ impl State {
         pattern.assign_piece_ids();
         State {
             synced: pattern.clone(),
+            saved: pattern.clone(),
+            shown_title: String::new(),
+            agent: mcp::Agent::default(),
             pattern,
             file: None,
             settings: Settings::default(),
@@ -176,17 +205,50 @@ impl State {
             show_strain: false,
             settings_for: None,
             seam_hover: None,
+            pane_hover: None,
             fabric: FabricPreset::default(),
             sim_settings: SimSettings::default(),
             sim_off: false,
             sim: None,
             frame: Arc::default(),
+            now: 0.0,
+            revision: RefCell::default(),
+            piece_revisions: RefCell::default(),
+            fitting: HashMap::new(),
+            turning: HashMap::new(),
         }
     }
 
     /// How large the interface draws.
     pub fn ui_scale(&self) -> f32 {
         self.settings.ui_scale.clamp(MIN_SCALE, MAX_SCALE) as f32
+    }
+
+    /// A number that changes whenever the pattern does, for [`rune::memo`]
+    /// versions. Edits change the pattern in many places, so it's found by
+    /// comparing with the pattern last seen.
+    pub fn pattern_revision(&self) -> u64 {
+        let mut seen = self.revision.borrow_mut();
+        if seen.0 != self.pattern {
+            seen.0.clone_from(&self.pattern);
+            seen.1 += 1;
+        }
+        seen.1
+    }
+
+    /// [`State::pattern_revision`] for piece `pi` alone: a new number when it
+    /// changes, or a different piece comes to be at `pi`.
+    pub fn piece_revision(&self, pi: usize) -> u64 {
+        let Some(piece) = self.pattern.pieces.get(pi) else { return 0 };
+        let (seen, last) = &mut *self.piece_revisions.borrow_mut();
+        if seen.len() <= pi {
+            seen.resize_with(pi + 1, || (Piece::new(String::new()), 0));
+        }
+        if seen[pi].1 == 0 || seen[pi].0 != *piece {
+            *last += 1;
+            seen[pi] = (piece.clone(), *last);
+        }
+        seen[pi].1
     }
 
     /// Size of the element keyed `key` as last laid out.
@@ -205,7 +267,14 @@ impl State {
     fn plan(&self, pane: usize) -> Plan {
         match self.layout.get(pane).map(|p| p.kind) {
             Some(Kind::Pattern(Some(plan))) => plan,
-            _ => Plan::fit(&self.pattern, self.size(&format!("pattern-{pane}"))),
+            _ => {
+                let size = self.size(&format!("pattern-{pane}"));
+                let fit = Plan::fit(&self.pattern, size);
+                match self.fitting.get(&pane) {
+                    Some(t) => motion::lerp_plan(t.from, fit, size, t.progress(self.now)),
+                    None => fit,
+                }
+            }
         }
     }
 
@@ -228,6 +297,7 @@ impl State {
 
 /// Starts the drape thread, waking the window whenever a frame is ready.
 fn setup(s: &mut State, wake: Waker) {
+    s.sync_agent(Some(wake.clone()));
     if s.sim_off {
         return;
     }
@@ -236,13 +306,28 @@ fn setup(s: &mut State, wake: Waker) {
     s.sim = Some(sim);
 }
 
-/// Takes the newest drape frame; true when there was one.
-fn poll(s: &mut State, _: f64, _: &mut Tx) -> bool {
-    let Some(sim) = &s.sim else { return false };
+/// Runs agents' tool calls and takes the newest drape frame; true when
+/// either changed anything.
+fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    s.now = now;
+    let agents = s.run_agent_jobs() | s.step_tweens(tx);
+    // Poll starts every frame, so this follows edits, saves and opens made in the last one.
+    let title = s.window_title();
+    if title != s.shown_title {
+        tx.set_title(title.clone());
+        s.shown_title = title;
+    }
+    let Some(sim) = &s.sim else { return agents };
     let frame = sim.frame();
-    let fresh = !Arc::ptr_eq(&frame, &s.frame);
+    if Arc::ptr_eq(&frame, &s.frame) {
+        return agents;
+    }
+    // Every new frame moves the cloth in the drape panes (drawn by `gfx`, which
+    // Rune's idle check can't see). With none open, only the status line shows
+    // the drape, and only when its phase changes.
+    let phase = drape_phase(s);
     s.frame = frame;
-    fresh
+    s.layout.drapes().next().is_some() || drape_phase(s) != phase || agents
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
@@ -251,7 +336,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(size) = cx.layout_size("window") {
         s.sizes.borrow_mut().insert("window".into(), size);
     }
-    let base = col().w_full().h_full().fill(theme::chrome())
+    let base = col().w_full().h_full().fill(theme::chrome()).motion(motion::QUICK)
         .child(toolbar(s))
         .child(row().w_full().grow(1.0).min_h(0.0).gap(1.0).fill(theme::line())
             .child(panes::view(s, cx))
@@ -284,14 +369,17 @@ fn toolbar(s: &State) -> El {
     });
     let mut tools = row().items_center().gap(2.0).padding(3.0).radius(theme::RADIUS + 2.0).fill(theme::chrome());
     // Width in interface points: a larger interface, or a narrow window,
-    // drops the file name and shortcut letters, then the title, Undo, Redo,
+    // drops the file name and shortcut keys, then the title, tool names,
     // Open and Save (their keys and the palette still have them).
     // Before the first layout the width isn't known: assume it's wide.
     let width = s.sizes.borrow().get("window").map_or(f32::INFINITY, |w| w[0]) / s.ui_scale();
-    let (compact, tight) = (width < 1200.0, width < 900.0);
+    let (compact, tight) = (width < 1280.0, width < 960.0);
     for tool in if sewing { &Tool::SEWING[..] } else { &Tool::PATTERN[..] } {
-        tools = tools.child(tool_button(s, *tool, !compact));
+        tools = tools.child(tool_button(s, *tool, !tight, !compact));
     }
+    let history = row().items_center().gap(2.0)
+        .child(icon_button("undo", &icons::UNDO, "Undo (Ctrl+Z)", s.history.can_undo(), State::undo))
+        .child(icon_button("redo", &icons::REDO, "Redo (Ctrl+Shift+Z)", s.history.can_redo(), State::redo));
     let mut bar = row().w_full().h(theme::TOOLBAR_H).items_center().gap(theme::PAD).px(theme::PAD).fill(theme::panel());
     if !tight {
         let mut name = row().items_center().gap(theme::GAP).child(text("clothes3d").font(type_::TITLE).color(theme::ink()));
@@ -300,36 +388,62 @@ fn toolbar(s: &State) -> El {
         }
         bar = bar.child(name);
     }
-    bar = bar.child(mode).child(tools).child(spacer());
+    bar = bar.child(mode).child(tools).child(history).child(spacer());
     if !tight {
         bar = bar
-            .child(ui::action("undo", "Undo", s.history.can_undo(), "Ctrl+Z", State::undo))
-            .child(ui::action("redo", "Redo", s.history.can_redo(), "Ctrl+Shift+Z", State::redo))
-            .child(el().w(1.0).h(24.0).fill(theme::line()))
             .child(ui::button_tx("open", "Open", |s, tx| commands::run(s, Command::Open, tx)))
             .child(ui::button_tx("save", "Save", |s, tx| commands::run(s, Command::Save, tx)));
     }
-    bar.child(ui::button_tx("commands", if compact { "Commands" } else { "Commands  Ctrl+K" }, |s, _| {
-        s.palette = Palette { open: true, ..Palette::default() };
-        s.palette.query.focused = true;
-    }))
+    let mut commands = row().key("commands").role("button").label("Commands (Ctrl+K)").h(32.0).px(12.0).gap(8.0).items_center()
+        .radius(theme::RADIUS).fill(theme::raised()).hover(theme::raised_hover())
+        .on_press(|s: &mut State| {
+            s.palette = Palette { open: true, ..Palette::default() };
+            s.palette.query.focused = true;
+        })
+        .child(text("Commands").font(type_::LABEL).color(theme::ink()));
+    if !compact {
+        commands = commands.child(keycap("Ctrl K", false));
+    }
+    bar.child(commands)
 }
 
-fn tool_button(s: &State, tool: Tool, shortcut: bool) -> El {
+/// A tool: its icon, then its name and shortcut key when there's room.
+fn tool_button(s: &State, tool: Tool, name: bool, shortcut: bool) -> El {
     let on = s.tool == tool;
-    let (fill, ink, key_ink) = if on { (theme::accent(), theme::on_accent(), theme::on_accent()) } else { (theme::with_alpha(theme::chrome(), 0.0), theme::ink(), theme::faint()) };
+    let (fill, ink) = if on { (theme::accent(), theme::on_accent()) } else { (theme::with_alpha(theme::chrome(), 0.0), theme::ink()) };
     let label = format!("{} ({})", tool.label(), tool.shortcut().to_uppercase());
-    let b = row().key(&format!("tool-{}", tool.id())).role("button").label(&label).h(32.0).px(12.0).gap(6.0).items_center().radius(theme::RADIUS).fill(fill)
+    let mut b = row().key(&format!("tool-{}", tool.id())).role("button").label(&label).h(32.0).px(if name { 10.0 } else { 8.0 }).gap(7.0).items_center().radius(theme::RADIUS).fill(fill)
         .hover(if on { theme::accent() } else { theme::raised() })
         .help(tool.hint(s))
         .on_press(move |s: &mut State| s.set_tool(tool))
-        .child(text(tool.label()).font(type_::LABEL).color(ink));
-    if shortcut { b.child(text(tool.shortcut().to_uppercase()).font(MONO_SMALL).color(key_ink)) } else { b }
+        .child(rune::icon(icons::tool(tool), 18.0).color(ink));
+    if name {
+        b = b.child(text(tool.label()).font(type_::LABEL).color(ink));
+    }
+    if shortcut {
+        b = b.child(keycap(&tool.shortcut().to_uppercase(), on));
+    }
+    b
 }
 
-fn status(s: &State) -> El {
+/// A key's letter in a small outlined cap.
+fn keycap(key: &str, on: bool) -> El {
+    let ink = if on { theme::with_alpha(theme::on_accent(), 0.8) } else { theme::faint() };
+    row().h(18.0).min_w(18.0).px(4.0).items_center().justify_center().radius(4.0).border(1.0, theme::with_alpha(ink, 0.5))
+        .child(text(key).font(MONO_SMALL).color(ink))
+}
+
+fn icon_button(key: &str, i: &'static rune::Icon, help: &str, enabled: bool, f: fn(&mut State)) -> El {
+    let ink = if enabled { theme::ink() } else { theme::faint() };
+    let b = row().key(key).role("button").label(help).help(help).size(32.0, 32.0).items_center().justify_center().radius(theme::RADIUS)
+        .child(rune::icon(i, 18.0).color(ink));
+    if enabled { b.hover(theme::raised()).on_press(f) } else { b }
+}
+
+/// What the drape is doing, as the status line says it.
+fn drape_phase(s: &State) -> String {
     let f = &s.frame;
-    let drape = match () {
+    match () {
         _ if s.sim.is_none() => "off".to_string(),
         _ if s.sim.as_ref().is_some_and(DrapeSim::paused) => "paused".into(),
         _ if f.positions.is_empty() => "meshing…".into(),
@@ -339,7 +453,11 @@ fn status(s: &State) -> El {
             Some(t) => format!("settled after {t:.1} s"),
             None => "settling".into(),
         },
-    };
+    }
+}
+
+fn status(s: &State) -> El {
+    let drape = drape_phase(s);
     let u = s.settings.lengths();
     let selected = match (s.sel.points.len(), s.sel.piece.and_then(|i| s.pattern.pieces.get(i))) {
         _ if !s.sel.seams.is_empty() => format!("{} seam{}", s.sel.seams.len(), if s.sel.seams.len() == 1 { "" } else { "s" }),
@@ -355,9 +473,37 @@ fn status(s: &State) -> El {
         .child(text(format!("drape: {drape}")).font(MONO_SMALL).color(theme::faint()))
         .child(text(s.tool.hint(s)).font(type_::LABEL).color(theme::muted()).truncate());
     if let Some(m) = &s.status {
-        r = r.child(text(m.clone()).font(type_::LABEL).color(theme::accent()).truncate());
+        // Keyed by the message, so each new one rises in.
+        r = r.child(text(m.clone()).key(&format!("status-{m}")).font(type_::LABEL).color(theme::accent()).truncate()
+            .transition(motion::rise()));
     }
-    r.child(spacer()).child(text(selected).font(MONO_SMALL).color(theme::ink()))
+    r = r.child(spacer()).child(text(selected).font(MONO_SMALL).color(theme::ink()));
+    // The active pattern pane's grid and zoom; snapping; the agent server.
+    let id = s.active;
+    if matches!(s.layout.get(id).map(|p| p.kind), Some(Kind::Pattern(_))) {
+        let zoom = s.plan(id).zoom;
+        let (step, _) = s.settings.units.grid_steps(zoom, 8.0);
+        r = r.child(text(format!("grid {}", u.format(step))).font(MONO_SMALL).color(theme::faint()))
+            .child(status_chip("status-zoom", format!("{:.0}%", zoom * 100.0), "Fit the pattern in view (F)", theme::muted(), move |s| s.ease_fit(id)));
+    }
+    let snap = if s.settings.snap_grid { format!("snap {}", u.format(s.settings.snap_step)) } else { "snap off".into() };
+    r = r.child(status_chip("status-snap", snap, "Snap to grid (G)", if s.settings.snap_grid { theme::ink() } else { theme::faint() }, |s| {
+        s.settings.snap_grid = !s.settings.snap_grid;
+        s.save_settings();
+    }));
+    let (agent, ink, help) = match (&s.agent.server, &s.agent.error) {
+        (Some(server), _) => ("MCP", theme::muted(), format!("AI agents can connect at {}", server.url())),
+        (None, Some(e)) => ("MCP off", theme::warn(), e.clone()),
+        (None, None) => return r,
+    };
+    r.child(status_chip("status-mcp", agent.into(), &help, ink, inspector::toggle_settings))
+}
+
+/// A clickable status bar readout.
+fn status_chip(key: &str, label: String, help: &str, ink: rune::Color, f: impl Fn(&mut State) + 'static) -> El {
+    el().key(key).role("button").label(help).help(help).px(6.0).py(2.0).radius(5.0).hover(theme::raised())
+        .on_press(f)
+        .child(text(label).font(MONO_SMALL).color(ink))
 }
 
 /// The sample with a point selected beside an uneven seam, for looking at
@@ -365,6 +511,18 @@ fn status(s: &State) -> El {
 fn point(s: &mut State) {
     s.sim_off = true;
     s.sel.select_point(PointRef { piece: 0, line: None, point: 5 }, false);
+}
+
+/// The sample with its first piece selected, for the piece card.
+fn piece(s: &mut State) {
+    s.sim_off = true;
+    s.sel.piece = Some(0);
+}
+
+/// The sample with the inspector showing settings.
+fn settings(s: &mut State) {
+    s.sim_off = true;
+    s.settings_for = Some(inspector::subject(&s.sel));
 }
 
 /// The sample with its uneven seam's inspector row pointed at.
@@ -407,7 +565,7 @@ fn main() {
             setup: Some(setup),
             poll: Some(poll),
             on_key: Some(commands::on_key),
-            scenes: &[("stress", stress), ("point", point), ("seam-hover", seam_hover)],
+            scenes: &[("stress", stress), ("point", point), ("seam-hover", seam_hover), ("piece", piece), ("settings", settings)],
             ..AppSpec::new("clothes3d (Rune)", (1440.0, 900.0), State::from_args, view)
         },
         gfx::Gfx::default(),

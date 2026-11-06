@@ -52,9 +52,11 @@ pub fn subject(sel: &Selection) -> Subject {
 pub fn view(s: &State) -> El {
     let now = subject(&s.sel);
     let settings = s.settings_for == Some(now);
-    let mut body = col().w_full().padding(theme::PAD + 4.0).gap(2.0);
+    // Keyed by what it shows, so a new selection's card rises in.
+    let shown = if settings { "settings".to_string() } else { format!("{now:?}") };
+    let mut body = col().key(&format!("inspector-{shown}")).w_full().padding(theme::PAD + 4.0).gap(2.0).transition(crate::motion::replace());
     if settings {
-        body = body.child(drafting(s)).child(drape(s));
+        body = body.child(drafting(s)).child(drape(s)).child(agents(s));
     } else {
         body = body.child(match now {
             Subject::Pattern => pattern_card(s),
@@ -253,7 +255,7 @@ fn segments(s: &State, pi: usize) -> Vec<El> {
     }
     let mut out = vec![
         section("SEGMENTS", Some(n.to_string())),
-        prop("Length edits move", segmented("moves", &["End", "Start"], Some(usize::from(s.settings.length_moves_start)), |s, i| {
+        prop("Lengths move", segmented("moves", &["End", "Start"], Some(usize::from(s.settings.length_moves_start)), |s, i| {
             s.settings.length_moves_start = i == 1;
             s.save_settings();
         })),
@@ -751,10 +753,49 @@ fn toggle(s: &mut State, f: impl Fn(&mut clothes3d_core::settings::Settings) -> 
     s.save_settings();
 }
 
+/// The MCP server AI agents edit the pattern through.
+fn agents(s: &State) -> El {
+    let st = &s.settings;
+    let mut c = col().w_full().gap(2.0)
+        .child(section("AI AGENTS", None))
+        .child(switch("mcp-enabled", "Serve MCP", st.mcp_enabled, |s| {
+            toggle(s, |st| &mut st.mcp_enabled);
+            s.sync_agent(None);
+        }));
+    if !st.mcp_enabled {
+        return c.child(note("Agents can't reach clothes3d."));
+    }
+    c = c.child(prop("Port", number(s, "mcp-port", f64::from(st.mcp_port), "", |s, v| {
+        s.settings.mcp_port = v.round().clamp(1024.0, 65535.0) as u16;
+        s.save_settings();
+        s.sync_agent(None);
+    })));
+    match (&s.agent.server, &s.agent.error) {
+        (Some(server), _) => {
+            let url = server.url();
+            c.child(row().w_full().min_h(theme::ROW_H).items_center().gap(theme::GAP)
+                .child(value(url.clone()).truncate())
+                .child(spacer())
+                .child(ui::button_tx("mcp-copy", "Copy", move |s, tx| {
+                    tx.copy(url.clone());
+                    s.message("Copied the MCP address");
+                })))
+                .child(note("Agents connected here see and edit this pattern; each change is one undo step."))
+        }
+        (None, Some(e)) => c.child(colored(e.clone(), theme::warn()).wrap()),
+        (None, None) => c.child(note("Starts with the window.")),
+    }
+}
+
 /// Fabric and simulation.
 fn drape(s: &State) -> El {
     let chosen = FabricPreset::ALL.iter().position(|f| *f == s.fabric);
-    let labels: Vec<&str> = FabricPreset::ALL.iter().map(|f| f.name()).collect();
+    // Short names, so the choices fit beside their label; the note under them says more.
+    let short: Vec<String> = FabricPreset::ALL.iter().map(|f| {
+        let name = f.name().trim_start_matches("Cotton ");
+        name[..1].to_uppercase() + &name[1..]
+    }).collect();
+    let labels: Vec<&str> = short.iter().map(String::as_str).collect();
     let paused = s.sim.as_ref().is_some_and(|sim| sim.paused());
     col().w_full().gap(2.0)
         .child(section("DRAPE", None))

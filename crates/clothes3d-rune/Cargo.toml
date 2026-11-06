@@ -9,6 +9,7 @@ license.workspace = true
 bytemuck = { version = "1", features = ["derive"] }
 clothes3d-core.workspace = true
 clothes3d-drape.workspace = true
+clothes3d-mcp = { path = "../clothes3d-mcp" }
 # Vendored checkout (vendor/rune); not on crates.io.
 rune = { path = "../../vendor/rune/crates/rune", features = ["native-file-dialog"] }
 rune-kit = { path = "../../vendor/rune/crates/rune-kit" }

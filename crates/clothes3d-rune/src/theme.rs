@@ -64,7 +64,12 @@ pub fn seam(i: usize) -> Color {
 /// rune-kit's tokens derived from the same slate, chalk and blue.
 pub fn kit() -> &'static Kit {
     static KIT: OnceLock<Kit> = OnceLock::new();
-    KIT.get_or_init(|| Kit::from_palette(PaletteSeed { bg: panel(), fg: ink(), accent: accent() }))
+    KIT.get_or_init(|| {
+        let mut k = Kit::from_palette(PaletteSeed { bg: panel(), fg: ink(), accent: accent() });
+        k.motion.control = crate::motion::CONTROL;
+        k.motion.overlay = crate::motion::ENTER;
+        k
+    })
 }
 
 // Spacing, in points.
@@ -73,6 +78,7 @@ pub const PAD: f32 = 12.0;
 pub const RADIUS: f32 = 8.0;
 pub const TOOLBAR_H: f32 = 52.0;
 pub const STATUS_H: f32 = 32.0;
-pub const HEADER_H: f32 = 38.0;
 pub const INSPECTOR_W: f32 = 320.0;
-pub const ROW_H: f32 = 32.0;
+pub const ROW_H: f32 = 30.0;
+/// The inspector's label column: values line up just right of it.
+pub const LABEL_W: f32 = 96.0;

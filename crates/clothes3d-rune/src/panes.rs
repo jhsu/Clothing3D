@@ -7,10 +7,11 @@ use clothes3d_core::model::Polycurve;
 use clothes3d_drape::OrbitCamera;
 use clothes3d_drape::glam::{Vec2, Vec3};
 use rune::tok::type_;
-use rune::{Cursor, Cx, Drag, El, Phase, PointerButton, Tx, canvas, col, effect, el, row, spacer, text};
+use rune::{Curve, Cursor, Cx, Drag, El, Phase, PointerButton, Tx, canvas, col, effect, el, memo, row, text};
 
 use crate::plan::Plan;
-use crate::{DRAPE_MARK, State, drape_key, edit, plan, scene, theme};
+use crate::tools::Tool;
+use crate::{DRAPE_MARK, State, drape_key, edit, motion, plan, scene, theme};
 
 /// Smallest share a pane or column can be dragged down to.
 const MIN_SHARE: f32 = 0.08;
@@ -228,45 +229,68 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     columns
 }
 
+/// A pane: its canvas edge to edge, its controls floating in the top-right
+/// corner. With several panes, the active one has an accent outline.
 fn pane(s: &State, cx: &mut Cx<State>, p: &Pane) -> El {
+    let id = p.id;
     let body = match p.kind {
-        Kind::Pattern(_) => pattern_body(s, cx, p.id),
-        Kind::Drape(cam) => drape_body(s, cx, p.id, &cam),
+        Kind::Pattern(_) => pattern_body(s, cx, id),
+        Kind::Drape(cam) => drape_body(s, cx, id, &cam),
     };
-    col().key(&format!("pane-{}", p.id)).w_full().h(0.0).grow(p.share).fill(theme::table())
-        .child(header(s, p))
+    let several = s.layout.panes().nth(1).is_some();
+    let outline = if several && s.active == id { theme::accent() } else { theme::with_alpha(theme::accent(), 0.0) };
+    col().key(&format!("pane-{id}")).w_full().h(0.0).grow(p.share).fill(theme::table())
+        .on_hover_change(move |s: &mut State, on, _| {
+            if on {
+                s.pane_hover = Some(id);
+            } else if s.pane_hover == Some(id) {
+                s.pane_hover = None;
+            }
+        })
         .child(body)
+        .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).inert().border(1.5, outline))
+        .child(corner_bar(s, p))
 }
 
-fn header(s: &State, p: &Pane) -> El {
+/// 2D/3D, framing (Fit, or the drape's Front/Side/Back), split and close,
+/// in a small bar over the canvas's top-right corner. Faint until the pane
+/// is the active one or the pointer is over it.
+fn corner_bar(s: &State, p: &Pane) -> El {
     let id = p.id;
     let drape = matches!(p.kind, Kind::Drape(_));
-    let active = s.active == id;
-    let mut h = row().w_full().h(theme::HEADER_H).items_center().gap(6.0).px(theme::GAP).fill(theme::panel())
-        .child(chip(format!("2d-{id}"), "2D", !drape, move |s| s.layout.set_kind(id, false)))
-        .child(chip(format!("3d-{id}"), "3D", drape, move |s| s.layout.set_kind(id, true)))
-        .child(el().size(6.0, 6.0).radius(3.0).fill(if active { theme::accent() } else { theme::with_alpha(theme::accent(), 0.0) }))
-        .child(spacer());
+    let lit = s.active == id || s.pane_hover == Some(id);
+    let mut bar = row().key(&format!("pane-bar-{id}")).pin(None, Some(8.0), Some(8.0), None).h(34.0).items_center().gap(2.0).px(4.0)
+        .radius(theme::RADIUS + 2.0).fill(theme::with_alpha(theme::panel(), 0.92)).border(1.0, theme::line())
+        .opacity(if lit { 1.0 } else { 0.45 })
+        .opacity_motion(Curve::tween(0.18, motion::EASE_OUT))
+        .child(chip(format!("2d-{id}"), "2D", "Pattern view", !drape, move |s| s.layout.set_kind(id, false)))
+        .child(chip(format!("3d-{id}"), "3D", "Drape view", drape, move |s| s.layout.set_kind(id, true)))
+        .child(divider());
     if drape {
         for (name, yaw) in [("Front", 0.0), ("Side", std::f32::consts::FRAC_PI_2), ("Back", std::f32::consts::PI)] {
-            h = h.child(chip(format!("{}-{id}", name.to_lowercase()), name, false, move |s| {
-                if let Some(cam) = s.layout.cam_mut(id) {
-                    cam.look_from(yaw);
-                }
+            bar = bar.child(chip(format!("{}-{id}", name.to_lowercase()), name, &format!("Look from the {}", name.to_lowercase()), false, move |s| {
+                s.turn_camera(id, yaw);
             }));
         }
     } else {
-        h = h.child(chip(format!("fit-{id}"), "Fit", false, move |s| s.layout.reset_plan(id)));
+        bar = bar.child(chip(format!("fit-{id}"), "Fit", "Fit the pattern in view", false, move |s| s.ease_fit(id)));
     }
-    h.child(el().w(1.0).h(18.0).fill(theme::line()))
-        .child(chip(format!("right-{id}"), "Split →", false, move |s| s.active = s.layout.split(id, true).unwrap_or(id)))
-        .child(chip(format!("below-{id}"), "Split ↓", false, move |s| s.active = s.layout.split(id, false).unwrap_or(id)))
-        .child(chip(format!("close-{id}"), "×", false, move |s| s.layout.close(id)))
+    bar = bar.child(divider())
+        .child(chip(format!("right-{id}"), "→", "Split right", false, move |s| s.active = s.layout.split(id, true).unwrap_or(id)))
+        .child(chip(format!("below-{id}"), "↓", "Split below", false, move |s| s.active = s.layout.split(id, false).unwrap_or(id)));
+    if s.layout.panes().nth(1).is_some() {
+        bar = bar.child(chip(format!("close-{id}"), "×", "Close this view", false, move |s| s.layout.close(id)));
+    }
+    bar
 }
 
-fn chip(key: String, label: &str, on: bool, f: impl Fn(&mut State) + 'static) -> El {
+fn divider() -> El {
+    el().w(1.0).h(16.0).mx(2.0).fill(theme::line())
+}
+
+fn chip(key: String, label: &str, help: &str, on: bool, f: impl Fn(&mut State) + 'static) -> El {
     let (fill, ink) = if on { (theme::raised_hover(), theme::ink()) } else { (theme::with_alpha(theme::panel(), 0.0), theme::muted()) };
-    el().key(&key).role("button").label(label).px(10.0).py(5.0).radius(6.0).fill(fill)
+    el().key(&key).role("button").label(help).help(help).px(9.0).py(4.0).radius(6.0).fill(fill)
         .hover(theme::raised())
         .on_press(f)
         .child(text(label).font(type_::LABEL).color(ink))
@@ -276,7 +300,6 @@ fn pattern_body(s: &State, cx: &mut Cx<State>, id: usize) -> El {
     let key = format!("pattern-{id}");
     let size = s.note_size(cx, &key);
     let plan = s.plan(id);
-    let shape = plan::shape(s, id, plan, size);
     let cursor = match (&s.drag, s.hover) {
         (Some(edit::EditDrag::Pan { .. }), _) if s.active == id => Cursor::Grabbing,
         (Some(edit::EditDrag::Points { .. } | edit::EditDrag::Piece { .. }), _) if s.active == id => Cursor::Move,
@@ -284,19 +307,33 @@ fn pattern_body(s: &State, cx: &mut Cx<State>, id: usize) -> El {
         (_, Some((h, edit::Hit::Point(_) | edit::Hit::Handle(..)))) if h == id => Cursor::Crosshair,
         _ => Cursor::Default,
     };
+    // The drawing, in layers each built again only when what it shows
+    // changes: the view runs far more often (drape frames, typing, menus,
+    // tweens), and a drag or a hover touches one piece.
+    let layer = |shape: rune::Shape| canvas(shape).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).inert();
+    let n = s.pattern.pieces.len();
+    let mut layers = vec![memo(format!("{key}-grid"), plan::grid_version(s, plan, size), || layer(plan::grid(s, plan, size)))];
+    layers.extend((0..n).map(|pi| memo(format!("{key}-piece-{pi}"), plan::piece_version(s, id, pi, plan), || layer(plan::piece_layer(s, id, pi, plan)))));
+    layers.push(memo(format!("{key}-seams"), plan::seams_version(s, id, plan), || layer(plan::seams_layer(s, id, plan))));
+    layers.extend((0..n).map(|pi| memo(format!("{key}-points-{pi}"), plan::points_version(s, id, pi, plan), || layer(plan::points_layer(s, id, pi, plan)))));
     // A clip applies to an element's children, not its own shape: the body clips the canvas.
+    // Over the drawing, what follows the pointer, and the pane's input.
     let mut body = el().w_full().grow(1.0).clip_soft(0.0)
-        .child(canvas(shape).key(&key).w_full().h_full().cursor(cursor)
+        .children(layers)
+        .child(canvas(plan::overlay(s, id, plan)).key(&key).w_full().h_full().cursor(cursor)
             .pointer_buttons([PointerButton::Middle])
             .on_drag(edit::pane_drag(id))
             .on_pointer_move_local(edit::pane_hover(id))
             .on_wheel(edit::pane_wheel(id))
             .on_magnify(edit::pane_magnify(id))
             .on_secondary_press_local(crate::menu::open(id)));
-    for l in plan::length_labels(s, plan, size) {
+    let labels = plan::length_labels(s, plan, size);
+    // The bar keeps clear of the labels.
+    let bar = crate::actions::view(s, id, plan, size, &labels);
+    for l in labels {
         body = body.child(length_label(s, id, l));
     }
-    if let Some(bar) = crate::actions::view(s, id, plan, size) {
+    if let Some(bar) = bar {
         body = body.child(bar);
     }
     // What's being measured or typed, beside the pointer.
@@ -325,11 +362,17 @@ fn length_label(s: &State, pane: usize, l: plan::LengthLabel) -> El {
     if crate::ui::editing(s, &key) {
         const W: f32 = 112.0;
         let field = crate::ui::length(s, &key, s.pattern.pieces[pi].segment_length(seg), move |s, v| s.set_segment_length(pi, seg, v));
-        return el().absolute(l.at[0] - W / 2.0, l.at[1] - 14.0).w(W).child(field);
+        return el().key(&format!("{key}-edit")).absolute(l.at[0] - W / 2.0, l.at[1] - 14.0).w(W).child(field)
+            .instant_changes().transition(motion::pop(true));
     }
     let [w, h] = plan::tag_size(&l.text);
+    // Drawing tools click through labels onto the canvas.
+    if !matches!(s.tool, Tool::Select | Tool::Curve | Tool::SelectSeam) {
+        return tag([l.at[0] - w / 2.0, l.at[1] - h / 2.0], l.text, l.ink);
+    }
     let raw = s.settings.lengths().number(s.pattern.pieces[pi].segment_length(seg));
     el().key(&key).role("button").label(&l.text).absolute(l.at[0] - w / 2.0, l.at[1] - h / 2.0)
+        .instant_changes().transition(motion::fade())
         .px(5.0).py(1.0).radius(4.0).fill(theme::with_alpha(theme::chrome(), 0.85)).hover(theme::raised())
         .help("Double-click to type a length")
         .on_press_tx(move |s: &mut State, tx| s.sel.select_segment(pi, seg, tx.mods().shift))
@@ -346,7 +389,7 @@ fn key_for(pane: usize, pi: usize, seg: usize) -> String {
 
 /// A small label with its top-left corner at `p`, ignoring the pointer.
 fn tag(p: [f32; 2], label: String, ink: rune::Color) -> El {
-    el().absolute(p[0], p[1]).inert().px(5.0).py(1.0).radius(4.0).fill(theme::with_alpha(theme::chrome(), 0.85))
+    el().absolute(p[0], p[1]).inert().instant_changes().transition(motion::fade()).px(5.0).py(1.0).radius(4.0).fill(theme::with_alpha(theme::chrome(), 0.85))
         .child(text(label).font(crate::MONO_SMALL).color(ink))
 }
 
@@ -439,7 +482,7 @@ fn labels(s: &State, cam: &OrbitCamera, size: Vec2) -> Vec<El> {
 
 /// A dot at `p` with a label beside it.
 fn pin(p: Vec2, dot: rune::Color, label: &str, ink: rune::Color) -> El {
-    el().absolute(p.x - 4.0, p.y - 10.0).inert().items_center().gap(4.0)
+    el().absolute(p.x - 4.0, p.y - 10.0).inert().instant_changes().transition(motion::fade()).items_center().gap(4.0)
         .child(el().size(8.0, 8.0).radius(4.0).fill(dot).border(1.5, theme::chrome()))
         .child(el().px(6.0).py(3.0).radius(5.0).fill(theme::panel()).border(1.0, theme::line_strong())
             .child(text(label).font(type_::LABEL).color(ink)))

@@ -10,6 +10,8 @@ use clothes3d_core::model::{Pattern, PointKind, Polycurve};
 use rune::{FileDialogOptions, Tx};
 
 use crate::State;
+use crate::motion;
+use crate::panes::Kind;
 use crate::edit::{PointRef, Selection};
 
 impl State {
@@ -307,10 +309,67 @@ impl State {
         }
     }
 
+    /// Ease pattern pane `id` from where it is to framing every piece.
+    pub fn ease_fit(&mut self, id: usize) {
+        let from = self.plan(id);
+        self.layout.reset_plan(id);
+        self.fitting.remove(&id);
+        let to = self.plan(id);
+        if to != from {
+            // `plan` eases toward the fit as it is each frame, should the pattern change.
+            self.fitting.insert(id, motion::Tween::new(from, to, self.now));
+        }
+    }
+
+    /// [`State::ease_fit`] every pattern pane.
+    pub fn ease_fit_all(&mut self) {
+        let ids: Vec<usize> = self.layout.panes().filter(|p| matches!(p.kind, Kind::Pattern(_))).map(|p| p.id).collect();
+        for id in ids {
+            self.ease_fit(id);
+        }
+    }
+
+    /// Turn drape pane `id`'s camera to look from `yaw`, level.
+    pub fn turn_camera(&mut self, id: usize, yaw: f32) {
+        let Some(cam) = self.layout.cam_mut(id) else { return };
+        let from = *cam;
+        let mut to = from;
+        to.look_from(yaw);
+        if to != from {
+            self.turning.insert(id, (motion::Tween::new(from, to, self.now), from));
+        }
+    }
+
+    /// One frame of the framing and camera tweens: true while any runs, and
+    /// then asks for the next frame. A pane panned, zoomed or orbited by hand
+    /// meanwhile keeps where the hand put it.
+    pub fn step_tweens(&mut self, tx: &mut Tx) -> bool {
+        if self.fitting.is_empty() && self.turning.is_empty() {
+            return false;
+        }
+        let now = self.now;
+        let layout = &mut self.layout;
+        // A pane with a plan of its own was panned or zoomed: framing gave way.
+        self.fitting.retain(|&id, t| !t.done(now) && matches!(layout.get(id).map(|p| p.kind), Some(Kind::Pattern(None))));
+        self.turning.retain(|&id, (t, wrote)| {
+            let Some(cam) = layout.cam_mut(id) else { return false };
+            if *cam != *wrote {
+                return false;
+            }
+            *cam = motion::lerp_camera(t.from, t.to, t.progress(now));
+            *wrote = *cam;
+            !t.done(now)
+        });
+        tx.wake_after(std::time::Duration::ZERO);
+        // This frame shows the step; the next poll ends what finished.
+        true
+    }
+
     pub fn new_pattern(&mut self) {
         self.checkpoint();
         self.pattern = Pattern::default();
         self.synced = Pattern::default();
+        self.saved = Pattern::default();
         self.file = None;
         self.sel.clear();
         self.fit_all();
@@ -318,13 +377,10 @@ impl State {
     }
 
     pub fn load(&mut self, path: PathBuf) {
-        let result = std::fs::read_to_string(&path)
-            .map_err(|e| e.to_string())
-            .and_then(|s| serde_json::from_str::<Pattern>(&s).map_err(|e| e.to_string()));
-        match result {
-            Ok(mut p) => {
-                p.assign_piece_ids();
+        match read_pattern(&path) {
+            Ok(p) => {
                 self.checkpoint();
+                self.saved = p.clone();
                 self.pattern = p;
                 self.synced = self.pattern.clone();
                 self.sel.clear();
@@ -345,10 +401,17 @@ impl State {
         match result {
             Ok(()) => {
                 self.message(format!("Saved {}", path.display()));
+                self.saved = self.pattern.clone();
                 self.file = Some(path);
             }
             Err(e) => self.message(format!("Save failed: {e}")),
         }
+    }
+
+    /// The window title: the file's name, marked while it has unsaved changes.
+    pub fn window_title(&self) -> String {
+        let unsaved = if self.pattern != self.saved { " •" } else { "" };
+        format!("{}{unsaved} — clothes3d (Rune)", self.title())
     }
 
     /// The open file's name without its extension, else "Untitled".
@@ -399,12 +462,22 @@ impl State {
         }
     }
 
-    pub fn restore_session(&mut self) {
-        let Some(text) = session_path().and_then(|p| std::fs::read_to_string(p).ok()) else { return };
-        if let Ok(session) = serde_json::from_str::<Session>(&text) {
-            (self.pattern, self.file, self.fabric, self.sim_settings) = (session.pattern, session.file, session.fabric, session.sim);
-        }
+    /// Whether there was a session to bring back.
+    pub fn restore_session(&mut self) -> bool {
+        let Some(text) = session_path().and_then(|p| std::fs::read_to_string(p).ok()) else { return false };
+        let Ok(mut session) = serde_json::from_str::<Session>(&text) else { return false };
+        session.pattern.assign_piece_ids();
+        (self.pattern, self.file, self.fabric, self.sim_settings) = (session.pattern, session.file, session.fabric, session.sim);
+        true
     }
+}
+
+/// A pattern file, with piece ids assigned.
+pub fn read_pattern(path: &std::path::Path) -> Result<Pattern, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let mut p: Pattern = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    p.assign_piece_ids();
+    Ok(p)
 }
 
 fn answer(f: fn(&mut State, PathBuf)) -> impl FnOnce(&mut State, rune::FileDialogResult, &mut Tx) {

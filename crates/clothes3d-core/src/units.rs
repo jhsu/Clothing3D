@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 pub const MM_PER_INCH: f64 = 25.4;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Units {
     #[default]
     Millimeters,

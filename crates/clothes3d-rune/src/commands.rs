@@ -158,7 +158,7 @@ pub fn run(s: &mut State, cmd: Command, tx: &mut Tx) {
         Command::Save => ops::save(s, tx, false),
         Command::SaveAs => ops::save(s, tx, true),
         Command::ExportDxf => ops::export_dxf(s, tx),
-        Command::Fit => s.fit_all(),
+        Command::Fit => s.ease_fit_all(),
         Command::ToggleGrid => st.snap_grid = !st.snap_grid,
         Command::ToggleSnapPoints => st.snap_points = !st.snap_points,
         Command::ToggleMatchSnap => st.snap_match = !st.snap_match,
@@ -458,8 +458,9 @@ pub fn palette(s: &State) -> Option<El> {
         .child(list);
     // A scrim that closes the palette, with the card near the top.
     Some(
-        col().absolute(0.0, 0.0).w_full().h_full().items_center().pt(96.0).fill(theme::with_alpha(theme::chrome(), 0.55))
+        col().key("palette-scrim").absolute(0.0, 0.0).w_full().h_full().items_center().pt(96.0).fill(theme::with_alpha(theme::chrome(), 0.55))
+            .transition(crate::motion::fade())
             .on_press_tx(close_palette)
-            .child(card.on_press(|_: &mut State| {})),
+            .child(card.transition(crate::motion::drop_in()).on_press(|_: &mut State| {})),
     )
 }

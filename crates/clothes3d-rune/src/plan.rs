@@ -3,9 +3,11 @@
 
 use clothes3d_core::curves::{CurveEdit, HandleSide};
 use clothes3d_core::model::{Pattern, PointKind, Polycurve, Vec2};
+use std::hash::Hash;
+
 use rune::{Color, LineCap, Shape};
 
-use crate::edit::{EditDrag, Hit, all_points, handle_points};
+use crate::edit::{EditDrag, Hit, PointRef, handle_points};
 use crate::{State, theme};
 
 pub const MIN_ZOOM: f64 = 0.02;
@@ -64,67 +66,129 @@ pub fn piece_at(pattern: &Pattern, p: Vec2) -> Option<usize> {
     pattern.pieces.iter().rposition(|piece| piece.contains(p))
 }
 
-/// Everything a pattern pane draws: grid, seam allowance, pieces (the
-/// selected one in chalk blue), internal lines, drill holes, seams in their
-/// identity colors, every point (diamonds are corners, circles smooth
-/// points), handles, and the hover, snap, tool and marquee marks. Sewing
-/// mode hides the points and puts the seams first.
-pub fn shape(s: &State, pane: usize, plan: Plan, size: [f32; 2]) -> Shape {
-    let pattern = &s.pattern;
+/// A pattern pane draws in layers, each built again only when what it
+/// shows changes ([`rune::memo`]): the grid; each piece (allowance, paper,
+/// outline, picked edges, internal lines, drill holes, the selected one in
+/// chalk blue); the seams in their identity colors; each piece's points
+/// (diamonds are corners, circles smooth points) and handles. Sewing mode
+/// hides the points. What follows the pointer is in [`overlay`].
+///
+/// Each layer's `*_version` hashes everything its builder reads: a missing
+/// input leaves that layer stale.
+fn plan_bits(plan: Plan) -> [u64; 3] {
+    [plan.top_left.x.to_bits(), plan.top_left.y.to_bits(), plan.zoom.to_bits()]
+}
+
+/// The hovered thing in `pane`, without where along an edge, which no layer draws.
+fn hover_key(s: &State, pane: usize) -> Option<(u8, usize, Option<usize>, usize, bool)> {
+    s.hover.filter(|h| h.0 == pane).map(|(_, h)| match h {
+        Hit::Handle(r, side) => (0, r.piece, r.line, r.point, side == HandleSide::Out),
+        Hit::Point(r) => (1, r.piece, r.line, r.point, false),
+        Hit::Hole(pi, h) => (2, pi, None, h, false),
+        Hit::Segment(pi, seg, _) => (3, pi, None, seg, false),
+        Hit::Line(pi, li) => (4, pi, None, li, false),
+        Hit::Piece(pi) => (5, pi, None, 0, false),
+        Hit::Seam(si) => (6, si, None, 0, false),
+    })
+}
+
+pub fn grid_version(s: &State, plan: Plan, size: [f32; 2]) -> impl Hash {
+    (s.settings.units, plan_bits(plan), size.map(f32::to_bits))
+}
+
+pub fn piece_version(s: &State, pane: usize, pi: usize, plan: Plan) -> impl Hash {
+    let sel = &s.sel;
+    // Only what concerns this piece, so hovering or picking on another leaves it be.
+    let hover = hover_key(s, pane).filter(|h| matches!(h.0, 3 | 4) && h.1 == pi);
+    (
+        s.piece_revision(pi),
+        sel.piece == Some(pi),
+        sel.segments.iter().filter(|e| e.0 == pi).collect::<Vec<_>>(),
+        sel.line.filter(|l| l.0 == pi),
+        sel.hole.filter(|h| h.0 == pi),
+        hover,
+        s.tool.sewing(),
+        s.settings.show_allowance,
+        plan_bits(plan),
+    )
+}
+
+/// Piece `pi`'s paper and lines.
+pub fn piece_layer(s: &State, pane: usize, pi: usize, plan: Plan) -> Shape {
+    let mut shape = Shape::new();
+    let Some(piece) = s.pattern.pieces.get(pi) else { return shape };
     let sewing = s.tool.sewing();
-    let mut shape = grid(s, plan, size);
     let at = |p: Vec2| plan.to_screen(p);
     let hovered = |h: Hit| s.hover == Some((pane, h));
-    for (pi, piece) in pattern.pieces.iter().enumerate() {
-        let selected = s.sel.piece == Some(pi) && !sewing;
-        let mut outline: Vec<[f32; 2]> = piece.flatten().into_iter().map(at).collect();
-        if piece.closed && outline.len() > 3 {
-            outline.pop(); // closing vertex
-            if s.settings.show_allowance && piece.has_allowance() {
-                let mut cut: Vec<[f32; 2]> = piece.cut_line().into_iter().map(at).collect();
-                cut.pop();
-                if cut.len() >= 3 {
-                    shape = shape.fill(simplify(&cut, FILL_TOLERANCE), theme::allowance())
-                        .stroke_with(simplify(&cut, STROKE_TOLERANCE), true, 1.0, LineCap::Round, theme::cut_line());
-                }
-            }
-            let fill = if selected { theme::selected_paper() } else { theme::paper() };
-            // Rune triangulates fills by ear clipping on every frame, quadratic in their points:
-            // a fill needs far fewer points than the outline stroked over it.
-            shape = shape.fill(simplify(&outline, FILL_TOLERANCE), fill);
-        }
-        let ink = if selected { theme::accent() } else if sewing { theme::muted() } else { theme::ink() };
-        // Each stroke segment is an instance: drop the samples no one could see.
-        let outline = if piece.closed { simplify(&outline, STROKE_TOLERANCE) } else { outline };
-        shape = shape.stroke_with(outline, piece.closed, if selected { 2.0 } else { 1.5 }, LineCap::Round, ink);
-        // Selected and hovered edges.
-        for seg in 0..piece.segment_count() {
-            let chosen = s.sel.segments.contains(&(pi, seg));
-            if chosen || (!sewing && matches!(s.hover, Some((p, Hit::Segment(hp, hs, _))) if p == pane && hp == pi && hs == seg)) {
-                let pts: Vec<[f32; 2]> = piece.flatten_segment(seg).into_iter().map(at).collect();
-                let color = if chosen { theme::accent() } else { theme::with_alpha(theme::accent(), 0.5) };
-                shape = shape.stroke_with(pts, false, if chosen { 4.0 } else { 3.0 }, LineCap::Round, color);
+    let selected = s.sel.piece == Some(pi) && !sewing;
+    let mut outline: Vec<[f32; 2]> = piece.flatten().into_iter().map(at).collect();
+    if piece.closed && outline.len() > 3 {
+        outline.pop(); // closing vertex
+        if s.settings.show_allowance && piece.has_allowance() {
+            let mut cut: Vec<[f32; 2]> = piece.cut_line().into_iter().map(at).collect();
+            cut.pop();
+            if cut.len() >= 3 {
+                shape = shape.fill(simplify(&cut, FILL_TOLERANCE), theme::allowance())
+                    .stroke_with(simplify(&cut, STROKE_TOLERANCE), true, 1.0, LineCap::Round, theme::cut_line());
             }
         }
-        for (li, line) in piece.internals.iter().enumerate() {
-            let pts: Vec<[f32; 2]> = line.flatten().into_iter().map(at).collect();
-            let chosen = s.sel.line == Some((pi, li));
-            let hot = hovered(Hit::Line(pi, li));
-            let color = if chosen { theme::accent() } else if hot { theme::ink() } else { theme::muted() };
-            let width = if chosen || hot { 2.0 } else { 1.2 };
-            shape = shape.stroke_with(pts, line.closed, width, LineCap::Round, color);
-        }
-        for (h, &hole) in piece.drill_holes.iter().enumerate() {
-            let c = at(hole);
-            let color = if s.sel.hole == Some((pi, h)) { theme::accent() } else { theme::ink() };
-            shape = shape.line([c[0] - 3.5, c[1] - 3.5], [c[0] + 3.5, c[1] + 3.5], 1.5, LineCap::Round, color)
-                .line([c[0] - 3.5, c[1] + 3.5], [c[0] + 3.5, c[1] - 3.5], 1.5, LineCap::Round, color);
+        let fill = if selected { theme::selected_paper() } else { theme::paper() };
+        // Rune triangulates fills by ear clipping on every frame, quadratic in their points:
+        // a fill needs far fewer points than the outline stroked over it.
+        shape = shape.fill(simplify(&outline, FILL_TOLERANCE), fill);
+    }
+    let ink = if selected { theme::accent() } else if sewing { theme::muted() } else { theme::ink() };
+    // Each stroke segment is an instance: drop the samples no one could see.
+    let outline = if piece.closed { simplify(&outline, STROKE_TOLERANCE) } else { outline };
+    shape = shape.stroke_with(outline, piece.closed, if selected { 2.0 } else { 1.5 }, LineCap::Round, ink);
+    // Selected and hovered edges.
+    for seg in 0..piece.segment_count() {
+        let chosen = s.sel.segments.contains(&(pi, seg));
+        if chosen || (!sewing && matches!(s.hover, Some((p, Hit::Segment(hp, hs, _))) if p == pane && hp == pi && hs == seg)) {
+            let pts: Vec<[f32; 2]> = piece.flatten_segment(seg).into_iter().map(at).collect();
+            let color = if chosen { theme::accent() } else { theme::with_alpha(theme::accent(), 0.5) };
+            shape = shape.stroke_with(pts, false, if chosen { 4.0 } else { 3.0 }, LineCap::Round, color);
         }
     }
-    shape = spread_pivot(s, plan, shape);
+    for (li, line) in piece.internals.iter().enumerate() {
+        let pts: Vec<[f32; 2]> = line.flatten().into_iter().map(at).collect();
+        let chosen = s.sel.line == Some((pi, li));
+        let hot = hovered(Hit::Line(pi, li));
+        let color = if chosen { theme::accent() } else if hot { theme::ink() } else { theme::muted() };
+        let width = if chosen || hot { 2.0 } else { 1.2 };
+        shape = shape.stroke_with(pts, line.closed, width, LineCap::Round, color);
+    }
+    for (h, &hole) in piece.drill_holes.iter().enumerate() {
+        let c = at(hole);
+        let color = if s.sel.hole == Some((pi, h)) { theme::accent() } else { theme::ink() };
+        shape = shape.line([c[0] - 3.5, c[1] - 3.5], [c[0] + 3.5, c[1] + 3.5], 1.5, LineCap::Round, color)
+            .line([c[0] - 3.5, c[1] + 3.5], [c[0] + 3.5, c[1] - 3.5], 1.5, LineCap::Round, color);
+    }
+    shape
+}
+
+pub fn seams_version(s: &State, pane: usize, plan: Plan) -> impl Hash {
+    // Seams run along any piece's edges, so any change to the pattern counts.
+    (
+        s.pattern_revision(),
+        &s.sel.seams,
+        (s.sel.line, s.spread_pivot),
+        hover_key(s, pane).filter(|h| h.0 == 6),
+        s.seam_hover,
+        s.tool.sewing(),
+        plan_bits(plan),
+    )
+}
+
+/// The spread pivot of a selected line, then every seam.
+pub fn seams_layer(s: &State, pane: usize, plan: Plan) -> Shape {
+    let pattern = &s.pattern;
+    let sewing = s.tool.sewing();
+    let at = |p: Vec2| plan.to_screen(p);
+    let mut shape = spread_pivot(s, plan, Shape::new());
     for (si, seam) in pattern.seams.iter().enumerate() {
         let chosen = s.sel.seams.contains(&si);
-        let hot = hovered(Hit::Seam(si));
+        let hot = s.hover == Some((pane, Hit::Seam(si)));
         let width = if chosen { 5.0 } else if hot || sewing { 3.5 } else { 2.5 };
         // Pointed at in the inspector: a glow under both sides.
         if s.seam_hover == Some(si) {
@@ -142,33 +206,82 @@ pub fn shape(s: &State, pane: usize, plan: Plan, size: [f32; 2]) -> Shape {
             }
         }
     }
+    shape
+}
 
-    if !sewing {
-        for (r, p) in all_points(pattern) {
-            let on_selected = s.sel.piece == Some(r.piece);
-            let chosen = s.sel.points.contains(&r);
-            let size = if r.line.is_some() { 2.6 } else { 3.5 } + if on_selected { 1.0 } else { 0.0 };
-            let size = if hovered(Hit::Point(r)) { size + 1.5 } else { size };
-            let stroke = if on_selected || chosen { theme::accent() } else { theme::muted() };
-            let fill = if chosen { theme::accent() } else { theme::table() };
-            shape = point(shape, at(p.pos), p.kind, size, fill, stroke);
-        }
-        for r in handle_points(s) {
-            let path = r.path(pattern);
-            let pos = path.points()[r.point].pos;
-            let (hin, hout) = path.visible_handles(r.point);
-            for (h, side) in [(hin, HandleSide::In), (hout, HandleSide::Out)] {
-                let Some(h) = h else { continue };
-                let (a, b) = (at(pos), at(pos + h));
-                shape = shape.line(a, b, 1.0, LineCap::Butt, theme::accent());
-                let r = if hovered(Hit::Handle(r, side)) { 4.5 } else { 3.0 };
-                shape = shape.fill(circle(b, r), theme::accent());
-            }
+/// The handles piece `pi` shows: of selected points, of selected edges'
+/// ends, and of their mirror images (which may be on another piece).
+fn handles_on(s: &State, pi: usize) -> Vec<PointRef> {
+    handle_points(s).into_iter().filter(|r| r.piece == pi).collect()
+}
+
+pub fn points_version(s: &State, pane: usize, pi: usize, plan: Plan) -> impl Hash {
+    let hover = hover_key(s, pane).filter(|h| matches!(h.0, 0 | 1) && h.1 == pi);
+    (
+        s.piece_revision(pi),
+        s.sel.piece == Some(pi),
+        s.sel.points.iter().filter(|r| r.piece == pi).collect::<Vec<_>>(),
+        handles_on(s, pi),
+        hover,
+        s.tool.sewing(),
+        plan_bits(plan),
+    )
+}
+
+/// Piece `pi`'s points and handles (none while sewing).
+pub fn points_layer(s: &State, pane: usize, pi: usize, plan: Plan) -> Shape {
+    let mut shape = Shape::new();
+    let Some(piece) = s.pattern.pieces.get(pi) else { return shape };
+    if s.tool.sewing() {
+        return shape;
+    }
+    let at = |p: Vec2| plan.to_screen(p);
+    let hovered = |h: Hit| s.hover == Some((pane, h));
+    let on_selected = s.sel.piece == Some(pi);
+    let outline = piece.points.iter().enumerate().map(|(i, p)| (PointRef { piece: pi, line: None, point: i }, p));
+    let lines = piece.internals.iter().enumerate()
+        .flat_map(|(li, line)| line.points.iter().enumerate().map(move |(i, p)| (PointRef { piece: pi, line: Some(li), point: i }, p)));
+    for (r, p) in outline.chain(lines) {
+        let chosen = s.sel.points.contains(&r);
+        let size = if r.line.is_some() { 2.6 } else { 3.5 } + if on_selected { 1.0 } else { 0.0 };
+        let size = if hovered(Hit::Point(r)) { size + 1.5 } else { size };
+        let stroke = if on_selected || chosen { theme::accent() } else { theme::muted() };
+        let fill = if chosen { theme::accent() } else { theme::table() };
+        shape = point(shape, at(p.pos), p.kind, size, fill, stroke);
+    }
+    for r in handles_on(s, pi) {
+        let path = r.path(&s.pattern);
+        let pos = path.points()[r.point].pos;
+        let (hin, hout) = path.visible_handles(r.point);
+        for (h, side) in [(hin, HandleSide::In), (hout, HandleSide::Out)] {
+            let Some(h) = h else { continue };
+            let (a, b) = (at(pos), at(pos + h));
+            shape = shape.line(a, b, 1.0, LineCap::Butt, theme::accent());
+            let r = if hovered(Hit::Handle(r, side)) { 4.5 } else { 3.0 };
+            shape = shape.fill(circle(b, r), theme::accent());
         }
     }
-    shape = crate::tools::preview(s, pane, plan, shape);
+    shape
+}
+
+/// Every layer, bottom first, as a pane draws them: for timing and tests.
+#[cfg(test)]
+pub fn base(s: &State, pane: usize, plan: Plan, size: [f32; 2]) -> Vec<Shape> {
+    let mut layers = vec![grid(s, plan, size)];
+    let n = s.pattern.pieces.len();
+    layers.extend((0..n).map(|pi| piece_layer(s, pane, pi, plan)));
+    layers.push(seams_layer(s, pane, plan));
+    layers.extend((0..n).map(|pi| points_layer(s, pane, pi, plan)));
+    layers
+}
+
+/// What's drawn over [`base`] while working: tool previews, the point a
+/// drag is snapping onto, and the marquee.
+pub fn overlay(s: &State, pane: usize, plan: Plan) -> Shape {
+    let at = |p: Vec2| plan.to_screen(p);
+    let mut shape = crate::tools::preview(s, pane, plan, Shape::new());
     if let Some(r) = s.snapped {
-        shape = shape.stroke_with(circle(at(r.get(pattern).pos), 8.0), true, 1.5, LineCap::Round, theme::accent());
+        shape = shape.stroke_with(circle(at(r.get(&s.pattern).pos), 8.0), true, 1.5, LineCap::Round, theme::accent());
     }
     if let Some(EditDrag::Marquee { start, end, .. }) = &s.drag
         && s.active == pane
@@ -208,6 +321,10 @@ pub fn length_labels(s: &State, plan: Plan, size: [f32; 2]) -> Vec<LengthLabel> 
     let u = s.settings.lengths();
     let mut out = Vec::new();
     for (pi, piece) in s.pattern.pieces.iter().enumerate() {
+        // Most pieces show none: nothing of theirs is selected.
+        if !s.settings.show_lengths && !s.sel.segments.iter().any(|e| e.0 == pi) && !s.sel.points.iter().any(|r| r.piece == pi && r.line.is_none()) {
+            continue;
+        }
         let n = piece.segment_count();
         // Outward is to the right of travel on a counter-clockwise outline (Y up).
         let side = if piece.closed && piece.area() < 0.0 { -1.0 } else { 1.0 };
@@ -313,7 +430,7 @@ fn circle(c: [f32; 2], r: f32) -> Vec<[f32; 2]> {
 }
 
 /// Grid lines at the units' nice steps, the coarser ones brighter.
-fn grid(s: &State, plan: Plan, [w, h]: [f32; 2]) -> Shape {
+pub fn grid(s: &State, plan: Plan, [w, h]: [f32; 2]) -> Shape {
     let mut shape = Shape::new();
     let (step, major) = s.settings.units.grid_steps(plan.zoom, 8.0);
     let lo = plan.to_world([0.0, h]);

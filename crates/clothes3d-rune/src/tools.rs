@@ -164,7 +164,7 @@ impl State {
         }
     }
 
-    fn after_history(&mut self) {
+    pub fn after_history(&mut self) {
         self.synced = self.pattern.clone();
         (self.drawing, self.dart, self.drag, self.snapped) = (None, None, None, None);
         self.sew = Default::default();

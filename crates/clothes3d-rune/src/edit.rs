@@ -83,7 +83,7 @@ pub enum Hit {
 }
 
 /// What's selected. The most specific part shows in the inspector.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Selection {
     pub piece: Option<usize>,
     pub points: Vec<PointRef>,
