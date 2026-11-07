@@ -229,7 +229,7 @@ fn stress_frame_times() {
         std::hash::Hash::hash(&plan::grid_version(st, plan, size), &mut h);
         std::hash::Hash::hash(&plan::seams_version(st, 0, plan), &mut h);
         for pi in 0..n {
-            std::hash::Hash::hash(&plan::piece_version(st, 0, pi, plan), &mut h);
+            std::hash::Hash::hash(&plan::piece_version(st, pi, plan), &mut h);
             std::hash::Hash::hash(&plan::points_version(st, 0, pi, plan), &mut h);
         }
         std::hint::black_box(std::hash::Hasher::finish(&h));
@@ -832,7 +832,7 @@ fn layers(s: &State) -> Vec<(String, u64, rune::Shape)> {
     let (plan, size) = (s.plan(0), s.size("pattern-0"));
     let mut out = vec![("grid".into(), hash(&|h| plan::grid_version(s, plan, size).hash(h)), plan::grid(s, plan, size))];
     for pi in 0..s.pattern.pieces.len() {
-        out.push((format!("piece-{pi}"), hash(&|h| plan::piece_version(s, 0, pi, plan).hash(h)), plan::piece_layer(s, 0, pi, plan)));
+        out.push((format!("piece-{pi}"), hash(&|h| plan::piece_version(s, pi, plan).hash(h)), plan::piece_layer(s, pi, plan)));
         out.push((format!("points-{pi}"), hash(&|h| plan::points_version(s, 0, pi, plan).hash(h)), plan::points_layer(s, 0, pi, plan)));
     }
     out.push(("seams".into(), hash(&|h| plan::seams_version(s, 0, plan).hash(h)), plan::seams_layer(s, 0, plan)));
@@ -977,4 +977,5 @@ fn the_test_patterns_open_edit_and_draw_consistently() {
         sweep(&mut rt, &mut check);
     }
 }
+
 

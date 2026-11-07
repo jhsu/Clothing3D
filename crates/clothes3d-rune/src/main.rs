@@ -41,7 +41,7 @@ use rune::{AppSpec, Cx, El, TextStyle, Tx, Waker, col, el, row, spacer, text};
 use commands::{Command, Palette};
 use edit::{EditDrag, Hit, PointRef, Selection};
 use panes::{Kind, Layout, SplitDrag};
-use plan::Plan;
+use plan::{Bounds, Plan};
 use sew::{SewMany, SewState};
 use tools::{Drawing, History, Tool};
 
@@ -130,6 +130,8 @@ pub struct State {
     /// Each piece as of the last [`State::piece_revision`], with its number,
     /// and the last number given.
     piece_revisions: RefCell<(Vec<(Piece, u64)>, u64)>,
+    /// [`plan::pattern_bounds`] as of a pattern revision, for framing.
+    bounds: RefCell<Option<(u64, Option<Bounds>)>>,
     /// The frame clock as of the last poll (s), for the tweens below.
     now: f64,
     /// Pattern panes easing into framing every piece: from where they were.
@@ -214,6 +216,7 @@ impl State {
             now: 0.0,
             revision: RefCell::default(),
             piece_revisions: RefCell::default(),
+            bounds: RefCell::default(),
             fitting: HashMap::new(),
             turning: HashMap::new(),
         }
@@ -234,6 +237,20 @@ impl State {
             seen.1 += 1;
         }
         seen.1
+    }
+
+    /// [`plan::pattern_bounds`], worked out again only when the pattern changes.
+    fn pattern_bounds(&self) -> Option<Bounds> {
+        let revision = self.pattern_revision();
+        let mut cached = self.bounds.borrow_mut();
+        match *cached {
+            Some((r, bounds)) if r == revision => bounds,
+            _ => {
+                let bounds = plan::pattern_bounds(&self.pattern);
+                *cached = Some((revision, bounds));
+                bounds
+            }
+        }
     }
 
     /// [`State::pattern_revision`] for piece `pi` alone: a new number when it
@@ -269,7 +286,7 @@ impl State {
             Some(Kind::Pattern(Some(plan))) => plan,
             _ => {
                 let size = self.size(&format!("pattern-{pane}"));
-                let fit = Plan::fit(&self.pattern, size);
+                let fit = Plan::fit(self.pattern_bounds(), size);
                 match self.fitting.get(&pane) {
                     Some(t) => motion::lerp_plan(t.from, fit, size, t.progress(self.now)),
                     None => fit,

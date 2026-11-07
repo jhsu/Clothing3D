@@ -44,14 +44,10 @@ impl Plan {
         self.top_left = self.top_left + (before - after);
     }
 
-    /// Frames every piece in a canvas `size` points across, with a margin.
-    pub fn fit(pattern: &Pattern, [w, h]: [f32; 2]) -> Plan {
-        let bounds = pattern.pieces.iter().filter_map(|p| p.outer_bounds());
-        let (min, max) = bounds.fold(
-            (Vec2::new(f64::MAX, f64::MAX), Vec2::new(f64::MIN, f64::MIN)),
-            |(lo, hi), (a, b)| (Vec2::new(lo.x.min(a.x), lo.y.min(a.y)), Vec2::new(hi.x.max(b.x), hi.y.max(b.y))),
-        );
-        let (min, max) = if min.x > max.x { (Vec2::new(0.0, 0.0), Vec2::new(500.0, 500.0)) } else { (min, max) };
+    /// Frames `bounds` (every piece's, from [`pattern_bounds`]) in a canvas
+    /// `size` points across, with a margin.
+    pub fn fit(bounds: Option<Bounds>, [w, h]: [f32; 2]) -> Plan {
+        let (min, max) = bounds.unwrap_or((Vec2::new(0.0, 0.0), Vec2::new(500.0, 500.0)));
         let size = max - min;
         let zoom = (f64::from(w) / size.x.max(1.0)).min(f64::from(h) / size.y.max(1.0)) * 0.85;
         let zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
@@ -59,6 +55,18 @@ impl Plan {
         let top_left = Vec2::new(center.x - f64::from(w) * 0.5 / zoom, center.y + f64::from(h) * 0.5 / zoom);
         Plan { top_left, zoom }
     }
+}
+
+/// A box's lowest and highest corners (mm).
+pub type Bounds = (Vec2, Vec2);
+
+/// The corners of the box around every piece, seam allowance included;
+/// `None` for no pieces. Slow on big pieces (it offsets each outline by
+/// its allowance): [`crate::State`] keeps it until the pattern changes.
+pub fn pattern_bounds(pattern: &Pattern) -> Option<Bounds> {
+    pattern.pieces.iter().filter_map(|p| p.outer_bounds()).reduce(|(lo, hi), (a, b)| {
+        (Vec2::new(lo.x.min(a.x), lo.y.min(a.y)), Vec2::new(hi.x.max(b.x), hi.y.max(b.y)))
+    })
 }
 
 /// The topmost piece whose outline contains pattern point `p`.
@@ -96,17 +104,16 @@ pub fn grid_version(s: &State, plan: Plan, size: [f32; 2]) -> impl Hash {
     (s.settings.units, plan_bits(plan), size.map(f32::to_bits))
 }
 
-pub fn piece_version(s: &State, pane: usize, pi: usize, plan: Plan) -> impl Hash {
+pub fn piece_version(s: &State, pi: usize, plan: Plan) -> impl Hash {
     let sel = &s.sel;
-    // Only what concerns this piece, so hovering or picking on another leaves it be.
-    let hover = hover_key(s, pane).filter(|h| matches!(h.0, 3 | 4) && h.1 == pi);
+    // Only what concerns this piece, so picking on another leaves it be.
+    // Hovering draws in the overlay: a big piece isn't drawn again for it.
     (
         s.piece_revision(pi),
         sel.piece == Some(pi),
         sel.segments.iter().filter(|e| e.0 == pi).collect::<Vec<_>>(),
         sel.line.filter(|l| l.0 == pi),
         sel.hole.filter(|h| h.0 == pi),
-        hover,
         s.tool.sewing(),
         s.settings.show_allowance,
         plan_bits(plan),
@@ -114,12 +121,11 @@ pub fn piece_version(s: &State, pane: usize, pi: usize, plan: Plan) -> impl Hash
 }
 
 /// Piece `pi`'s paper and lines.
-pub fn piece_layer(s: &State, pane: usize, pi: usize, plan: Plan) -> Shape {
+pub fn piece_layer(s: &State, pi: usize, plan: Plan) -> Shape {
     let mut shape = Shape::new();
     let Some(piece) = s.pattern.pieces.get(pi) else { return shape };
     let sewing = s.tool.sewing();
     let at = |p: Vec2| plan.to_screen(p);
-    let hovered = |h: Hit| s.hover == Some((pane, h));
     let selected = s.sel.piece == Some(pi) && !sewing;
     let mut outline: Vec<[f32; 2]> = piece.flatten().into_iter().map(at).collect();
     if piece.closed && outline.len() > 3 {
@@ -141,21 +147,17 @@ pub fn piece_layer(s: &State, pane: usize, pi: usize, plan: Plan) -> Shape {
     // Each stroke segment is an instance: drop the samples no one could see.
     let outline = if piece.closed { simplify(&outline, STROKE_TOLERANCE) } else { outline };
     shape = shape.stroke_with(outline, piece.closed, if selected { 2.0 } else { 1.5 }, LineCap::Round, ink);
-    // Selected and hovered edges.
+    // Selected edges (hovered ones are in the overlay).
     for seg in 0..piece.segment_count() {
-        let chosen = s.sel.segments.contains(&(pi, seg));
-        if chosen || (!sewing && matches!(s.hover, Some((p, Hit::Segment(hp, hs, _))) if p == pane && hp == pi && hs == seg)) {
+        if s.sel.segments.contains(&(pi, seg)) {
             let pts: Vec<[f32; 2]> = piece.flatten_segment(seg).into_iter().map(at).collect();
-            let color = if chosen { theme::accent() } else { theme::with_alpha(theme::accent(), 0.5) };
-            shape = shape.stroke_with(pts, false, if chosen { 4.0 } else { 3.0 }, LineCap::Round, color);
+            shape = shape.stroke_with(pts, false, 4.0, LineCap::Round, theme::accent());
         }
     }
     for (li, line) in piece.internals.iter().enumerate() {
         let pts: Vec<[f32; 2]> = line.flatten().into_iter().map(at).collect();
         let chosen = s.sel.line == Some((pi, li));
-        let hot = hovered(Hit::Line(pi, li));
-        let color = if chosen { theme::accent() } else if hot { theme::ink() } else { theme::muted() };
-        let width = if chosen || hot { 2.0 } else { 1.2 };
+        let (color, width) = if chosen { (theme::accent(), 2.0) } else { (theme::muted(), 1.2) };
         shape = shape.stroke_with(pts, line.closed, width, LineCap::Round, color);
     }
     for (h, &hole) in piece.drill_holes.iter().enumerate() {
@@ -269,17 +271,18 @@ pub fn points_layer(s: &State, pane: usize, pi: usize, plan: Plan) -> Shape {
 pub fn base(s: &State, pane: usize, plan: Plan, size: [f32; 2]) -> Vec<Shape> {
     let mut layers = vec![grid(s, plan, size)];
     let n = s.pattern.pieces.len();
-    layers.extend((0..n).map(|pi| piece_layer(s, pane, pi, plan)));
+    layers.extend((0..n).map(|pi| piece_layer(s, pi, plan)));
     layers.push(seams_layer(s, pane, plan));
     layers.extend((0..n).map(|pi| points_layer(s, pane, pi, plan)));
     layers
 }
 
-/// What's drawn over [`base`] while working: tool previews, the point a
-/// drag is snapping onto, and the marquee.
+/// What's drawn over [`base`] while working: the hovered edge or line,
+/// tool previews, the point a drag is snapping onto, and the marquee.
 pub fn overlay(s: &State, pane: usize, plan: Plan) -> Shape {
     let at = |p: Vec2| plan.to_screen(p);
-    let mut shape = crate::tools::preview(s, pane, plan, Shape::new());
+    let mut shape = hovered_path(s, pane, plan, Shape::new());
+    shape = crate::tools::preview(s, pane, plan, shape);
     if let Some(r) = s.snapped {
         shape = shape.stroke_with(circle(at(r.get(&s.pattern).pos), 8.0), true, 1.5, LineCap::Round, theme::accent());
     }
@@ -290,6 +293,26 @@ pub fn overlay(s: &State, pane: usize, plan: Plan) -> Shape {
         shape = shape.fill(rect.clone(), theme::with_alpha(theme::accent(), 0.1)).stroke_with(rect, true, 1.0, LineCap::Butt, theme::accent());
     }
     shape
+}
+
+/// The hovered edge (not while sewing) or internal line, unless already
+/// drawn selected: here rather than in its piece's layer, so pointing about
+/// a big piece doesn't draw it all again.
+fn hovered_path(s: &State, pane: usize, plan: Plan, shape: Shape) -> Shape {
+    let at = |p: Vec2| plan.to_screen(p);
+    match s.hover {
+        Some((p, Hit::Segment(pi, seg, _))) if p == pane && !s.tool.sewing() && !s.sel.segments.contains(&(pi, seg)) => {
+            let Some(piece) = s.pattern.pieces.get(pi).filter(|piece| seg < piece.segment_count()) else { return shape };
+            let pts: Vec<[f32; 2]> = piece.flatten_segment(seg).into_iter().map(at).collect();
+            shape.stroke_with(pts, false, 3.0, LineCap::Round, theme::with_alpha(theme::accent(), 0.5))
+        }
+        Some((p, Hit::Line(pi, li))) if p == pane && s.sel.line != Some((pi, li)) => {
+            let Some(line) = s.pattern.pieces.get(pi).and_then(|piece| piece.internals.get(li)) else { return shape };
+            let pts: Vec<[f32; 2]> = line.flatten().into_iter().map(at).collect();
+            shape.stroke_with(pts, line.closed, 2.0, LineCap::Round, theme::ink())
+        }
+        _ => shape,
+    }
 }
 
 /// The pivot end of the selected line, while its card offers spreading.
@@ -304,8 +327,6 @@ fn spread_pivot(s: &State, plan: Plan, shape: Shape) -> Shape {
     shape.fill(circle(c, 5.0), theme::ink()).fill(circle(c, 2.2), theme::table())
 }
 
-/// Edge length labels at each segment's middle, in pane-local points, for
-/// the panes to place; none past a few hundred, where they'd only clutter.
 /// A length label: which edge, where its centre sits, its text and ink.
 pub struct LengthLabel {
     pub edge: (usize, usize),
@@ -316,8 +337,36 @@ pub struct LengthLabel {
 
 /// Length labels for every edge with lengths on,
 /// otherwise for the selected edges and the edges beside selected points.
-/// Each sits just outside its edge, clear of the line.
+/// Each sits just outside its edge, clear of the line; where labels would
+/// overlap only the first is kept, those of picked edges before the rest.
 pub fn length_labels(s: &State, plan: Plan, size: [f32; 2]) -> Vec<LengthLabel> {
+    let mut all = candidate_labels(s, plan, size);
+    // Picked edges' labels claim their place first (a stable sort keeps the order otherwise).
+    all.sort_by_key(|l| l.ink != theme::accent());
+    let mut kept: Vec<LengthLabel> = Vec::new();
+    for label in all {
+        if !kept.iter().any(|k| overlaps(k, &label)) {
+            kept.push(label);
+            if kept.len() >= MAX_LABELS {
+                break;
+            }
+        }
+    }
+    kept
+}
+
+/// At most this many labels show; past it they'd only clutter.
+const MAX_LABELS: usize = 300;
+
+/// Whether two labels' tags would touch, with a little air between them.
+fn overlaps(a: &LengthLabel, b: &LengthLabel) -> bool {
+    const AIR: f32 = 2.0;
+    let ([aw, ah], [bw, bh]) = (tag_size(&a.text), tag_size(&b.text));
+    (a.at[0] - b.at[0]).abs() * 2.0 < aw + bw + AIR * 2.0 && (a.at[1] - b.at[1]).abs() * 2.0 < ah + bh + AIR * 2.0
+}
+
+/// Every label [`length_labels`] might show, before thinning.
+fn candidate_labels(s: &State, plan: Plan, size: [f32; 2]) -> Vec<LengthLabel> {
     let u = s.settings.lengths();
     let mut out = Vec::new();
     for (pi, piece) in s.pattern.pieces.iter().enumerate() {
@@ -348,9 +397,6 @@ pub fn length_labels(s: &State, plan: Plan, size: [f32; 2]) -> Vec<LengthLabel> 
             let d = nrm[0].abs() * w / 2.0 + nrm[1].abs() * h / 2.0 + 4.0;
             let ink = if picked { theme::accent() } else { theme::muted() };
             out.push(LengthLabel { edge: (pi, seg), at: [p[0] + nrm[0] * d, p[1] + nrm[1] * d], text: label, ink });
-            if out.len() > 300 {
-                return out;
-            }
         }
     }
     out

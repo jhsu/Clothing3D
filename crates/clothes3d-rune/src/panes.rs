@@ -313,7 +313,7 @@ fn pattern_body(s: &State, cx: &mut Cx<State>, id: usize) -> El {
     let layer = |shape: rune::Shape| canvas(shape).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).inert();
     let n = s.pattern.pieces.len();
     let mut layers = vec![memo(format!("{key}-grid"), plan::grid_version(s, plan, size), || layer(plan::grid(s, plan, size)))];
-    layers.extend((0..n).map(|pi| memo(format!("{key}-piece-{pi}"), plan::piece_version(s, id, pi, plan), || layer(plan::piece_layer(s, id, pi, plan)))));
+    layers.extend((0..n).map(|pi| memo(format!("{key}-piece-{pi}"), plan::piece_version(s, pi, plan), || layer(plan::piece_layer(s, pi, plan)))));
     layers.push(memo(format!("{key}-seams"), plan::seams_version(s, id, plan), || layer(plan::seams_layer(s, id, plan))));
     layers.extend((0..n).map(|pi| memo(format!("{key}-points-{pi}"), plan::points_version(s, id, pi, plan), || layer(plan::points_layer(s, id, pi, plan)))));
     // A clip applies to an element's children, not its own shape: the body clips the canvas.
