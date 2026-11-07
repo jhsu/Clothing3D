@@ -912,3 +912,69 @@ fn every_layer_version_covers_what_the_layer_draws() {
     sweep(&mut rt, &mut check);
     assert!(seen.len() > 40, "only {} layer versions seen", seen.len());
 }
+
+/// Every pattern in `examples/test` opens, and through pointing, picking,
+/// dragging, undo and sewing mode keeps drawing what its layer versions say.
+#[test]
+fn the_test_patterns_open_edit_and_draw_consistently() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/test");
+    let mut files: Vec<_> = std::fs::read_dir(&dir).expect("examples/test").map(|e| e.unwrap().path()).collect();
+    files.sort();
+    assert!(files.len() >= 10, "only {} test patterns", files.len());
+    for path in files {
+        let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let mut rt = runtime();
+        rt.update(|s: &mut State, _: &mut Tx| s.load(path.clone()));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.file.is_some(), "{name} didn't open");
+        let mut seen: HashMap<(String, u64), rune::Shape> = HashMap::new();
+        let mut check = |rt: &Runtime<State>, what: &str| {
+            for (layer, version, shape) in layers(&rt.state) {
+                match seen.get(&(layer.clone(), version)) {
+                    Some(before) => assert!(*before == shape, "{name}: {layer} drew differently under one version ({what})"),
+                    None => drop(seen.insert((layer, version), shape)),
+                }
+            }
+        };
+        let [x0, y0] = origin(&rt);
+        let [w, h] = rt.state.size("pattern-0");
+        // Big patterns redraw slowly in a debug build: fewer stops on them.
+        let big = edit::all_points(&rt.state.pattern).count() > 400;
+        let (cols, rows, most) = if big { (4, 3, 12) } else { (12, 8, 100) };
+        let sweep = |rt: &mut Runtime<State>, check: &mut dyn FnMut(&Runtime<State>, &str)| {
+            for j in 0..rows {
+                for i in 0..cols {
+                    rt.pointer_move(x0 + w * (i as f32 + 0.5) / cols as f32, y0 + h * (j as f32 + 0.5) / rows as f32);
+                    rt.frame(1.0 / 60.0);
+                    check(rt, "sweep");
+                }
+            }
+            // Onto points too, at most `most` or so of them.
+            let pattern = rt.state.pattern.clone();
+            let points: Vec<Vec2> = edit::all_points(&pattern).map(|(_, p)| p.pos).collect();
+            for &p in points.iter().step_by(points.len() / most + 1) {
+                let at = window_at(rt, p);
+                rt.pointer_move(at.0, at.1);
+                rt.frame(1.0 / 60.0);
+                check(rt, "on a point");
+            }
+        };
+        sweep(&mut rt, &mut check);
+        // A point of the first piece picked and dragged, then an edge, then undone.
+        let p = window_at(&rt, outline(0, 0).get(&rt.state.pattern).pos);
+        click(&mut rt, p);
+        check(&rt, "point picked");
+        drag(&mut rt, p, (p.0 + 20.0, p.1 + 9.0));
+        check(&rt, "point dragged");
+        let e = on_edge(&rt, 0, 0, 0.5);
+        click(&mut rt, e);
+        check(&rt, "edge picked");
+        sweep(&mut rt, &mut check);
+        undo(&mut rt);
+        check(&rt, "undone");
+        key(&mut rt, rune::Key::Tab, rune::Mods::default());
+        check(&rt, "sewing");
+        sweep(&mut rt, &mut check);
+    }
+}
+
