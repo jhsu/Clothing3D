@@ -16,6 +16,16 @@ clothes3d-sim = { path = "crates/clothes3d-sim" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 
+# Rune builds against patched copies of these crates (see vendor/rune/Cargo.toml);
+# a dependency's [patch] doesn't reach this workspace, so apps that build Rune repeat it.
+[patch.crates-io]
+wgpu-hal = { path = "vendor/rune/vendor/wgpu-hal" }
+winit = { path = "vendor/rune/vendor/winit" }
+sctk-adwaita = { path = "vendor/rune/vendor/sctk-adwaita" }
+parley_engine = { path = "vendor/rune/vendor/parley_engine" }
+accesskit_windows = { path = "vendor/rune/vendor/accesskit_windows" }
+accesskit_macos = { path = "vendor/rune/vendor/accesskit_macos" }
+
 # The desktop app lives at the workspace root so `cargo run` keeps working.
 [package]
 name = "clothes3d"
