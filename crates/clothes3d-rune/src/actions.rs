@@ -107,6 +107,19 @@ fn buttons(s: &State) -> Option<Vec<Action>> {
             delete(),
         ],
         Subject::Line(..) | Subject::Hole(..) => vec![delete()],
+        Subject::Notch(pi, i) => {
+            let missing = s.pattern.notch_partners(pi, i).len() > s.pattern.matched_notches(pi, i).len();
+            let mut v = Vec::new();
+            if missing {
+                v.push(act("bar-match", "Match", move |s| s.edit(|p| drop(p.match_notch(pi, i)))));
+            }
+            v.push(delete());
+            v
+        }
+        Subject::Grain(pi) => vec![
+            act("bar-grain-straight", "Straight", move |s| s.edit(|p| p.pieces[pi].grain = Some(p.pieces[pi].grain_line().at_angle(0.0)))),
+            act("bar-grain-bias", "Bias", move |s| s.edit(|p| p.pieces[pi].grain = Some(p.pieces[pi].grain_line().at_angle(45.0)))),
+        ],
     })
 }
 
@@ -125,6 +138,14 @@ fn bounds(s: &State) -> Option<(Vec2, Vec2)> {
         Subject::Piece(pi) => return pieces[pi].bounds(),
         Subject::Line(pi, li) => return pieces[pi].internals[li].bounds(),
         Subject::Hole(pi, h) => pts.push(pieces[pi].drill_holes[h]),
+        Subject::Notch(pi, i) => {
+            let (a, b) = pieces[pi].notch_cut(pieces[pi].notches[i].at);
+            pts.extend([a, b]);
+        }
+        Subject::Grain(pi) => {
+            let g = pieces[pi].grain_line();
+            pts.extend([g.start, g.end]);
+        }
         Subject::Seam(_) | Subject::Seams => {
             for &i in &s.sel.seams {
                 for span in s.pattern.seams[i].spans() {

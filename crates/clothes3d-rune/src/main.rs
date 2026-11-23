@@ -18,6 +18,7 @@ mod inspector;
 mod mcp;
 mod menu;
 mod motion;
+mod notes;
 mod ops;
 mod panes;
 mod plan;
@@ -43,7 +44,7 @@ use edit::{EditDrag, Hit, PointRef, Selection};
 use panes::{Kind, Layout, SplitDrag};
 use plan::{Bounds, Plan};
 use sew::{SewMany, SewState};
-use tools::{Drawing, History, Tool};
+use tools::{Drawing, Family, History, Tool};
 
 /// Effect slot marks: drape pane `id` is `DRAPE_MARK + id`.
 pub const DRAPE_MARK: u32 = 0xD0;
@@ -79,6 +80,10 @@ pub struct State {
     active: usize,
     sel: Selection,
     tool: Tool,
+    /// Tools used, latest first: a family's button shows its latest.
+    recent: Vec<Tool>,
+    /// The family whose tool menu is open, by [`Family::id`].
+    family_menu: Option<&'static str>,
     /// The piece outline or internal line the Draw or Line tool is adding to.
     drawing: Option<Drawing>,
     /// Where a dart being placed opens, until its tip is clicked.
@@ -186,6 +191,8 @@ impl State {
             active: 0,
             sel: Selection::default(),
             tool: Tool::Select,
+            recent: Vec::new(),
+            family_menu: None,
             drawing: None,
             dart: None,
             sew: SewState::default(),
@@ -353,13 +360,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(size) = cx.layout_size("window") {
         s.sizes.borrow_mut().insert("window".into(), size);
     }
+    let mut overlays = Vec::new();
     let base = col().w_full().h_full().fill(theme::chrome()).motion(motion::QUICK)
-        .child(toolbar(s))
+        .child(toolbar(s, &mut overlays))
         .child(row().w_full().grow(1.0).min_h(0.0).gap(1.0).fill(theme::line())
             .child(panes::view(s, cx))
             .child(inspector::view(s)))
         .child(status(s));
-    let mut overlays = menu::view(s);
+    overlays.extend(menu::view(s));
     overlays.extend(commands::palette(s));
     scaled(s, rune_kit::root(base, overlays))
 }
@@ -377,7 +385,7 @@ fn scaled(s: &State, ui: El) -> El {
     window.child(el().w(w / k).h(h / k).origin(0.0, 0.0).scale(k).child(ui))
 }
 
-fn toolbar(s: &State) -> El {
+fn toolbar(s: &State, overlays: &mut Vec<El>) -> El {
     let sewing = s.tool.sewing();
     let mode = ui::segmented("mode", &["Pattern", "Sewing"], Some(usize::from(sewing)), |s, i| {
         if (i == 1) != s.tool.sewing() {
@@ -391,8 +399,8 @@ fn toolbar(s: &State) -> El {
     // Before the first layout the width isn't known: assume it's wide.
     let width = s.sizes.borrow().get("window").map_or(f32::INFINITY, |w| w[0]) / s.ui_scale();
     let (compact, tight) = (width < 1280.0, width < 960.0);
-    for tool in if sewing { &Tool::SEWING[..] } else { &Tool::PATTERN[..] } {
-        tools = tools.child(tool_button(s, *tool, !tight, !compact));
+    for family in Family::of_mode(sewing) {
+        tools = tools.child(family_button(s, family, !tight, !compact, overlays));
     }
     let history = row().items_center().gap(2.0)
         .child(icon_button("undo", &icons::UNDO, "Undo (Ctrl+Z)", s.history.can_undo(), State::undo))
@@ -422,6 +430,34 @@ fn toolbar(s: &State) -> El {
         commands = commands.child(keycap("Ctrl K", false));
     }
     bar.child(commands)
+}
+
+/// A family's button: the tool it shows, and when the family has more than
+/// one, a chevron opening a menu of them all.
+fn family_button(s: &State, family: &'static Family, name: bool, shortcut: bool, overlays: &mut Vec<El>) -> El {
+    let shown = family.shown(s);
+    let button = tool_button(s, shown, name, shortcut);
+    if family.tools.len() < 2 {
+        return button;
+    }
+    let on = family.tools.contains(&s.tool);
+    let ink = if on { theme::on_accent() } else { theme::muted() };
+    let open = s.family_menu == Some(family.id);
+    let chevron = el().key(&format!("family-{}", family.id)).role("button").label(&format!("{} tools", family.label)).help(&format!("{} tools", family.label))
+        .size(16.0, 32.0).items_center().justify_center().radius(theme::RADIUS)
+        .fill(if on { theme::accent() } else { theme::with_alpha(theme::chrome(), 0.0) })
+        .hover(if on { theme::accent() } else { theme::raised() })
+        .on_press(move |s: &mut State| s.family_menu = if s.family_menu == Some(family.id) { None } else { Some(family.id) })
+        .child(rune::icon(&icons::CHEVRON, 12.0).color(ink));
+    let trigger = row().items_center().gap(0.0).child(button).child(chevron);
+    let mut menu = rune_kit::Menu::new(format!("family-menu-{}", family.id)).trigger(trigger).open(open).min_width(200.0)
+        .on_close(|s: &mut State| s.family_menu = None)
+        .group_label(family.label);
+    for &tool in family.tools {
+        menu = menu.item(rune_kit::MenuItem::new(tool.label()).icon(icons::tool(tool)).shortcut(tool.shortcut().to_uppercase()).checked(tool == shown)
+            .on_select(move |s: &mut State| s.set_tool(tool)));
+    }
+    menu.build(theme::kit(), overlays)
 }
 
 /// A tool: its icon, then its name and shortcut key when there's room.
@@ -548,6 +584,26 @@ fn seam_hover(s: &mut State) {
     s.seam_hover = Some(1);
 }
 
+/// The sample with a notch on its first outline seam (and so its match),
+/// the first closed piece's grain line selected, and the Notch tool in
+/// hand: notches, the grain card and the check badges.
+fn marks(s: &mut State) {
+    s.sim_off = true;
+    let seam = s.pattern.seams.iter().position(|m| m.spans().iter().all(|sp| sp.line.is_none()));
+    if let Some(side) = seam.map(|i| s.pattern.seams[i].spans()[0]) {
+        let at = clothes3d_core::sewing::point_at_fraction(&side.polyline(&s.pattern.pieces), 0.4);
+        if let Some(pos) = s.pattern.pieces[side.piece].outline_pos_at(at) {
+            s.pattern.add_notch(side.piece, pos);
+        }
+    }
+    if let Some(pi) = s.pattern.pieces.iter().position(|p| p.closed) {
+        let piece = &mut s.pattern.pieces[pi];
+        piece.grain = Some(piece.grain_line().at_angle(20.0));
+        s.sel.select_grain(pi);
+    }
+    s.set_tool(Tool::Notch);
+}
+
 /// A heavy pattern for timing the editor: a grid of 64 wobbly pieces with 40
 /// smooth points each (2,560 points), with no drape thread running.
 fn stress(s: &mut State) {
@@ -582,7 +638,7 @@ fn main() {
             setup: Some(setup),
             poll: Some(poll),
             on_key: Some(commands::on_key),
-            scenes: &[("stress", stress), ("point", point), ("seam-hover", seam_hover), ("piece", piece), ("settings", settings)],
+            scenes: &[("stress", stress), ("point", point), ("seam-hover", seam_hover), ("piece", piece), ("settings", settings), ("marks", marks)],
             ..AppSpec::new("clothes3d (Rune)", (1440.0, 900.0), State::from_args, view)
         },
         gfx::Gfx::default(),

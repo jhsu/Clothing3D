@@ -234,6 +234,35 @@ pub fn render_png(pattern: &Pattern, opts: &RenderOptions) -> Result<Vec<u8>, St
                 c.label(&format!("h{h}"), (x + 10.0, y - 10.0), ink, FONT_PX - 1.0);
             }
         }
+        // Notches: a tick in from the cut line.
+        for (n, notch) in piece.notches.iter().enumerate() {
+            let (from, to) = piece.notch_cut(notch.at);
+            let (a, b) = (c.to_px(from), c.to_px(to));
+            c.line(a, b, ink, 1.5);
+            if opts.point_labels {
+                let (dx, dy) = (a.0 - b.0, a.1 - b.1);
+                let len = (dx * dx + dy * dy).sqrt().max(1e-3);
+                let p = (a.0 + dx / len * 10.0, a.1 + dy / len * 10.0);
+                c.label(&format!("n{n}"), p, ink, FONT_PX - 1.0);
+            }
+        }
+        // Grain line: arrowheads at both ends.
+        if piece.closed {
+            let g = piece.grain_line();
+            let (a, b) = (c.to_px(g.start), c.to_px(g.end));
+            c.line(a, b, seg_ink, 1.0);
+            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+            let len = (dx * dx + dy * dy).sqrt();
+            if len > 1e-3 {
+                let (ux, uy) = (dx / len * 7.0, dy / len * 7.0);
+                let (nx, ny) = (-uy * 0.5, ux * 0.5);
+                for (tip, s) in [(b, -1.0), (a, 1.0)] {
+                    let back = (tip.0 + ux * s, tip.1 + uy * s);
+                    c.line(tip, (back.0 + nx, back.1 + ny), seg_ink, 1.0);
+                    c.line(tip, (back.0 - nx, back.1 - ny), seg_ink, 1.0);
+                }
+            }
+        }
     }
 
     if opts.seams {

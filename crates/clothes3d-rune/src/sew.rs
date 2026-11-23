@@ -4,6 +4,7 @@
 //! whole edges for side A, Enter, then side B, Enter, and sews them in
 //! proportion to their lengths. Seams are picked by their stitches.
 
+use clothes3d_core::annotate::Tone;
 use clothes3d_core::model::{Pattern, Piece, Polycurve, Vec2};
 use clothes3d_core::sewing::{EdgeSpan, OutlinePos, Seam, sew_proportionally};
 use rune::{LineCap, Shape};
@@ -366,7 +367,7 @@ pub fn preview(s: &State, plan: Plan, at: [f32; 2], mut shape: Shape) -> Shape {
 }
 
 /// The labels beside the pointer while sewing: lengths so far.
-pub fn readout(s: &State, plan: Plan, at: [f32; 2]) -> Option<(String, rune::Color)> {
+pub fn readout(s: &State, plan: Plan, at: [f32; 2]) -> Option<(String, Tone)> {
     let pieces = &s.pattern.pieces;
     let u = s.settings.lengths();
     let tol = s.settings.seam_tolerance;
@@ -375,11 +376,11 @@ pub fn readout(s: &State, plan: Plan, at: [f32; 2]) -> Option<(String, rune::Col
         let total = |side: &[EdgeSpan]| side.iter().map(|e| e.length(pieces)).sum::<f64>();
         return match (m.a.len(), m.b.len()) {
             (0, _) => None,
-            (_, 0) => Some((format!("A {}", u.format(total(&m.a))), theme::ink())),
+            (_, 0) => Some((format!("A {}", u.format(total(&m.a))), Tone::Neutral)),
             _ => {
                 let (la, lb) = (total(&m.a), total(&m.b));
                 let ok = (la - lb).abs() <= tol;
-                Some((format!("A {} ↔ B {} · Δ {}", u.format(la), u.format(lb), u.number(la - lb)), if ok { theme::ok() } else { theme::warn() }))
+                Some((format!("A {} ↔ B {} · Δ {}", u.format(la), u.format(lb), u.number(la - lb)), if ok { Tone::Good } else { Tone::Warning }))
             }
         };
     }
@@ -389,8 +390,8 @@ pub fn readout(s: &State, plan: Plan, at: [f32; 2]) -> Option<(String, rune::Col
         SewState::SecondStart(a, _) => {
             let la = a.length(pieces);
             let ok = (la - len).abs() <= tol;
-            Some((format!("{} · Δ {}", u.format(len), u.number(la - len)), if ok { theme::ok() } else { theme::warn() }))
+            Some((format!("{} · Δ {}", u.format(len), u.number(la - len)), if ok { Tone::Good } else { Tone::Warning }))
         }
-        _ => Some((u.format(len), theme::ink())),
+        _ => Some((u.format(len), Tone::Neutral)),
     }
 }

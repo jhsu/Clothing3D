@@ -65,6 +65,7 @@ pub fn piece_summary(f: Fmt, pattern: &Pattern, i: usize) -> Value {
         "bounds": bounds(f, p),
         "internal_lines": p.internals.len(),
         "drill_holes": p.drill_holes.len(),
+        "notches": p.notches.len(),
     })
 }
 
@@ -141,6 +142,14 @@ pub fn piece_detail(f: Fmt, pattern: &Pattern, i: usize) -> Value {
         v["index"] = h.into();
         v
     }).collect::<Vec<_>>().into();
+    v["notches"] = (0..p.notches.len()).map(|n| notch(f, pattern, i, n)).collect::<Vec<_>>().into();
+    let g = p.grain_line();
+    v["grain"] = json!({
+        "angle": (g.angle() * 10.0).round() / 10.0,
+        "start": f.xy(g.start),
+        "end": f.xy(g.end),
+        "own": p.grain.is_some(),
+    });
     if let Some(a) = &p.arrangement {
         v["arrangement"] = json!({
             "point": a.point,
@@ -151,6 +160,29 @@ pub fn piece_detail(f: Fmt, pattern: &Pattern, i: usize) -> Value {
         });
     }
     v
+}
+
+/// Notch `n` of piece `i`: where it is, and the pieces it is sewn to that
+/// have (or lack) a matching notch.
+fn notch(f: Fmt, pattern: &Pattern, i: usize, n: usize) -> Value {
+    let p = &pattern.pieces[i];
+    let at = p.notches[n].at;
+    let (mut matched, mut missing) = (Vec::new(), Vec::new());
+    for partner in pattern.notch_partners(i, n) {
+        let other = &pattern.pieces[partner.piece];
+        let list = if other.notch_near(other.eval_pos(partner.at), None).is_some() { &mut matched } else { &mut missing };
+        list.push(other.name.clone());
+    }
+    let pos = p.eval_pos(at);
+    json!({
+        "index": n,
+        "segment": at.seg,
+        "distance": f.len(p.notch_distance(n)),
+        "x": f.len(pos.x),
+        "y": f.len(pos.y),
+        "matched_on": matched,
+        "missing_on": missing,
+    })
 }
 
 fn span(f: Fmt, pattern: &Pattern, s: &EdgeSpan) -> Value {
@@ -196,7 +228,7 @@ pub fn seam_warnings(f: Fmt, pattern: &Pattern, pieces: &[usize], tolerance: f64
 }
 
 pub fn overview(f: Fmt, pattern: &Pattern, tolerance: f64) -> Value {
-    json!({
+    let mut v = json!({
         "units": f.name(),
         "seam_tolerance": f.len(tolerance),
         "pieces": (0..pattern.pieces.len()).map(|i| piece_summary(f, pattern, i)).collect::<Vec<_>>(),
@@ -206,7 +238,20 @@ pub fn overview(f: Fmt, pattern: &Pattern, tolerance: f64) -> Value {
             "pieces": if s.is_halves() { vec![s.a] } else { vec![s.a, s.b] },
             "kind": if s.is_halves() { "halves" } else if s.axis().is_some() { "mirrored pieces" } else { "linked copies" },
         })).collect::<Vec<_>>(),
-    })
+    });
+    // Notches whose sewn-to place on another piece has no notch.
+    let unmatched = pattern.unmatched_notches();
+    if !unmatched.is_empty() {
+        v["unmatched_notches"] = unmatched.iter().map(|&(pi, n, partner)| json!({
+            "piece": pi,
+            "piece_name": pattern.pieces[pi].name,
+            "notch": n,
+            "seam": partner.seam,
+            "missing_on": partner.piece,
+            "missing_on_name": pattern.pieces[partner.piece].name,
+        })).collect::<Vec<_>>().into();
+    }
+    v
 }
 
 #[cfg(test)]

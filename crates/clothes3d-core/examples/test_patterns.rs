@@ -29,16 +29,7 @@ fn smooth(x: f64, y: f64, dx: f64, dy: f64) -> Point {
 }
 
 fn piece(name: &str, points: Vec<Point>) -> Piece {
-    Piece {
-        id: 0,
-        name: name.into(),
-        points,
-        closed: true,
-        seam_allowance: 0.0,
-        arrangement: None,
-        internals: Vec::new(),
-        drill_holes: Vec::new(),
-    }
+    Piece { points, closed: true, ..Piece::new(name) }
 }
 
 fn rect(name: &str, x: f64, y: f64, w: f64, h: f64) -> Piece {

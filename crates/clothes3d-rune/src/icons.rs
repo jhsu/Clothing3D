@@ -39,6 +39,14 @@ icon!(SEW, "c3d-sew", r#"<path d="M4 16L15 5" fill="none" stroke="currentColor" 
 // Several edges to several.
 icon!(SEW_MANY, "c3d-sew-many", r#"<path d="M4 3V9M4 11V17M16 3V17" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>"#,
     r#"<path d="M6.5 6L13.5 5M6.5 14L13.5 15" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-opacity="0.7"/>"#);
+// An edge with a notch cut into it.
+icon!(NOTCH, "c3d-notch", r#"<path d="M2 13H8.5L10 8.5L11.5 13H18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    r#"<line x1="2" y1="16" x2="18" y2="16" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-opacity="0.5"/>"#);
+// A drill hole: a crossed dot inside an outline.
+icon!(DRILL_HOLE, "c3d-drill-hole", r#"<rect x="3" y="3" width="14" height="14" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-opacity="0.55"/>"#,
+    r#"<path d="M7.5 7.5L12.5 12.5M12.5 7.5L7.5 12.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>"#);
+// A small chevron, for a button's menu of tools.
+icon!(CHEVRON, "c3d-chevron", r#"<path d="M6 8L10 12L14 8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#);
 icon!(UNDO, "c3d-undo", r#"<path d="M7 5L3.5 8.5L7 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"#,
     r#"<path d="M4 8.5H12.5A4 4 0 0 1 12.5 16.5H9" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>"#);
 icon!(REDO, "c3d-redo", r#"<path d="M13 5L16.5 8.5L13 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"#,
@@ -52,6 +60,8 @@ pub fn tool(t: Tool) -> &'static Icon {
         Tool::AddPoint => &ADD_POINT,
         Tool::Line => &LINE,
         Tool::Dart => &DART,
+        Tool::Notch => &NOTCH,
+        Tool::DrillHole => &DRILL_HOLE,
         Tool::SelectSeam => &SEAM,
         Tool::Sew => &SEW,
         Tool::SewMany => &SEW_MANY,

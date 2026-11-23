@@ -60,6 +60,18 @@ impl State {
             self.pattern.remove_points(&outline);
         } else if let Some((pi, h)) = sel.hole {
             self.pattern.pieces[pi].drill_holes.remove(h);
+        } else if sel.grain.is_some() {
+            self.abandon_checkpoint();
+            self.sel = sel;
+            self.message("A grain line can be turned, not deleted");
+            return;
+        } else if let Some((pi, i)) = sel.notch {
+            // A notch and its matches are one alignment mark: they go together.
+            let others = self.pattern.remove_notch_and_matches(pi, i);
+            if !others.is_empty() {
+                let names: Vec<String> = others.iter().map(|&p| self.pattern.pieces[p].name.clone()).collect();
+                self.message(format!("Notch removed, with its match on {}", names.join(", ")));
+            }
         } else if let Some((pi, li)) = sel.line {
             self.pattern.remove_internal_line(pi, li);
         } else if let Some(pi) = sel.piece {
@@ -283,11 +295,16 @@ impl State {
     /// Move the selected points, else the hole, else the piece, by `d`.
     pub fn nudge(&mut self, d: clothes3d_core::model::Vec2) {
         let sel = self.sel.clone();
-        if sel.points.is_empty() && sel.hole.is_none() && sel.piece.is_none() {
+        // A notch stays on its outline: arrows don't move it off.
+        if sel.points.is_empty() && sel.hole.is_none() && sel.piece.is_none() || sel.notch.is_some() {
             return;
         }
         self.edit(|p| {
-            if !sel.points.is_empty() {
+            if let Some(pi) = sel.grain {
+                let piece = &mut p.pieces[pi];
+                let g = piece.grain_line();
+                piece.grain = Some(clothes3d_core::model::GrainLine { start: g.start + d, end: g.end + d });
+            } else if !sel.points.is_empty() {
                 for r in &sel.points {
                     let pos = &mut r.path_mut(p).points_mut()[r.point].pos;
                     *pos = *pos + d;

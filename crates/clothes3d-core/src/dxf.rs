@@ -5,6 +5,8 @@
 //! - layer 1: boundary POLYLINE, plus "Piece Name" / "Quantity" TEXT
 //! - layer 2: turn points (POINT)
 //! - layer 3: curve points (POINT)
+//! - layer 4: notches (LINE), from the cut line inward
+//! - layer 7: grain line (LINE), the piece's own or the default vertical one
 //! - layer 8: internal lines, as open or closed POLYLINEs
 //! - layer 13: drill holes (POINT)
 //! - layer 14: sew line POLYLINE, for pieces with seam allowance
@@ -18,8 +20,7 @@
 //! without a layer-2/3 marker. Coordinates are written as-is (millimetres,
 //! Y up) and declared with `Units: METRIC`.
 //!
-//! Not yet exported: seams (AAMA has no seam concept), notches, grain lines,
-//! grading. Internal lines all go on layer 8 whatever they mark.
+//! Not yet exported: seams (AAMA has no seam concept), grading. Internal lines all go on layer 8 whatever they mark.
 
 use std::collections::HashSet;
 use std::fmt::{Display, Write};
@@ -214,6 +215,14 @@ impl DxfWriter {
         self.polyline_closed(layer, pts, true);
     }
 
+    /// A LINE on `layer` from `a` to `b`.
+    fn line(&mut self, layer: u8, a: Vec2, b: Vec2) {
+        self.pair(0, "LINE");
+        self.pair(8, layer);
+        self.point(10, a);
+        self.point(11, b);
+    }
+
     fn polyline_closed(&mut self, layer: u8, pts: impl Iterator<Item = Vec2>, closed: bool) {
         self.pair(0, "POLYLINE");
         self.pair(8, layer);
@@ -251,6 +260,13 @@ impl DxfWriter {
             }
             self.polyline_closed(8, pts.into_iter(), line.closed);
         }
+
+        for notch in &piece.notches {
+            let (from, to) = piece.notch_cut(notch.at);
+            self.line(4, from, to);
+        }
+        let grain = piece.grain_line();
+        self.line(7, grain.start, grain.end);
 
         let marks = verts.iter().filter_map(|&(p, kind)| match kind? {
             PointKind::Turn => Some((2, p)),
@@ -397,6 +413,32 @@ mod tests {
         let drills: Vec<_> = entities(&p, "POINT").into_iter().filter(|e| value(e, 8) == "13").collect();
         assert_eq!(drills.len(), 1);
         assert_eq!((value(drills[0], 10), value(drills[0], 20)), ("50", "55"));
+    }
+
+    #[test]
+    fn notches_and_grain_lines() {
+        use crate::model::{GrainLine, Notch};
+        use crate::sewing::OutlinePos;
+        let mut piece = square("Front", 0.0);
+        piece.seam_allowance = 10.0;
+        piece.notches.push(Notch { at: OutlinePos::new(0, 0.5) });
+        let plain = square("Back", 200.0);
+        let mut turned = square("Yoke", 400.0);
+        turned.grain = Some(GrainLine { start: Vec2::new(410.0, 10.0), end: Vec2::new(490.0, 90.0) });
+        let pattern = Pattern { pieces: vec![piece, plain, turned], ..Default::default() };
+        let p = pairs(&export_aama(&pattern, "S").text);
+        let lines = entities(&p, "LINE");
+        let ends = |e: &[(u16, String)]| [10, 20, 11, 21].map(|c| value(e, c).to_string());
+        let on = |layer: &str| lines.iter().filter(|e| value(e, 8) == layer).map(|e| ends(e)).collect::<Vec<_>>();
+        // The notch cuts 6 mm in from the cut line, 10 mm below the bottom edge.
+        assert_eq!(on("4"), [["50", "-10", "50", "-4"].map(String::from)]);
+        // Every piece has a grain line: the default vertical one, or its own.
+        let grain = on("7");
+        assert_eq!(grain.len(), 3);
+        assert_eq!(grain[0][0], "50");
+        assert_eq!(grain[0][0], grain[0][2]);
+        assert_eq!(grain[1][0], "250");
+        assert_eq!(grain[2], ["410", "10", "490", "90"].map(String::from));
     }
 
     #[test]

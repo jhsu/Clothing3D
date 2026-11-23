@@ -235,7 +235,7 @@ fn stress_frame_times() {
         std::hint::black_box(std::hash::Hasher::finish(&h));
     });
     // The panels around the canvas, which every view builds again.
-    for (name, f) in [("building the inspector", inspector::view as fn(&State) -> El), ("building the toolbar", toolbar), ("building the status bar", status)] {
+    for (name, f) in [("building the inspector", inspector::view as fn(&State) -> El), ("building the toolbar", |s: &State| toolbar(s, &mut Vec::new())), ("building the status bar", status)] {
         let t = Instant::now();
         for _ in 0..50 {
             std::hint::black_box(f(&rt.state));
@@ -979,3 +979,142 @@ fn the_test_patterns_open_edit_and_draw_consistently() {
 }
 
 
+
+/// A keystroke: one letter, no modifiers.
+fn letter(rt: &mut Runtime<State>, k: &str) {
+    key(rt, rune::Key::Text(k.into()), rune::Mods::default());
+}
+
+/// The first seam joining two outlines, and the middle of its first side.
+fn outline_seam(s: &State) -> (usize, Vec2) {
+    let pieces = &s.pattern.pieces;
+    let si = s.pattern.seams.iter().position(|m| m.spans().iter().all(|sp| sp.line.is_none())).expect("an outline seam");
+    let side = s.pattern.seams[si].spans()[0];
+    (si, clothes3d_core::sewing::point_at_fraction(&side.polyline(pieces), 0.37))
+}
+
+fn notches(s: &State) -> usize {
+    s.pattern.pieces.iter().map(|p| p.notches.len()).sum()
+}
+
+#[test]
+fn notching_a_sewn_edge_adds_its_match_and_delete_takes_both() {
+    let mut rt = runtime();
+    let (si, at) = outline_seam(&rt.state);
+    let [a, b] = rt.state.pattern.seams[si].spans();
+    letter(&mut rt, "n");
+    assert_eq!(rt.state.tool, tools::Tool::Notch);
+    let w = window_at(&rt, at);
+    click(&mut rt, w);
+    assert_eq!(rt.state.pattern.pieces[a.piece].notches.len(), 1);
+    assert_eq!(rt.state.pattern.pieces[b.piece].notches.len(), 1, "the match on the other side");
+    assert!(rt.state.pattern.unmatched_notches().is_empty());
+    assert!(rt.state.sel.notch.is_some());
+    assert!(rt.state.status.as_deref().is_some_and(|m| m.contains("match")), "{:?}", rt.state.status);
+    key(&mut rt, rune::Key::Delete, rune::Mods::default());
+    assert_eq!(notches(&rt.state), 0, "a notch and its match go together");
+    undo(&mut rt);
+    assert_eq!(notches(&rt.state), 2);
+}
+
+#[test]
+fn dragging_a_notch_slides_it_along_and_its_match_follows() {
+    let mut rt = runtime();
+    let (si, at) = outline_seam(&rt.state);
+    let a = rt.state.pattern.seams[si].spans()[0];
+    rt.state.checkpoint();
+    let pos = rt.state.pattern.pieces[a.piece].outline_pos_at(at).expect("on the outline");
+    rt.state.pattern.add_notch(a.piece, pos);
+    rt.state.send_pattern();
+    letter(&mut rt, "v");
+    let pieces = &rt.state.pattern.pieces;
+    let to = clothes3d_core::sewing::point_at_fraction(&a.polyline(pieces), 0.6);
+    let (from, to) = (window_at(&rt, at), window_at(&rt, to));
+    drag(&mut rt, from, to);
+    let p = &rt.state.pattern.pieces[a.piece];
+    assert!((p.eval_pos(p.notches[0].at) - at).length() > 1.0, "the notch moved");
+    assert!(rt.state.pattern.unmatched_notches().is_empty(), "its match came along");
+    assert_eq!(rt.state.sel.notch, Some((a.piece, 0)));
+}
+
+#[test]
+fn a_family_button_shows_the_tool_used_last_and_its_menu_switches_tools() {
+    let mut rt = runtime();
+    assert!(rt.find("tool-n").is_some() && rt.find("tool-d").is_none(), "Marks shows Notch first");
+    letter(&mut rt, "d");
+    assert_eq!(rt.state.tool, tools::Tool::DrillHole);
+    assert!(rt.find("tool-d").is_some() && rt.find("tool-n").is_none(), "now it shows the drill hole");
+    let chevron = rt.find("family-marks").expect("the Marks menu button");
+    click(&mut rt, chevron);
+    assert_eq!(rt.state.family_menu, Some("marks"));
+    let item = rt.elements().into_iter()
+        .find(|e| !e.exiting && (e.label.as_deref() == Some("Notch") || e.text.as_deref() == Some("Notch")))
+        .map(|e| (e.rect[0] + e.rect[2] / 2.0, e.rect[1] + e.rect[3] / 2.0))
+        .expect("the Notch item");
+    click(&mut rt, item);
+    assert_eq!(rt.state.tool, tools::Tool::Notch);
+    assert_eq!(rt.state.family_menu, None);
+    // Picking another family's tool leaves Marks showing the notch.
+    letter(&mut rt, "p");
+    assert!(rt.find("tool-n").is_some());
+}
+
+#[test]
+fn a_dart_at_a_corner_is_refused_and_says_why() {
+    let mut rt = runtime();
+    let s = &rt.state;
+    let (pi, k) = s.pattern.pieces.iter().enumerate().filter(|(_, p)| p.closed).find_map(|(pi, p)| {
+        let n = p.points.len();
+        (0..n).find(|&k| {
+            let (a, b, c) = (p.points[(k + n - 1) % n].pos, p.points[k].pos, p.points[(k + 1) % n].pos);
+            let (u, v) = (b - a, c - b);
+            p.points[k].kind == clothes3d_core::model::PointKind::Turn && (u.x * v.y - u.y * v.x).abs() > 0.5 * u.length() * v.length()
+        }).map(|k| (pi, k))
+    }).expect("a sharp corner");
+    letter(&mut rt, "t");
+    let at = window_at(&rt, rt.state.pattern.pieces[pi].points[k].pos);
+    rt.pointer_move(at.0, at.1);
+    rt.frame(1.0 / 60.0);
+    let plan = rt.state.plan(0);
+    let o = origin(&rt);
+    let note = tools::hover_note(&rt.state, plan, [at.0 - o[0], at.1 - o[1]]).expect("a note at the corner");
+    assert!(note.blocks(), "{note:?}");
+    click(&mut rt, at);
+    assert!(rt.state.dart.is_none(), "nothing placed");
+    assert!(rt.state.status.as_deref().is_some_and(|m| m.contains("corner")), "{:?}", rt.state.status);
+}
+
+#[test]
+fn the_grain_line_turns_with_its_piece_and_its_card_sets_it() {
+    let mut rt = runtime();
+    let pi = (0..rt.state.pattern.pieces.len()).find(|&i| rt.state.pattern.pieces[i].closed).unwrap();
+    assert!(rt.state.pattern.pieces[pi].grain.is_none());
+    rt.update(move |s, _| s.sel = Selection::piece(pi));
+    rt.frame(1.0 / 60.0);
+    letter(&mut rt, "r");
+    let angle = rt.state.pattern.pieces[pi].grain_line().angle();
+    assert!((angle.abs() - 90.0).abs() < 1e-6, "turned with the piece: {angle}");
+    rt.update(move |s, _| s.sel.select_grain(pi));
+    rt.frame(1.0 / 60.0);
+    let bias = rt.find("grain-bias").expect("the grain card");
+    click(&mut rt, bias);
+    assert!((rt.state.pattern.pieces[pi].grain_line().angle() - 45.0).abs() < 1e-6);
+    // Delete leaves the piece and its grain alone.
+    let n = rt.state.pattern.pieces.len();
+    key(&mut rt, rune::Key::Delete, rune::Mods::default());
+    assert_eq!(rt.state.pattern.pieces.len(), n);
+}
+
+#[test]
+fn a_check_badge_marks_an_uneven_seam_and_selects_it() {
+    let mut rt = runtime();
+    let checks = notes::checks(&rt.state);
+    let (i, seam) = checks.iter().enumerate().find_map(|(i, n)| match n.about {
+        clothes3d_core::annotate::About::Seam(si) => Some((i, si)),
+        _ => None,
+    }).expect("the sample's uneven seam is flagged");
+    let badge = rt.find(&format!("check-0-{i}")).expect("its badge on the pane");
+    click(&mut rt, badge);
+    assert_eq!(rt.state.sel.seams, [seam]);
+    assert!(rt.state.status.as_deref().is_some_and(|m| m.contains("differ")), "{:?}", rt.state.status);
+}

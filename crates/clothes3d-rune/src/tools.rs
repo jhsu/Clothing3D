@@ -4,9 +4,10 @@
 //! as the egui app's tool of the same name; the sewing tools are in
 //! [`crate::sew`].
 
+use clothes3d_core::annotate::{About, Annotation, SpotName, Tone};
 use clothes3d_core::curves::CurveEdit;
-use clothes3d_core::model::{InternalLine, Pattern, Piece, Point, Polycurve, Vec2};
-use clothes3d_core::sewing::OutlinePos;
+use clothes3d_core::model::{InternalLine, Pattern, Piece, Point, PointKind, Polycurve, Vec2};
+use clothes3d_core::sewing::{OutlinePos, polyline_length};
 use rune::{LineCap, Shape};
 
 use crate::State;
@@ -24,13 +25,15 @@ pub enum Tool {
     AddPoint,
     Line,
     Dart,
+    Notch,
+    DrillHole,
     SelectSeam,
     Sew,
     SewMany,
 }
 
 impl Tool {
-    pub const PATTERN: [Tool; 6] = [Tool::Select, Tool::Curve, Tool::Draw, Tool::AddPoint, Tool::Line, Tool::Dart];
+    pub const PATTERN: [Tool; 8] = [Tool::Select, Tool::Curve, Tool::Draw, Tool::AddPoint, Tool::Line, Tool::Dart, Tool::Notch, Tool::DrillHole];
     pub const SEWING: [Tool; 3] = [Tool::SelectSeam, Tool::Sew, Tool::SewMany];
 
     pub fn sewing(self) -> bool {
@@ -45,6 +48,8 @@ impl Tool {
             Tool::AddPoint => "Add point",
             Tool::Line => "Line",
             Tool::Dart => "Dart",
+            Tool::Notch => "Notch",
+            Tool::DrillHole => "Drill hole",
             Tool::SelectSeam => "Seams",
             Tool::Sew => "Sew",
             Tool::SewMany => "Sew M:N",
@@ -61,6 +66,8 @@ impl Tool {
             Tool::AddPoint => "a",
             Tool::Line => "i",
             Tool::Dart => "t",
+            Tool::Notch => "n",
+            Tool::DrillHole => "d",
             Tool::Sew => "s",
             Tool::SewMany => "m",
         }
@@ -87,10 +94,49 @@ impl Tool {
             Tool::AddPoint => "Click an outline or internal line to insert a point",
             Tool::Dart if s.dart.is_some() => "Click the dart's tip · type a width + Enter · Esc cancels",
             Tool::Dart => "Click a closed piece's outline where the dart opens",
+            Tool::Notch => "Click an outline to notch it; where it's sewn, the matching notch goes on too · click a notch to pick it",
+            Tool::DrillHole => "Click inside a piece to mark a drill hole",
             Tool::SelectSeam => "Click a seam to select it (Shift adds) · drag a box across seams · Del removes",
             Tool::Sew => crate::sew::hint(s),
             Tool::SewMany => crate::sew::many_hint(s),
         }
+    }
+}
+
+/// Tools that share a toolbar button. The button shows the one used last;
+/// its menu lists them all. A tool's key picks it straight away.
+pub struct Family {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub tools: &'static [Tool],
+}
+
+impl Family {
+    pub const PATTERN: &'static [Family] = &[
+        Family { id: "select", label: "Select", tools: &[Tool::Select] },
+        Family { id: "pen", label: "Pen", tools: &[Tool::Draw] },
+        Family { id: "points", label: "Points", tools: &[Tool::AddPoint] },
+        Family { id: "lines", label: "Lines", tools: &[Tool::Line, Tool::Curve] },
+        Family { id: "darts", label: "Darts", tools: &[Tool::Dart] },
+        Family { id: "marks", label: "Marks", tools: &[Tool::Notch, Tool::DrillHole] },
+    ];
+    pub const SEWING: &'static [Family] = &[
+        Family { id: "seams", label: "Seams", tools: &[Tool::SelectSeam] },
+        Family { id: "sew", label: "Sew", tools: &[Tool::Sew, Tool::SewMany] },
+    ];
+
+    /// The families of the current mode's toolbar.
+    pub fn of_mode(sewing: bool) -> &'static [Family] {
+        if sewing { Self::SEWING } else { Self::PATTERN }
+    }
+
+    /// The tool the button shows: the active one if it's here, else the
+    /// one used last, else the first.
+    pub fn shown(&self, s: &State) -> Tool {
+        if self.tools.contains(&s.tool) {
+            return s.tool;
+        }
+        s.recent.iter().copied().find(|t| self.tools.contains(t)).unwrap_or(self.tools[0])
     }
 }
 
@@ -178,6 +224,9 @@ impl State {
             self.finish_drawing(false);
         }
         self.tool = tool;
+        self.recent.retain(|&t| t != tool);
+        self.recent.insert(0, tool);
+        self.family_menu = None;
         self.dart = None;
         self.typed.clear();
         self.sew = Default::default();
@@ -255,12 +304,14 @@ impl State {
 }
 
 /// Where a dart opens for a click at `at`: a point under it, else the
-/// nearest outline position.
-fn pick_dart_start(pattern: &Pattern, plan: Plan, at: [f32; 2]) -> Option<(usize, OutlinePos)> {
+/// outline spot there (snapping to a notch or an edge's middle).
+fn dart_spot(pattern: &Pattern, plan: Plan, at: [f32; 2]) -> Option<(usize, OutlinePos, Option<SpotName>)> {
     if let Some(r) = pick_point(pattern, plan, at, None).filter(|r| r.line.is_none()) {
-        return Some((r.piece, pattern.pieces[r.piece].point_pos(r.point)));
+        let piece = &pattern.pieces[r.piece];
+        let name = if piece.points[r.point].kind == PointKind::Turn { SpotName::Corner } else { SpotName::SmoothPoint };
+        return Some((r.piece, piece.point_pos(r.point), Some(name)));
     }
-    pick_outline(pattern, plan, at).map(|(pi, seg, t, _)| (pi, OutlinePos::new(seg, t)))
+    outline_spot(pattern, plan, at)
 }
 
 fn near(plan: Plan, p: Vec2, at: [f32; 2]) -> bool {
@@ -270,13 +321,119 @@ fn near(plan: Plan, p: Vec2, at: [f32; 2]) -> bool {
 /// A press with a drawing or marking tool.
 pub fn press(s: &mut State, plan: Plan, at: [f32; 2], clicks: u32) {
     s.typed.clear();
+    // A spot the tool can't use: say why rather than act.
+    if let Some(note) = hover_note(s, plan, at).filter(Annotation::blocks) {
+        s.message(note.text);
+        return;
+    }
     match s.tool {
         Tool::Draw => draw_click(s, plan, at),
         Tool::Line => line_click(s, plan, at, clicks),
         Tool::AddPoint => drop(add_point(s, plan, at)),
         Tool::Dart => dart_click(s, plan, at),
+        Tool::Notch => notch_click(s, plan, at),
+        Tool::DrillHole => hole_click(s, plan, at),
         _ => {}
     }
+}
+
+/// How far (mm) a click reaches to snap onto a named spot.
+fn reach(plan: Plan) -> f64 {
+    f64::from(PICK) / plan.zoom
+}
+
+/// The outline spot a click at `at` lands on: `(piece, position, name)`.
+fn outline_spot(pattern: &Pattern, plan: Plan, at: [f32; 2]) -> Option<(usize, OutlinePos, Option<SpotName>)> {
+    let (pi, seg, t, _) = pick_outline(pattern, plan, at)?;
+    let (pos, name) = pattern.pieces[pi].snap_spot(OutlinePos::new(seg, t), reach(plan));
+    Some((pi, pos, name))
+}
+
+/// What a click with the active tool at `at` would do, as an annotation:
+/// the spot it lands on, a measurement, or why it can't go there (a click
+/// there then says so instead of acting).
+pub fn hover_note(s: &State, plan: Plan, at: [f32; 2]) -> Option<Annotation> {
+    let p = &s.pattern;
+    let u = s.settings.lengths();
+    match s.tool {
+        Tool::Notch => {
+            let (pi, pos, name) = outline_spot(p, plan, at)?;
+            let piece = &p.pieces[pi];
+            let text = match name {
+                Some(SpotName::Notch) => "Notch · click to pick it".to_string(),
+                Some(n) => n.label().to_string(),
+                None => format!("{} along", u.format(polyline_length(&piece.walk(OutlinePos::new(pos.seg, 0.0), pos)))),
+            };
+            Some(Annotation::new(Tone::Neutral, piece.eval_pos(pos), text, About::Spot))
+        }
+        Tool::Dart => match s.dart {
+            None => {
+                let (pi, pos, name) = dart_spot(p, plan, at)?;
+                let w = s.settings.dart_width;
+                let there = p.pieces[pi].eval_pos(pos);
+                Some(match p.dart_check(pi, pos, w, None) {
+                    Err(why) => Annotation::invalid(there, why),
+                    Ok(_) => Annotation::new(Tone::Neutral, there, name.map_or_else(|| format!("{} wide", u.format(w)), |n| n.label().to_string()), About::Spot),
+                })
+            }
+            Some((pi, start)) => {
+                let tip = plan.to_world(at);
+                let w = s.settings.dart_width;
+                Some(match p.dart_check(pi, start, w, Some(tip)) {
+                    Err(why) => Annotation::invalid(tip, why),
+                    Ok(_) => {
+                        let long = (tip - p.pieces[pi].eval_pos(start)).length();
+                        Annotation::new(Tone::Neutral, tip, format!("{} long · {} wide", u.format(long), u.format(w)), About::Spot)
+                    }
+                })
+            }
+        },
+        Tool::DrillHole => {
+            let w = plan.to_world(at);
+            piece_at(p, w).map(|_| Annotation::new(Tone::Neutral, w, "Drill hole", About::Spot))
+        }
+        Tool::Sew | Tool::SewMany => crate::sew::readout(s, plan, at).map(|(text, tone)| Annotation::new(tone, plan.to_world(at), text, About::Spot)),
+        _ => None,
+    }
+}
+
+/// A click with the Notch tool: on a notch, pick it; elsewhere on an
+/// outline, notch it and wherever it is sewn to.
+fn notch_click(s: &mut State, plan: Plan, at: [f32; 2]) {
+    let Some((pi, pos, name)) = outline_spot(&s.pattern, plan, at) else {
+        s.message("Click a piece's outline to notch it");
+        return;
+    };
+    let piece = &s.pattern.pieces[pi];
+    if name == Some(SpotName::Notch)
+        && let Some(i) = piece.notch_near(piece.eval_pos(pos), None)
+    {
+        s.sel.select_notch(pi, i);
+        return;
+    }
+    s.checkpoint();
+    let added = s.pattern.add_notch(pi, pos);
+    let (_, i) = added[0];
+    s.sel.select_notch(pi, i);
+    let names: Vec<String> = added[1..].iter().map(|&(pj, _)| s.pattern.pieces[pj].name.clone()).collect();
+    s.message(if names.is_empty() { "Notch added".to_string() } else { format!("Notch added, with its match on {}", names.join(", ")) });
+    s.send_pattern();
+}
+
+/// A click with the Drill hole tool: a hole where it lands, inside a piece.
+fn hole_click(s: &mut State, plan: Plan, at: [f32; 2]) {
+    let w = snap(s, plan, at, &[], false).0;
+    let Some(pi) = piece_at(&s.pattern, w).or_else(|| piece_at(&s.pattern, plan.to_world(at))) else {
+        s.message("Click inside a piece to mark a drill hole");
+        return;
+    };
+    s.checkpoint();
+    let holes = &mut s.pattern.pieces[pi].drill_holes;
+    holes.push(w);
+    let h = holes.len() - 1;
+    s.sel.select_hole(pi, h);
+    s.message("Drill hole added");
+    s.send_pattern();
 }
 
 /// Insert a point on the outline or internal line under `at`.
@@ -457,9 +614,8 @@ fn line_click(s: &mut State, plan: Plan, at: [f32; 2], clicks: u32) {
 
 fn dart_click(s: &mut State, plan: Plan, at: [f32; 2]) {
     let Some((pi, start)) = s.dart else {
-        match pick_dart_start(&s.pattern, plan, at) {
-            Some((pi, _)) if !s.pattern.pieces[pi].closed => s.message("Darts go in closed pieces"),
-            Some(start) => s.dart = Some(start),
+        match dart_spot(&s.pattern, plan, at) {
+            Some((pi, pos, _)) => s.dart = Some((pi, pos)),
             None => s.message("Click a piece's outline where the dart opens"),
         }
         return;
@@ -561,7 +717,7 @@ pub fn preview(s: &State, pane: usize, plan: Plan, mut shape: Shape) -> Shape {
         }
         Tool::Dart => match s.dart {
             None => {
-                if let Some((pi, o)) = pick_dart_start(p, plan, at).filter(|&(pi, _)| p.pieces[pi].closed) {
+                if let Some((pi, o, _)) = dart_spot(p, plan, at).filter(|&(pi, ..)| p.pieces[pi].closed) {
                     shape = ring(shape, plan.to_screen(p.pieces[pi].eval_pos(o)), 4.0);
                 }
             }
@@ -575,8 +731,24 @@ pub fn preview(s: &State, pane: usize, plan: Plan, mut shape: Shape) -> Shape {
                 shape = ring(shape, plan.to_screen(piece.eval_pos(o)), 3.0);
             }
         },
+        Tool::Notch => {
+            if let Some((pi, pos, _)) = outline_spot(p, plan, at) {
+                let piece = &p.pieces[pi];
+                let (a, b) = piece.notch_cut(pos);
+                shape = shape.line(plan.to_screen(a), plan.to_screen(b), 2.0, LineCap::Round, theme::accent());
+                shape = ring(shape, plan.to_screen(piece.eval_pos(pos)), 4.0);
+            }
+        }
+        Tool::DrillHole => {
+            let c = plan.to_screen(snap(s, plan, at, &[], false).0);
+            shape = ring(shape, c, 4.0);
+        }
         Tool::Sew | Tool::SewMany => shape = crate::sew::preview(s, plan, at, shape),
         Tool::Select | Tool::Curve | Tool::SelectSeam => {}
+    }
+    // A spot the tool can't use is ringed in amber.
+    if let Some(note) = hover_note(s, plan, at).filter(Annotation::blocks) {
+        shape = shape.stroke_with(circle(plan.to_screen(note.at), 7.0), true, 1.5, LineCap::Round, theme::warn());
     }
     shape
 }

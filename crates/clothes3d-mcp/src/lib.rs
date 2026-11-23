@@ -544,6 +544,31 @@ impl Tools {
         self.edit("remove drill hole", vec![Edit::RemoveDrillHole(p)]).await
     }
 
+    /// Mark a notch on a piece's outline, `distance` along `segment` from
+    /// its start. Where that spot is sewn, a matching notch is added on the
+    /// other side of the seam too (at the same fraction along it); notes
+    /// name each one. Returns the notch's index on the piece. get_piece
+    /// lists notches, the pieces they match on and where a match is missing.
+    #[tool]
+    async fn add_notch(&self, Parameters(p): Parameters<edit::AddNotch>) -> Result<CallToolResult, ErrorData> {
+        self.edit("add notch", vec![Edit::AddNotch(p)]).await
+    }
+
+    /// Delete a notch and its matching notches where it is sewn (they mark
+    /// one place). Later notches on those pieces move down one index.
+    #[tool(annotations(destructive_hint = true))]
+    async fn remove_notch(&self, Parameters(p): Parameters<edit::NotchOnly>) -> Result<CallToolResult, ErrorData> {
+        self.edit("remove notch", vec![Edit::RemoveNotch(p)]).await
+    }
+
+    /// Set a piece's grain line direction: `angle` degrees counter-clockwise
+    /// from straight up the table (0 straight grain, 90 cross grain, 45 bias).
+    /// The line turns about its middle; get_piece reports it under "grain".
+    #[tool]
+    async fn set_grain(&self, Parameters(p): Parameters<edit::SetGrain>) -> Result<CallToolResult, ErrorData> {
+        self.edit("set grain", vec![Edit::SetGrain(p)]).await
+    }
+
     /// Add a dart: two stitch-line legs from the outline, `width` apart along
     /// it either side of `at`, meeting at `tip`, sewn to each other so the
     /// dart closes in the drape. Returns the new seam; a note names the legs'

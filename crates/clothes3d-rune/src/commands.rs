@@ -60,6 +60,8 @@ pub const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::Tool(Tool::AddPoint), "Add point tool", "A"),
     (Command::Tool(Tool::Line), "Internal line tool", "I"),
     (Command::Tool(Tool::Dart), "Dart tool", "T"),
+    (Command::Tool(Tool::Notch), "Notch tool", "N"),
+    (Command::Tool(Tool::DrillHole), "Drill hole tool", "D"),
     (Command::Tool(Tool::SelectSeam), "Select seam tool", "V"),
     (Command::Tool(Tool::Sew), "Free sewing tool", "S"),
     (Command::Tool(Tool::SewMany), "M:N sewing tool", "M"),

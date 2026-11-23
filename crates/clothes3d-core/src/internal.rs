@@ -12,7 +12,8 @@
 //! A line that is its own mirror image (across a piece's own mirror line)
 //! has none. Applying the same edit twice changes nothing more.
 
-use crate::model::{InternalLine, Isometry, Pattern, Piece, Point, Polycurve, Vec2};
+use crate::model::{InternalLine, Isometry, Notch, Pattern, Piece, Point, Polycurve, Vec2};
+use crate::notch::SAME_NOTCH;
 use crate::sewing::OutlinePos;
 
 /// Positions closer than this (mm) count as equal.
@@ -132,8 +133,14 @@ fn spread<T: Clone>(
     changed
 }
 
+/// Where each of `piece`'s notches is.
+fn notch_points(piece: &Piece) -> Vec<Vec2> {
+    piece.notches.iter().map(|n| piece.eval_pos(n.at)).collect()
+}
+
 impl Pattern {
-    /// Repeat on linked pieces and halves the internal line and drill hole
+    /// Repeat on linked pieces and halves the internal line, drill hole,
+    /// notch and grain line
     /// edits made since `before`. Returns whether anything changed.
     pub(crate) fn mirror_internals(&mut self, before: &Pattern) -> bool {
         let mut changed = false;
@@ -146,15 +153,32 @@ impl Pattern {
             for (from, to, map) in sides {
                 let (Some(old), Some(_)) = (before.pieces.get(from), self.pieces.get(to)) else { continue };
                 let now = &self.pieces[from];
+                // Notches as where they are, so they compare across pieces.
+                let (old_notches, now_notches) = (notch_points(old), notch_points(now));
+                let grain_moved = old.grain != now.grain && from != to;
                 if old.internals.len() == now.internals.len()
                     && old.drill_holes == now.drill_holes
+                    && old_notches == now_notches
+                    && !grain_moved
                     && old.internals.iter().zip(&now.internals).all(|(a, b)| a.same_shape(b))
                 {
                     continue;
                 }
-                let (now_lines, now_holes) = (now.internals.clone(), now.drill_holes.clone());
+                let (now_lines, now_holes, now_grain) = (now.internals.clone(), now.drill_holes.clone(), now.grain);
                 let target = &mut self.pieces[to];
                 let halves = from == to;
+                if grain_moved && target.grain != now_grain.map(|g| g.mapped(&map)) {
+                    target.grain = now_grain.map(|g| g.mapped(&map));
+                    changed = true;
+                }
+                let mut target_notches = notch_points(target);
+                if spread(&old_notches, &now_notches, &mut target_notches, halves, |&p| map.apply(p), |a, b| (*a - *b).length() < SAME_NOTCH, |_, _| {}) {
+                    target.notches = target_notches
+                        .into_iter()
+                        .filter_map(|p| target.closest_on_outline(p).map(|(seg, t, ..)| Notch { at: OutlinePos::new(seg, t) }))
+                        .collect();
+                    changed = true;
+                }
                 // A replaced line keeps its id, so seams sewn to it stay; new
                 // ones get theirs from `assign_piece_ids`.
                 changed |= spread(
@@ -235,6 +259,9 @@ impl Pattern {
                 *a = f(*a);
             }
         }
+        for n in &mut self.pieces[piece].notches {
+            n.at = f(n.at);
+        }
     }
 
     /// Add the mirror images (across `fa`–`fb`) of `piece`'s internal lines
@@ -252,6 +279,14 @@ impl Pattern {
         for (h, image) in p.drill_holes.clone().into_iter().zip(holes) {
             if (h - image).length() >= SAME {
                 p.drill_holes.push(image);
+            }
+        }
+        let notches: Vec<Vec2> = p.notches.iter().map(|n| map.apply(p.eval_pos(n.at))).collect();
+        for image in notches {
+            if p.notch_near(image, None).is_none()
+                && let Some((seg, t, ..)) = p.closest_on_outline(image)
+            {
+                p.notches.push(Notch { at: OutlinePos::new(seg, t) });
             }
         }
     }

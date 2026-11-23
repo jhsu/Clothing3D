@@ -21,6 +21,8 @@ pub enum Subject {
     Segment(usize, usize),
     Line(usize, usize),
     Hole(usize, usize),
+    Notch(usize, usize),
+    Grain(usize),
     Point(PointRef),
     Points,
     Seam(usize),
@@ -38,6 +40,10 @@ pub fn subject(sel: &Selection) -> Subject {
         Subject::Line(pi, li)
     } else if let Some((pi, h)) = sel.hole {
         Subject::Hole(pi, h)
+    } else if let Some((pi, i)) = sel.notch {
+        Subject::Notch(pi, i)
+    } else if let Some(pi) = sel.grain {
+        Subject::Grain(pi)
     } else if let Some(r) = sel.single_point() {
         Subject::Point(r)
     } else if sel.points.len() > 1 {
@@ -64,6 +70,8 @@ pub fn view(s: &State) -> El {
             Subject::Segment(pi, seg) => segment_card(s, pi, seg),
             Subject::Line(pi, li) => line_card(s, pi, li),
             Subject::Hole(pi, h) => hole_card(s, pi, h),
+            Subject::Notch(pi, i) => notch_card(s, pi, i),
+            Subject::Grain(pi) => grain_card(s, pi),
             Subject::Point(r) => point_card(s, r),
             Subject::Points => points_card(s),
             Subject::Seam(i) => seam_card(s, i),
@@ -170,6 +178,13 @@ fn piece_card(s: &State, pi: usize) -> El {
         body.push(prop("Area", value(s.settings.units.format_area(piece.area().abs()))));
     }
     body.push(prop("Perimeter", value(u.format(piece.perimeter()))));
+    if piece.closed {
+        let g = piece.grain_line();
+        body.push(prop("Grain", hstack([value(format!("{:.1}°", g.angle())), link("edit-grain", "Edit", move |s| s.sel.select_grain(pi))])));
+    }
+    if !piece.notches.is_empty() {
+        body.push(prop("Notches", value(piece.notches.len().to_string())));
+    }
     body.extend(symmetry(s, pi));
     if piece.closed {
         body.extend(allowance(s, pi));
@@ -456,6 +471,62 @@ fn hole_card(s: &State, pi: usize, h: usize) -> El {
         row().pt(6.0).child(button("delete-hole", "Delete hole", State::delete_selection)),
     ];
     ui::card(vec![pattern_crumb(), piece_crumb(s, pi), ui::here(&name)], body)
+}
+
+/// One notch: where it is along its edge, and where it's sewn to.
+fn notch_card(s: &State, pi: usize, i: usize) -> El {
+    let u = s.settings.lengths();
+    let piece = &s.pattern.pieces[pi];
+    let at = piece.notches[i].at;
+    let name = format!("Notch {}", i + 1);
+    let mut body = vec![
+        title(&name),
+        subtitle(format!("On {} · edge s{}, {} long", piece.name, at.seg, u.format(piece.segment_length(at.seg)))),
+        prop("Distance", length(s, "notch-distance", piece.notch_distance(i), move |s, v| {
+            s.edit(|p| {
+                let to = p.pieces[pi].pos_on_segment(at.seg, v);
+                p.move_notch(pi, i, to);
+            });
+        })),
+    ];
+    let partners = s.pattern.notch_partners(pi, i);
+    if partners.is_empty() {
+        body.push(note("Not on a seam: nothing to match"));
+    } else {
+        body.push(section("SEWN TO", Some(partners.len().to_string())));
+        let mut missing = false;
+        for m in &partners {
+            let other = &s.pattern.pieces[m.piece];
+            let matched = other.notch_near(other.eval_pos(m.at), (m.piece == pi).then_some(i)).is_some();
+            missing |= !matched;
+            let state = if matched { colored("matched", theme::ok()) } else { colored("no match", theme::warn()) };
+            body.push(prop(&format!("{} · seam {}", other.name, m.seam + 1), state));
+        }
+        if missing {
+            body.push(row().pt(4.0).child(button("match-notch", "Add matching notches", move |s| s.edit(|p| drop(p.match_notch(pi, i))))));
+        }
+    }
+    body.push(row().pt(6.0).child(button("delete-notch", "Delete notch", State::delete_selection)));
+    ui::card(vec![pattern_crumb(), piece_crumb(s, pi), ui::here(&name)], body)
+}
+
+/// The grain line: the way the warp runs, which the drape follows.
+fn grain_card(s: &State, pi: usize) -> El {
+    let piece = &s.pattern.pieces[pi];
+    let g = piece.grain_line();
+    let set = move |deg: f64| move |s: &mut State| s.edit(|p| {
+        let piece = &mut p.pieces[pi];
+        piece.grain = Some(piece.grain_line().at_angle(deg));
+    });
+    let body = vec![
+        title("Grain line"),
+        subtitle(format!("{} · the warp runs along it in the drape", piece.name)),
+        prop("Angle", number(s, "grain-angle", g.angle(), "°", move |s, v| set(v)(s))),
+        prop("Set", hstack([button("grain-straight", "Straight", set(0.0)), button("grain-bias", "Bias", set(45.0)), button("grain-cross", "Cross", set(90.0))])),
+        prop("Length", value(s.settings.lengths().format(g.length()))),
+        note(if piece.grain.is_some() { "Drag its ends to move it" } else { "Straight up the table until you turn it or the piece" }),
+    ];
+    ui::card(vec![pattern_crumb(), piece_crumb(s, pi), ui::here("Grain line")], body)
 }
 
 fn kind_choice(kinds: &[PointKind]) -> Option<usize> {

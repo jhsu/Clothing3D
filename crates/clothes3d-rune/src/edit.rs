@@ -73,6 +73,10 @@ pub enum Hit {
     Point(PointRef),
     /// Drill hole `(piece, hole)`.
     Hole(usize, usize),
+    /// Notch `(piece, notch)`.
+    Notch(usize, usize),
+    /// An end (0 start, 1 end) of a selected piece's grain line.
+    Grain(usize, usize),
     /// Outline segment `seg` of a piece, at parameter `t`.
     Segment(usize, usize, f64),
     /// Internal line `li` of a piece.
@@ -93,6 +97,10 @@ pub struct Selection {
     pub line: Option<(usize, usize)>,
     /// Drill hole `(piece, hole)`.
     pub hole: Option<(usize, usize)>,
+    /// Notch `(piece, notch)`.
+    pub notch: Option<(usize, usize)>,
+    /// The piece whose grain line is selected.
+    pub grain: Option<usize>,
     pub seams: Vec<usize>,
 }
 
@@ -144,6 +152,14 @@ impl Selection {
         *self = Selection { hole: Some((pi, h)), ..Selection::piece(pi) };
     }
 
+    pub fn select_notch(&mut self, pi: usize, i: usize) {
+        *self = Selection { notch: Some((pi, i)), ..Selection::piece(pi) };
+    }
+
+    pub fn select_grain(&mut self, pi: usize) {
+        *self = Selection { grain: Some(pi), ..Selection::piece(pi) };
+    }
+
     pub fn select_seam(&mut self, i: usize, additive: bool) {
         let mut seams = if additive { std::mem::take(&mut self.seams) } else { Vec::new() };
         toggle_in(&mut seams, i, additive);
@@ -172,6 +188,8 @@ impl Selection {
         self.segments.retain(|&(pi, seg)| pieces.get(pi).is_some_and(|p| seg < p.segment_count()));
         self.line = self.line.filter(|&(pi, li)| pieces.get(pi).is_some_and(|p| li < p.internals.len()));
         self.hole = self.hole.filter(|&(pi, h)| pieces.get(pi).is_some_and(|p| h < p.drill_holes.len()));
+        self.notch = self.notch.filter(|&(pi, i)| pieces.get(pi).is_some_and(|p| i < p.notches.len()));
+        self.grain = self.grain.filter(|&pi| pieces.get(pi).is_some_and(|p| p.closed));
         self.seams.retain(|&i| i < pattern.seams.len());
         self.piece = self.piece.filter(|&pi| pi < pieces.len());
     }
@@ -184,6 +202,10 @@ pub enum EditDrag {
     Points { grabbed: PointRef, original: Vec<(PointRef, Vec2)> },
     Handle { point: PointRef, side: HandleSide },
     Hole { piece: usize, hole: usize },
+    /// Sliding a notch along its outline (its matches follow).
+    Notch { piece: usize, notch: usize },
+    /// Moving one end of a grain line.
+    Grain { piece: usize, end: usize },
     /// Bending a segment: the curve point at `t` follows the pointer, from
     /// the segment's handles when the drag began.
     Bend { piece: usize, seg: usize, t: f64, grab: Vec2, start: (Vec2, Vec2) },
@@ -236,11 +258,17 @@ pub fn pick(s: &State, plan: Plan, at: [f32; 2]) -> Option<Hit> {
             }
         }
     }
+    if let Some(hit) = pick_grain(s, plan, at) {
+        return Some(hit);
+    }
     if let Some(r) = pick_point(pattern, plan, at, None) {
         return Some(Hit::Point(r));
     }
     if let Some((pi, h)) = pick_hole(pattern, plan, at) {
         return Some(Hit::Hole(pi, h));
+    }
+    if let Some((pi, i)) = pick_notch(pattern, plan, at) {
+        return Some(Hit::Notch(pi, i));
     }
     if let Some((pi, seg, t, _)) = pick_outline(pattern, plan, at) {
         return Some(Hit::Segment(pi, seg, t));
@@ -264,6 +292,26 @@ pub fn pick_point(pattern: &Pattern, plan: Plan, at: [f32; 2], skip: Option<&[(P
         }
     }
     best.map(|b| b.0)
+}
+
+/// The ends of the selected piece's grain line (only a selected piece's
+/// can be picked: elsewhere a press on its middle moves the piece).
+fn pick_grain(s: &State, plan: Plan, at: [f32; 2]) -> Option<Hit> {
+    let pi = s.sel.piece.filter(|_| !s.tool.sewing())?;
+    let piece = s.pattern.pieces.get(pi).filter(|p| p.closed)?;
+    let g = piece.grain_line();
+    [g.start, g.end].into_iter().position(|e| distance(plan.to_screen(e), at) <= PICK).map(|end| Hit::Grain(pi, end))
+}
+
+/// The notch within reach of `at`: near its point on the outline or its cut.
+pub fn pick_notch(pattern: &Pattern, plan: Plan, at: [f32; 2]) -> Option<(usize, usize)> {
+    pattern.pieces.iter().enumerate().find_map(|(pi, p)| {
+        (0..p.notches.len()).find(|&i| {
+            let (a, b) = p.notch_cut(p.notches[i].at);
+            let (a, b, c) = (plan.to_screen(a), plan.to_screen(b), plan.to_screen(p.eval_pos(p.notches[i].at)));
+            distance(c, at) <= PICK || distance(a, at) <= PICK * 0.7 || distance(b, at) <= PICK * 0.7
+        }).map(|i| (pi, i))
+    })
 }
 
 pub fn pick_hole(pattern: &Pattern, plan: Plan, at: [f32; 2]) -> Option<(usize, usize)> {
@@ -374,6 +422,25 @@ pub fn pane_drag(pane: usize) -> impl Fn(&mut State, &mut Drag, &mut Tx) {
                 let to = snap(s, plan, at, &[], false).0;
                 s.pattern.pieces[piece].drill_holes[hole] = to;
             }
+            EditDrag::Notch { piece, notch } => {
+                let p = &s.pattern.pieces[piece];
+                if let Some((seg, t, ..)) = p.closest_on_outline(plan.to_world(at)) {
+                    // Snap to points and middles, not onto other notches.
+                    let (to, name) = p.snap_spot(clothes3d_core::sewing::OutlinePos::new(seg, t), f64::from(PICK) / plan.zoom);
+                    let to = if name == Some(clothes3d_core::annotate::SpotName::Notch) { clothes3d_core::sewing::OutlinePos::new(seg, t) } else { to };
+                    s.pattern.move_notch(piece, notch, to);
+                }
+            }
+            EditDrag::Grain { piece, end } => {
+                let to = snap(s, plan, at, &[], false).0;
+                let p = &mut s.pattern.pieces[piece];
+                let mut g = p.grain_line();
+                if end == 0 { g.start = to } else { g.end = to }
+                if g.length() > 1.0 {
+                    p.grain = Some(g);
+                }
+                mirror(s, &before, None);
+            }
             EditDrag::Bend { piece, seg, t, grab, start } => {
                 s.pattern.pieces[piece].bend_segment(seg, t, start, plan.to_world(at) - grab);
                 mirror(s, &before, None);
@@ -423,7 +490,7 @@ fn start(s: &mut State, plan: Plan, at: [f32; 2], clicks: u32, tx: &Tx) -> Optio
     }
     let drag = select_start(s, plan, at, tx);
     // A move is undone as one step; a press that moves nothing leaves no step.
-    if matches!(drag, Some(EditDrag::Points { .. } | EditDrag::Handle { .. } | EditDrag::Hole { .. } | EditDrag::Bend { .. } | EditDrag::Piece { .. })) {
+    if matches!(drag, Some(EditDrag::Points { .. } | EditDrag::Handle { .. } | EditDrag::Hole { .. } | EditDrag::Notch { .. } | EditDrag::Grain { .. } | EditDrag::Bend { .. } | EditDrag::Piece { .. })) {
         s.checkpoint();
     }
     drag
@@ -448,6 +515,14 @@ fn select_start(s: &mut State, plan: Plan, at: [f32; 2], tx: &Tx) -> Option<Edit
         Some(Hit::Hole(piece, hole)) => {
             s.sel.select_hole(piece, hole);
             EditDrag::Hole { piece, hole }
+        }
+        Some(Hit::Notch(piece, notch)) => {
+            s.sel.select_notch(piece, notch);
+            EditDrag::Notch { piece, notch }
+        }
+        Some(Hit::Grain(piece, end)) => {
+            s.sel.select_grain(piece);
+            EditDrag::Grain { piece, end }
         }
         Some(Hit::Segment(pi, seg, t)) if curve => {
             s.sel.select_segment(pi, seg, false);
@@ -507,7 +582,7 @@ fn finish(s: &mut State, plan: Plan, cancelled: bool) {
             }
             s.edited();
         }
-        Some(EditDrag::Handle { .. } | EditDrag::Hole { .. } | EditDrag::Bend { .. } | EditDrag::Piece { .. }) => s.edited(),
+        Some(EditDrag::Handle { .. } | EditDrag::Hole { .. } | EditDrag::Notch { .. } | EditDrag::Grain { .. } | EditDrag::Bend { .. } | EditDrag::Piece { .. }) => s.edited(),
         _ => {}
     }
 }

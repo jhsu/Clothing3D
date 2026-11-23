@@ -6,8 +6,8 @@
 //! - a `Piece` boundary is a closed polyline (AAMA layer 1)
 //! - each boundary point is either a turn point (layer 2) or a curve point
 //!   (layer 3); curve points are smoothly interpolated by readers
-//! - internal lines (layer 8) and drill holes (layer 13) are stored on their
-//!   `Piece`; notches, grain lines, etc. will be added as further collections.
+//! - internal lines (layer 8), notches (layer 4), the grain line (layer 7)
+//!   and drill holes (layer 13) are stored on their `Piece`.
 //!
 //! Curved segments are cubic Béziers. A point's optional handles set the
 //! control points explicitly; where a handle is absent, curve points get an
@@ -196,6 +196,65 @@ pub struct Piece {
     /// tip or a pocket's corners (AAMA layer 13).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub drill_holes: Vec<Vec2>,
+    /// Notches: marks on the outline where pieces line up when sewn (AAMA
+    /// layer 4). They sit on the outline as positions, so they follow it
+    /// when points are added, removed or moved (see [`crate::notch`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notches: Vec<Notch>,
+    /// The grain line: the direction the warp runs in the cloth (AAMA layer
+    /// 7). `None` until set or until the piece is turned: it then reads as
+    /// [`Piece::default_grain`], straight up the table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grain: Option<GrainLine>,
+}
+
+/// A notch on a piece's outline.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Notch {
+    pub at: OutlinePos,
+}
+
+/// A grain line, drawn from `start` to `end` in the piece's coordinates.
+/// The warp runs along it; which way it points doesn't matter to the cloth.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GrainLine {
+    pub start: Vec2,
+    pub end: Vec2,
+}
+
+impl GrainLine {
+    /// Its direction in degrees counter-clockwise from the table's +Y (the
+    /// convention of the drape's `PieceSetup::grain`), in (-90, 90].
+    pub fn angle(&self) -> f64 {
+        let d = self.end - self.start;
+        let a = (-d.x).atan2(d.y).to_degrees();
+        // A line has no head: fold the half-turn away.
+        if a > 90.0 + 1e-9 {
+            a - 180.0
+        } else if a <= -90.0 + 1e-9 {
+            a + 180.0
+        } else {
+            a
+        }
+    }
+
+    pub fn length(&self) -> f64 {
+        (self.end - self.start).length()
+    }
+
+    pub fn mapped(&self, iso: &Isometry) -> Self {
+        Self { start: iso.apply(self.start), end: iso.apply(self.end) }
+    }
+
+    /// The line turned about its middle to `degrees` (as [`Self::angle`]),
+    /// keeping its length.
+    pub fn at_angle(&self, degrees: f64) -> Self {
+        let mid = self.start.lerp(self.end, 0.5);
+        let half = self.length() * 0.5;
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let d = Vec2::new(-sin, cos) * half;
+        Self { start: mid - d, end: mid + d }
+    }
 }
 
 /// A line drawn inside a piece: a marking such as a dart leg, a placement
@@ -360,7 +419,23 @@ impl Piece {
             arrangement: None,
             internals: Vec::new(),
             drill_holes: Vec::new(),
+            notches: Vec::new(),
+            grain: None,
         }
+    }
+
+    /// The grain line a piece without its own shows: straight up the table
+    /// through the middle of the piece, over half its height.
+    pub fn default_grain(&self) -> GrainLine {
+        let (lo, hi) = self.bounds().unwrap_or_default();
+        let c = lo.lerp(hi, 0.5);
+        let half = ((hi.y - lo.y) * 0.3).max(10.0);
+        GrainLine { start: Vec2::new(c.x, c.y - half), end: Vec2::new(c.x, c.y + half) }
+    }
+
+    /// The piece's grain line, its own or [`Self::default_grain`].
+    pub fn grain_line(&self) -> GrainLine {
+        self.grain.unwrap_or_else(|| self.default_grain())
     }
 
     /// Outline polygon (without the repeated closing point) and its fill
@@ -382,8 +457,15 @@ impl Piece {
         self.bounds().map_or_else(Vec2::default, |(lo, hi)| lo.lerp(hi, 0.5))
     }
 
-    /// Move every point (and turn its handles) by `iso`.
+    /// Move every point (and turn its handles) by `iso`. Turning or
+    /// mirroring a piece turns its grain with it, so one without its own
+    /// grain line is given the one it had.
     pub fn transform(&mut self, iso: &Isometry) {
+        if self.grain.is_none() && (iso.x != Isometry::IDENTITY.x || iso.y != Isometry::IDENTITY.y) && !self.points.is_empty() {
+            self.grain = Some(self.default_grain());
+        }
+        self.grain = self.grain.map(|g| g.mapped(iso));
+        // Notches are positions on the outline: they move with it.
         self.transform_points(iso);
         for line in &mut self.internals {
             line.transform_points(iso);

@@ -336,20 +336,10 @@ fn pattern_body(s: &State, cx: &mut Cx<State>, id: usize) -> El {
     if let Some(bar) = bar {
         body = body.child(bar);
     }
-    // What's being measured or typed, beside the pointer.
-    if let Some((_, at)) = s.pointer.filter(|p| p.0 == id) {
-        let readout = if !s.typed.is_empty() {
-            Some((format!("{}  ⏎", s.typed), theme::accent()))
-        } else if s.tool.sewing() {
-            crate::sew::readout(s, plan, at)
-        } else if s.tool == crate::tools::Tool::Dart && s.dart.is_some() {
-            Some((format!("{} wide", s.settings.lengths().format(s.settings.dart_width)), theme::muted()))
-        } else {
-            None
-        };
-        if let Some((t, c)) = readout {
-            body = body.child(tag([at[0] + 14.0, at[1] + 14.0], t, c));
-        }
+    // The pattern's checks, then what's being measured or typed beside the pointer.
+    body = body.children(crate::notes::badges(s, id, plan, size));
+    if let (Some((_, at)), Some((t, c))) = (s.pointer.filter(|p| p.0 == id), crate::notes::pointer_note(s, id, plan)) {
+        body = body.child(tag([at[0] + 14.0, at[1] + 14.0], t, c));
     }
     body
 }

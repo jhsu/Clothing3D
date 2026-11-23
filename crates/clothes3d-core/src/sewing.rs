@@ -527,7 +527,7 @@ impl Pattern {
                 .iter()
                 .all(|sp| !sp.on_outline_of(piece) || (!in_fold(sp.start.seg) && !in_fold(sp.end.seg)))
         });
-        // Lines ending on the fold now end inside the piece.
+        // Lines ending on the fold now end inside the piece; notches on it go.
         for line in &mut self.pieces[piece].internals {
             for a in &mut line.anchors {
                 if a.is_some_and(|a| in_fold(a.seg)) {
@@ -535,6 +535,7 @@ impl Pattern {
                 }
             }
         }
+        self.pieces[piece].notches.retain(|n| !in_fold(n.at.seg));
         // Original segment j now starts at index (j - b) mod n.
         self.remap_positions(piece, |pos| OutlinePos::new((pos.seg + n - b) % n, pos.t));
         self.pieces[piece].points = points;
@@ -563,6 +564,9 @@ impl Pattern {
     /// Drop seams whose spans no longer fit their outlines, or whose lines
     /// are gone.
     pub(crate) fn validate_seams(&mut self) {
+        for p in &mut self.pieces {
+            p.validate_notches();
+        }
         let pieces = &self.pieces;
         self.seams.retain(|s| {
             s.spans().iter().all(|sp| {

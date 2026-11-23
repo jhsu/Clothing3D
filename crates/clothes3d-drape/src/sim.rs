@@ -492,7 +492,10 @@ fn run(channel: &Channel, wake: &dyn Fn()) {
 fn build(mut pattern: Pattern, fabric: Fabric, settings: SimSettings, previous: Option<&Drape>) -> Drape {
     pattern.assign_piece_ids();
     let garment = mesh_pattern(&pattern, &settings.mesh());
-    let setup = vec![PieceSetup { fabric, ..Default::default() }; garment.pieces.len()];
+    // The warp runs along each piece's grain line, however it lies on the table.
+    let setup: Vec<PieceSetup> = (0..garment.pieces.len())
+        .map(|pi| PieceSetup { fabric, grain: pattern.pieces.get(pi).map_or(0.0, |p| p.grain_line().angle()), ..Default::default() })
+        .collect();
     let mut cloth = Cloth::new(&garment, &setup, settings.params());
     let wrap = Wrap::new(&pattern);
     for (pi, mesh) in garment.pieces.iter().enumerate() {

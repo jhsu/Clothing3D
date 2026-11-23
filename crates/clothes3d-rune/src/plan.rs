@@ -97,6 +97,8 @@ fn hover_key(s: &State, pane: usize) -> Option<(u8, usize, Option<usize>, usize,
         Hit::Line(pi, li) => (4, pi, None, li, false),
         Hit::Piece(pi) => (5, pi, None, 0, false),
         Hit::Seam(si) => (6, si, None, 0, false),
+        Hit::Notch(pi, i) => (7, pi, None, i, false),
+        Hit::Grain(pi, end) => (8, pi, None, end, false),
     })
 }
 
@@ -114,6 +116,8 @@ pub fn piece_version(s: &State, pi: usize, plan: Plan) -> impl Hash {
         sel.segments.iter().filter(|e| e.0 == pi).collect::<Vec<_>>(),
         sel.line.filter(|l| l.0 == pi),
         sel.hole.filter(|h| h.0 == pi),
+        sel.notch.filter(|n| n.0 == pi),
+        sel.grain == Some(pi),
         s.tool.sewing(),
         s.settings.show_allowance,
         plan_bits(plan),
@@ -165,6 +169,58 @@ pub fn piece_layer(s: &State, pi: usize, plan: Plan) -> Shape {
         let color = if s.sel.hole == Some((pi, h)) { theme::accent() } else { theme::ink() };
         shape = shape.line([c[0] - 3.5, c[1] - 3.5], [c[0] + 3.5, c[1] + 3.5], 1.5, LineCap::Round, color)
             .line([c[0] - 3.5, c[1] + 3.5], [c[0] + 3.5, c[1] - 3.5], 1.5, LineCap::Round, color);
+    }
+    // Notches: a short cut in from the cut edge.
+    for (i, n) in piece.notches.iter().enumerate() {
+        let (a, b) = piece.notch_cut(n.at);
+        let chosen = s.sel.notch == Some((pi, i));
+        let (color, width) = if chosen { (theme::accent(), 3.0) } else { (ink, 1.8) };
+        let (a, b) = notch_on_screen(at(a), at(b));
+        shape = shape.line(a, b, width, LineCap::Round, color);
+    }
+    if piece.closed && !sewing {
+        shape = grain(shape, plan, piece, selected, s.sel.grain == Some(pi));
+    }
+    shape
+}
+
+/// A notch's cut on screen, at least [`NOTCH_MIN`] points long however far
+/// out the view is, so it can be seen and picked.
+pub fn notch_on_screen(a: [f32; 2], b: [f32; 2]) -> ([f32; 2], [f32; 2]) {
+    const NOTCH_MIN: f32 = 9.0;
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let len = dx.hypot(dy);
+    if len >= NOTCH_MIN || len < 1e-6 {
+        return (a, b);
+    }
+    let k = NOTCH_MIN / len;
+    (a, [a[0] + dx * k, a[1] + dy * k])
+}
+
+/// A piece's grain line, an arrowhead at each end; the ends show as
+/// handles while the piece is selected.
+fn grain(mut shape: Shape, plan: Plan, piece: &clothes3d_core::model::Piece, selected: bool, chosen: bool) -> Shape {
+    let g = piece.grain_line();
+    let (a, b) = (plan.to_screen(g.start), plan.to_screen(g.end));
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let len = dx.hypot(dy);
+    if len < 12.0 {
+        return shape;
+    }
+    let color = if chosen { theme::accent() } else { theme::muted() };
+    let width = if chosen { 1.8 } else { 1.2 };
+    shape = shape.line(a, b, width, LineCap::Round, color);
+    let (ux, uy) = (dx / len, dy / len);
+    // Each head points out along the line, its barbs 7 points back at ±25°.
+    for (tip, sx, sy) in [(b, ux, uy), (a, -ux, -uy)] {
+        for side in [-1.0f32, 1.0] {
+            let (sin, cos) = (25f32.to_radians() * side).sin_cos();
+            let (bx, by) = (-(sx * cos - sy * sin), -(sx * sin + sy * cos));
+            shape = shape.line(tip, [tip[0] + bx * 7.0, tip[1] + by * 7.0], width, LineCap::Round, color);
+        }
+        if selected {
+            shape = shape.fill(circle(tip, 3.0), color);
+        }
     }
     shape
 }
@@ -305,6 +361,17 @@ fn hovered_path(s: &State, pane: usize, plan: Plan, shape: Shape) -> Shape {
             let Some(piece) = s.pattern.pieces.get(pi).filter(|piece| seg < piece.segment_count()) else { return shape };
             let pts: Vec<[f32; 2]> = piece.flatten_segment(seg).into_iter().map(at).collect();
             shape.stroke_with(pts, false, 3.0, LineCap::Round, theme::with_alpha(theme::accent(), 0.5))
+        }
+        Some((p, Hit::Notch(pi, i))) if p == pane && s.sel.notch != Some((pi, i)) => {
+            let Some(piece) = s.pattern.pieces.get(pi).filter(|piece| i < piece.notches.len()) else { return shape };
+            let (a, b) = piece.notch_cut(piece.notches[i].at);
+            let (a, b) = notch_on_screen(at(a), at(b));
+            shape.line(a, b, 3.0, LineCap::Round, theme::with_alpha(theme::accent(), 0.6))
+        }
+        Some((p, Hit::Grain(pi, end))) if p == pane => {
+            let Some(piece) = s.pattern.pieces.get(pi) else { return shape };
+            let g = piece.grain_line();
+            shape.stroke_with(circle(at(if end == 0 { g.start } else { g.end }), 6.0), true, 1.5, LineCap::Round, theme::accent())
         }
         Some((p, Hit::Line(pi, li))) if p == pane && s.sel.line != Some((pi, li)) => {
             let Some(line) = s.pattern.pieces.get(pi).and_then(|piece| piece.internals.get(li)) else { return shape };

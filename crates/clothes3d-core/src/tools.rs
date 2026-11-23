@@ -9,7 +9,7 @@
 //! on the outline follow the points they were on.
 
 use crate::curves::CurveEdit;
-use crate::model::{InternalLine, Isometry, LineKind, Pattern, Piece, Point, PointKind, Polycurve, Vec2};
+use crate::model::{InternalLine, Isometry, LineKind, Notch, Pattern, Piece, Point, PointKind, Polycurve, Vec2};
 use crate::sewing::{EdgeSpan, OutlinePos, Seam, sew_proportionally};
 
 /// Parameters this close to a segment's end are taken as its end point.
@@ -70,6 +70,24 @@ fn place_beside(a: &Piece, b: &mut Piece) {
     arr.offset = arr.offset + Vec2::new(if arr.flipped { -dx } else { dx }, hi_b.y - hi_a.y);
 }
 
+/// Whether the outline turns a corner (a turn point where it bends more
+/// than a few degrees) strictly between `a` and `b`, walking forward.
+fn corner_between(p: &Piece, a: OutlinePos, b: OutlinePos) -> bool {
+    const BEND: f64 = 10.0;
+    let n = p.segment_count();
+    let span = (b.param() - a.param()).rem_euclid(n as f64);
+    (0..n).any(|k| {
+        let from_a = (k as f64 - a.param()).rem_euclid(n as f64);
+        if from_a <= AT_END || from_a >= span - AT_END || p.points[k].kind != PointKind::Turn {
+            return false;
+        }
+        let prev = (k + n - 1) % n;
+        let before = p.eval_segment(prev, 1.0) - p.eval_segment(prev, 0.98);
+        let after = p.eval_segment(k, 0.02) - p.eval_segment(k, 0.0);
+        cross(before, after).atan2(before.dot(after)).to_degrees().abs() > BEND
+    })
+}
+
 /// The two sides of a piece either side of a cutting line.
 struct Sides {
     /// Outline points where the line starts and ends.
@@ -88,10 +106,11 @@ impl Sides {
 }
 
 impl Pattern {
-    /// Add a dart to closed `piece`: two stitch-line legs from the outline,
-    /// `width` mm apart along it either side of `at`, meeting at `tip`, and
-    /// a seam sewing the legs together. Returns the legs' line indices.
-    pub fn add_dart(&mut self, piece: usize, at: OutlinePos, tip: Vec2, width: f64) -> Result<[usize; 2], &'static str> {
+    /// Whether a dart `width` wide can open at `at` on `piece`'s outline
+    /// and, given its `tip`, reach it; `Err` says why not. The mouth must
+    /// fit on the outline without spanning a corner, and the tip and both
+    /// legs must be inside the piece.
+    pub fn dart_check(&self, piece: usize, at: OutlinePos, width: f64, tip: Option<Vec2>) -> Result<[OutlinePos; 2], &'static str> {
         let p = &self.pieces[piece];
         if !p.closed || p.segment_count() < 3 {
             return Err("Darts go in closed pieces");
@@ -104,16 +123,31 @@ impl Pattern {
         }
         let ends = [false, true].map(|forward| p.pos_at_distance(at, width * 0.5, forward));
         let [Some(a), Some(b)] = ends else { return Err("The dart is wider than the piece") };
+        if corner_between(p, a, b) {
+            return Err("A dart can't open across a corner");
+        }
+        if let Some(tip) = tip {
+            let inside = |end: OutlinePos| p.contains(p.eval_pos(end).lerp(tip, 0.5));
+            if !p.contains(tip) || !inside(a) || !inside(b) {
+                return Err("The dart's tip must be inside the piece");
+            }
+        }
+        Ok([a, b])
+    }
+
+    /// Add a dart to closed `piece`: two stitch-line legs from the outline,
+    /// `width` mm apart along it either side of `at`, meeting at `tip`, and
+    /// a seam sewing the legs together. Returns the legs' line indices.
+    /// Fails, changing nothing, where [`Self::dart_check`] does.
+    pub fn add_dart(&mut self, piece: usize, at: OutlinePos, tip: Vec2, width: f64) -> Result<[usize; 2], &'static str> {
+        let [a, b] = self.dart_check(piece, at, width, Some(tip))?;
+        let p = &self.pieces[piece];
         let legs = [a, b].map(|end| {
             let mut leg = InternalLine::new(vec![Point::turn(p.eval_pos(end)), Point::turn(tip)]);
             leg.kind = LineKind::Stitch;
             leg.anchors = [Some(end), None];
             leg
         });
-        let inside = |l: &InternalLine| p.contains(l.points[0].pos.lerp(tip, 0.5));
-        if !p.contains(tip) || !legs.iter().all(inside) {
-            return Err("The dart's tip must be inside the piece");
-        }
         let p = &mut self.pieces[piece];
         let first = p.internals.len();
         p.internals.extend(legs);
@@ -273,8 +307,8 @@ impl Pattern {
         let (na, nb) = (pts_a.len(), pts_b.len());
 
         let new = self.pieces.len();
-        let mut b = Piece { id: 0, name: format!("{} 2", p.name), points: pts_b, internals: Vec::new(), drill_holes: Vec::new(), ..p.clone() };
-        let mut a = Piece { points: pts_a, internals: Vec::new(), drill_holes: Vec::new(), ..p.clone() };
+        let mut b = Piece { id: 0, name: format!("{} 2", p.name), points: pts_b, internals: Vec::new(), drill_holes: Vec::new(), notches: Vec::new(), ..p.clone() };
+        let mut a = Piece { points: pts_a, internals: Vec::new(), drill_holes: Vec::new(), notches: Vec::new(), ..p.clone() };
 
         // Where an outline span on the old piece goes: side and range.
         let to_side = |start: f64, len: f64| -> (bool, OutlinePos, OutlinePos) {
@@ -306,6 +340,10 @@ impl Pattern {
         }
         for &h in &p.drill_holes {
             (if point_in_polygon(&poly_a, h) { &mut a } else { &mut b }).drill_holes.push(h);
+        }
+        for n in &p.notches {
+            let (on_a, at, _) = to_side(n.at.seg as f64 + n.at.t, 0.0);
+            (if on_a { &mut a } else { &mut b }).notches.push(Notch { at });
         }
 
         for seam in &mut self.seams {
@@ -524,6 +562,60 @@ mod tests {
 
     fn close(a: Vec2, b: Vec2) -> bool {
         (a - b).length() < 1e-6
+    }
+
+    #[test]
+    fn darts_cant_open_across_a_corner_but_can_beside_one() {
+        let pat = Pattern { pieces: vec![rect(100.0, 200.0)], ..Pattern::default() };
+        // 5 mm from the bottom-right corner, 20 wide: it would wrap round it.
+        assert_eq!(pat.dart_check(0, OutlinePos::new(0, 0.95), 20.0, None), Err("A dart can't open across a corner"));
+        assert!(pat.dart_check(0, OutlinePos::new(0, 0.85), 20.0, None).is_ok());
+        assert_eq!(pat.dart_check(0, OutlinePos::new(0, 0.5), 20.0, Some(Vec2::new(50.0, -10.0))), Err("The dart's tip must be inside the piece"));
+    }
+
+    #[test]
+    fn cutting_takes_each_notch_to_its_side() {
+        let mut pat = crossed(100.0);
+        // Up the right side at 50 (below the line) and 150 (above it).
+        pat.pieces[0].notches = vec![Notch { at: OutlinePos::new(1, 0.25) }, Notch { at: OutlinePos::new(1, 0.75) }];
+        let b = pat.cut_along_line(0, 0, false).unwrap();
+        let at = |pi: usize| -> Vec<Vec2> { let p = &pat.pieces[pi]; p.notches.iter().map(|n| p.eval_pos(n.at)).collect() };
+        let (on_a, on_b) = (at(0), at(b));
+        assert_eq!((on_a.len(), on_b.len()), (1, 1));
+        let all: Vec<Vec2> = on_a.into_iter().chain(on_b).collect();
+        assert!(all.iter().any(|&p| close(p, Vec2::new(100.0, 50.0))));
+        assert!(all.iter().any(|&p| close(p, Vec2::new(100.0, 150.0))));
+    }
+
+    #[test]
+    fn unfolding_mirrors_notches_and_drops_those_on_the_fold() {
+        let mut pat = Pattern { pieces: vec![rect(100.0, 200.0)], ..Pattern::default() };
+        // One on the bottom edge, one on the left edge (the fold).
+        pat.pieces[0].notches = vec![Notch { at: OutlinePos::new(0, 0.3) }, Notch { at: OutlinePos::new(3, 0.5) }];
+        pat.unfold(0, &[3]).unwrap();
+        let p = &pat.pieces[0];
+        let mut xs: Vec<f64> = p.notches.iter().map(|n| p.eval_pos(n.at)).map(|q| { assert!(q.y.abs() < 1e-6); q.x }).collect();
+        xs.sort_by(f64::total_cmp);
+        assert_eq!(xs.len(), 2);
+        assert!((xs[0] + 30.0).abs() < 1e-6 && (xs[1] - 30.0).abs() < 1e-6, "{xs:?}");
+    }
+
+    #[test]
+    fn a_notch_on_one_mirrored_piece_appears_on_the_other() {
+        let mut pat = Pattern { pieces: vec![rect(100.0, 200.0)], ..Pattern::default() };
+        let copy = pat.duplicate_mirrored(0);
+        let before = pat.clone();
+        pat.pieces[0].notches.push(Notch { at: OutlinePos::new(1, 0.5) });
+        pat.mirror_changes(&before, None);
+        let p = &pat.pieces[copy];
+        assert_eq!(p.notches.len(), 1);
+        let want = pat.symmetries[0].map.apply(Vec2::new(100.0, 100.0));
+        assert!(close(p.eval_pos(p.notches[0].at), want));
+        // Removing it takes the copy's away too.
+        let before = pat.clone();
+        pat.pieces[0].notches.clear();
+        pat.mirror_changes(&before, None);
+        assert!(pat.pieces[copy].notches.is_empty());
     }
 
     #[test]

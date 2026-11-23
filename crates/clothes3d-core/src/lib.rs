@@ -4,12 +4,14 @@
 //! the settings file is the only I/O.
 
 pub mod allowance;
+pub mod annotate;
 pub mod curves;
 pub mod dxf;
 pub mod internal;
 pub mod join;
 pub mod mesh;
 pub mod model;
+pub mod notch;
 pub mod sewing;
 pub mod settings;
 pub mod symmetry;

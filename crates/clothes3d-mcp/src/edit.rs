@@ -559,6 +559,29 @@ pub struct DrillHoleOnly {
     pub hole: usize,
 }
 
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct AddNotch {
+    pub piece: PieceRef,
+    /// Outline segment the notch is on.
+    pub segment: usize,
+    /// How far along the segment from its start (kept on the segment).
+    pub distance: Length,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct NotchOnly {
+    pub piece: PieceRef,
+    pub notch: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct SetGrain {
+    pub piece: PieceRef,
+    /// Degrees counter-clockwise from straight up the table (+Y); 0 is
+    /// vertical, 90 horizontal, 45 on the bias.
+    pub angle: f64,
+}
+
 /// One pattern edit, tagged by `op`.
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -591,6 +614,9 @@ pub enum Edit {
     RemoveInternalLine(LineOnly),
     AddDrillHole(AddDrillHole),
     RemoveDrillHole(DrillHoleOnly),
+    AddNotch(AddNotch),
+    RemoveNotch(NotchOnly),
+    SetGrain(SetGrain),
     AddDart(AddDart),
     CutPiece(CutPiece),
     LengthenPiece(LengthenPiece),
@@ -1080,6 +1106,48 @@ impl Edit {
                 piece.drill_holes.remove(e.hole);
                 Ok(Outcome::piece(i))
             }
+            Edit::AddNotch(e) => {
+                let i = e.piece.resolve(pattern)?;
+                check_segment(&pattern.pieces[i], e.segment)?;
+                let d = e.distance.mm(u)?;
+                let at = pattern.pieces[i].pos_on_segment(e.segment, d);
+                let added = pattern.add_notch(i, at);
+                let mut out = Outcome { created: Some(("notch", added[0].1)), ..Outcome::piece(i) };
+                for &(pi, n) in &added[1..] {
+                    if !out.touched.contains(&pi) {
+                        out.touched.push(pi);
+                    }
+                    out.notes.push(format!("matching notch {n} added on {}", pattern.pieces[pi].name));
+                }
+                Ok(out)
+            }
+            Edit::RemoveNotch(e) => {
+                let i = e.piece.resolve(pattern)?;
+                let piece = &pattern.pieces[i];
+                if e.notch >= piece.notches.len() {
+                    let n = piece.notches.len();
+                    return Err(format!("notch {} doesn't exist ({:?} has {n})", e.notch, piece.name));
+                }
+                // A notch and its matches are one alignment mark, as in the app.
+                let mut out = Outcome::piece(i);
+                for pi in pattern.remove_notch_and_matches(i, e.notch) {
+                    if !out.touched.contains(&pi) {
+                        out.touched.push(pi);
+                    }
+                    out.notes.push(format!("its matching notch on {} was removed too", pattern.pieces[pi].name));
+                }
+                out.notes.push("later notches on these pieces moved down one index".into());
+                Ok(out)
+            }
+            Edit::SetGrain(e) => {
+                let i = e.piece.resolve(pattern)?;
+                if !e.angle.is_finite() {
+                    return Err(format!("{} is not a finite angle", e.angle));
+                }
+                let piece = &mut pattern.pieces[i];
+                piece.grain = Some(piece.grain_line().at_angle(e.angle));
+                Ok(Outcome::piece(i))
+            }
             Edit::AddDart(e) => {
                 let i = e.piece.resolve(pattern)?;
                 let piece = &pattern.pieces[i];
@@ -1217,6 +1285,65 @@ mod tests {
         let rm: Edit = json(serde_json::json!({"op": "remove_internal_line", "piece": 0, "line": 0}));
         rm.apply(&mut p, &e).unwrap();
         assert_eq!(p.pieces[0].internals.len(), 1);
+    }
+
+    #[test]
+    fn notches_and_grain() {
+        let mut p = square_pattern();
+        let e = env(Units::Inches);
+        let setup: Vec<Edit> = json(serde_json::json!([
+            {"op": "add_piece", "name": "Back",
+             "points": [{"x": "200mm", "y": 0}, {"x": "300mm", "y": 0}, {"x": "300mm", "y": "100mm"}, {"x": "200mm", "y": "100mm"}]},
+            {"op": "add_seam", "a": {"piece": "sq", "segment": 1}, "b": {"piece": "Back", "segment": 3, "reverse": true}},
+        ]));
+        apply_all(&setup, &mut p, &e).unwrap();
+
+        // 30 mm up sq's right side; its match is 30 mm up Back's left side.
+        let add: Edit = json(serde_json::json!({"op": "add_notch", "piece": "sq", "segment": 1, "distance": "30mm"}));
+        let out = add.apply(&mut p, &e).unwrap();
+        assert_eq!(out.created, Some(("notch", 0)));
+        assert_eq!(out.touched, [0, 1]);
+        assert_eq!(out.notes, ["matching notch 0 added on Back"]);
+        let at = |p: &Pattern, pi: usize| p.pieces[pi].eval_pos(p.pieces[pi].notches[0].at);
+        assert!((at(&p, 0) - Vec2::new(100.0, 30.0)).length() < 1e-6);
+        assert!((at(&p, 1) - Vec2::new(200.0, 30.0)).length() < 1e-6);
+        // Distance is in display units: 1 in along the bottom, off the seam.
+        let add: Edit = json(serde_json::json!({"op": "add_notch", "piece": 0, "segment": 0, "distance": 1}));
+        let out = add.apply(&mut p, &e).unwrap();
+        assert_eq!((out.created, out.notes.len()), (Some(("notch", 1)), 0));
+        assert!((p.pieces[0].notch_distance(1) - 25.4).abs() < 1e-6);
+
+        let f = crate::report::Fmt { units: Units::Millimeters };
+        let detail = crate::report::piece_detail(f, &p, 0);
+        assert_eq!(detail["notches"][0]["matched_on"], serde_json::json!(["Back"]));
+        assert_eq!(detail["notches"][0]["distance"], 30.0);
+        assert_eq!(detail["grain"]["own"], false);
+
+        for bad in [
+            serde_json::json!({"op": "add_notch", "piece": 0, "segment": 9, "distance": 1}),
+            serde_json::json!({"op": "remove_notch", "piece": 0, "notch": 5}),
+        ] {
+            assert!(json::<Edit>(bad).apply(&mut p, &e).is_err());
+        }
+        // Removing either of a matched pair removes both; the notch off the seam stays.
+        let rm: Edit = json(serde_json::json!({"op": "remove_notch", "piece": 1, "notch": 0}));
+        let out = rm.apply(&mut p, &e).unwrap();
+        assert_eq!(out.touched, [1, 0]);
+        assert!(p.pieces[1].notches.is_empty());
+        assert_eq!(p.pieces[0].notches.len(), 1);
+        // A notch on the seam without its match is reported.
+        let lone = p.pieces[0].pos_on_segment(1, 30.0);
+        p.pieces[0].notches.push(clothes3d_core::model::Notch { at: lone });
+        let unmatched = crate::report::overview(f, &p, 1.0)["unmatched_notches"].clone();
+        assert_eq!(unmatched.as_array().map(Vec::len), Some(1));
+        assert_eq!(crate::report::piece_detail(f, &p, 0)["notches"][1]["missing_on"], serde_json::json!(["Back"]));
+
+        let grain: Edit = json(serde_json::json!({"op": "set_grain", "piece": "sq", "angle": 45}));
+        grain.apply(&mut p, &e).unwrap();
+        let g = p.pieces[0].grain.expect("own grain line");
+        assert!((g.angle() - 45.0).abs() < 1e-9);
+        let detail = crate::report::piece_detail(f, &p, 0);
+        assert_eq!((detail["grain"]["angle"].as_f64(), detail["grain"]["own"].as_bool()), (Some(45.0), Some(true)));
     }
 
     #[test]

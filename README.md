@@ -102,6 +102,8 @@ Agents can also spell out a unit: `"90mm"`, `"9 cm"`, `"3 1/2 in"`.
 | `set_handles`, `clear_handles`, `set_segment_handles`, `bend_segment`, `straighten_segment` | Curves |
 | `set_segment_length` | Exact lengths (arc length on curves) |
 | `add_seam`, `remove_seam`, `flip_seam` | Sewing |
+| `add_notch`, `remove_notch` | Notches; one on a sewn edge gets its match on the other side, and they're removed together |
+| `set_grain` | Grain line angle (the drape's warp follows it) |
 | `batch` | Several edits as one undo step; all or nothing |
 | `undo`, `redo` | History |
 
@@ -132,6 +134,9 @@ For a piece with seam allowance, the boundary on layer 1 is the cut line,
 with its corners (turns over 10°) as turn points, and the outline goes on
 layer 14 as the sew line.
 
+Notches go on layer 4 as a short line cut in from the cut edge, and each
+piece's grain line on layer 7.
+
 #### Known shortcomings
 
 Not yet validated in commercial pattern CAD (Gerber AccuMark, Optitex,
@@ -148,8 +153,6 @@ Geometry
   exported as a turn point.
 - Outline winding direction is not normalized, and self-intersecting
   outlines are not detected.
-- The outline is exported as-is on layer 1 (cut line); there is no seam
-  allowance and no separate sew line (layer 14).
 
 Units and header
 - `Units: METRIC` with coordinates in millimetres is assumed to be what
@@ -169,8 +172,8 @@ Piece data
 
 Not exported
 - Seams / sewing information (AAMA has no equivalent).
-- Notches (layer 4), mirror/fold lines (6), grain lines (7), internal lines
-  (8), drill holes (13), sew lines (14).
+- Mirror/fold lines (layer 6): fold lines go out with the other internal
+  lines on layer 8.
 - Open pieces (could become internal lines) and pieces with fewer than three
   points.
 - Grading / multiple sizes.
