@@ -31,7 +31,7 @@ fn point_in_polygon(poly: &[Vec2], p: Vec2) -> bool {
     inside
 }
 
-fn signed_area(poly: &[Vec2]) -> f64 {
+pub(crate) fn signed_area(poly: &[Vec2]) -> f64 {
     let n = poly.len();
     (0..n).map(|i| cross(poly[i], poly[(i + 1) % n])).sum::<f64>() * 0.5
 }

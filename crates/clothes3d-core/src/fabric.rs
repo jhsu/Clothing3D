@@ -107,8 +107,6 @@ pub enum Weave {
 }
 
 impl Weave {
-    pub const ALL: [Self; 8] = [Self::Plain, Self::Twill, Self::Satin, Self::Jersey, Self::Rib, Self::Pile, Self::Felted, Self::Sheet];
-
     pub fn name(self) -> &'static str {
         match self {
             Self::Plain => "Plain weave",
@@ -120,10 +118,6 @@ impl Weave {
             Self::Felted => "Felted",
             Self::Sheet => "Sheet",
         }
-    }
-
-    pub fn is_knit(self) -> bool {
-        matches!(self, Self::Jersey | Self::Rib)
     }
 }
 
@@ -195,10 +189,6 @@ impl Preset {
     /// A pattern fabric made from this preset, with id `id`.
     pub fn to_def(&self, id: u64) -> FabricDef {
         FabricDef { id, name: self.name.into(), preset: Some(self.slug.into()), physics: self.physics, look: self.look.clone() }
-    }
-
-    pub fn gsm(&self) -> f64 {
-        self.physics.density * 1000.0
     }
 }
 
@@ -360,11 +350,6 @@ pub fn preset(slug: &str) -> Option<Preset> {
 pub fn unknown_preset(slug: &str) -> String {
     let slugs: Vec<&str> = presets().iter().map(|p| p.slug).collect();
     format!("no fabric preset {slug:?}; there are {}", slugs.join(", "))
-}
-
-/// The fabric a pattern drapes with where nothing else is said.
-pub fn default_physics() -> FabricPhysics {
-    preset("cotton-poplin").expect("built-in preset").physics
 }
 
 fn one() -> f32 {

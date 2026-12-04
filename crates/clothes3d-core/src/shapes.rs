@@ -8,25 +8,10 @@ use i_overlay::core::overlay_rule::OverlayRule;
 
 use crate::model::{InternalLine, LineKind, Pattern, Piece, Point, PointKind, Polycurve, Vec2};
 use crate::sewing::{EdgeSpan, OutlinePos, Seam};
+use crate::tools::signed_area;
 
 /// Cubic Bézier handle factor for a 90° circular arc: `4/3 * (sqrt(2) - 1)`.
 const CIRCLE_K: f64 = 0.552_284_749_830_793_6;
-
-fn build_rect_points(origin: Vec2, width: f64, height: f64) -> Result<Vec<Point>, &'static str> {
-    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
-        return Err("Width and height must be positive");
-    }
-    let (x, y) = (origin.x, origin.y);
-    Ok([
-        (x, y),
-        (x + width, y),
-        (x + width, y + height),
-        (x, y + height),
-    ]
-    .into_iter()
-    .map(|(px, py)| Point::turn(Vec2::new(px, py)))
-    .collect())
-}
 
 fn build_rounded_rect_points(origin: Vec2, width: f64, height: f64, radius: f64) -> Result<Vec<Point>, &'static str> {
     if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
@@ -36,7 +21,16 @@ fn build_rounded_rect_points(origin: Vec2, width: f64, height: f64, radius: f64)
         return Err("Corner radius can't be negative");
     }
     if radius <= 1e-6 {
-        return build_rect_points(origin, width, height);
+        let (x, y) = (origin.x, origin.y);
+        return Ok([
+            (x, y),
+            (x + width, y),
+            (x + width, y + height),
+            (x, y + height),
+        ]
+        .into_iter()
+        .map(|(px, py)| Point::turn(Vec2::new(px, py)))
+        .collect());
     }
     let max_r = 0.5 * width.min(height);
     if radius > max_r + 1e-6 {
@@ -80,51 +74,7 @@ fn build_rounded_rect_points(origin: Vec2, width: f64, height: f64, radius: f64)
     Ok(pts)
 }
 
-fn build_ellipse_points(center: Vec2, rx: f64, ry: f64) -> Result<Vec<Point>, &'static str> {
-    if !rx.is_finite() || !ry.is_finite() || rx <= 0.0 || ry <= 0.0 {
-        return Err("Radii must be positive");
-    }
-    let (kx, ky) = (rx * CIRCLE_K, ry * CIRCLE_K);
-    let (cx, cy) = (center.x, center.y);
-    Ok(vec![
-        Point {
-            pos: Vec2::new(cx + rx, cy),
-            kind: PointKind::Curve,
-            handle_in: Some(Vec2::new(0.0, -ky)),
-            handle_out: Some(Vec2::new(0.0, ky)),
-            allowance: None,
-        },
-        Point {
-            pos: Vec2::new(cx, cy + ry),
-            kind: PointKind::Curve,
-            handle_in: Some(Vec2::new(kx, 0.0)),
-            handle_out: Some(Vec2::new(-kx, 0.0)),
-            allowance: None,
-        },
-        Point {
-            pos: Vec2::new(cx - rx, cy),
-            kind: PointKind::Curve,
-            handle_in: Some(Vec2::new(0.0, ky)),
-            handle_out: Some(Vec2::new(0.0, -ky)),
-            allowance: None,
-        },
-        Point {
-            pos: Vec2::new(cx, cy - ry),
-            kind: PointKind::Curve,
-            handle_in: Some(Vec2::new(-kx, 0.0)),
-            handle_out: Some(Vec2::new(kx, 0.0)),
-            allowance: None,
-        },
-    ])
-}
-
 impl Piece {
-    /// Closed counter-clockwise rectangle with bottom-left at `origin`.
-    pub fn rectangle(name: impl Into<String>, origin: Vec2, width: f64, height: f64) -> Result<Self, &'static str> {
-        let points = build_rect_points(origin, width, height)?;
-        Ok(Self { points, closed: true, ..Self::new(name) })
-    }
-
     /// Closed counter-clockwise rectangle with circular-arc corners of `radius`.
     pub fn rounded_rectangle(
         name: impl Into<String>,
@@ -139,13 +89,42 @@ impl Piece {
 
     /// Closed counter-clockwise ellipse centered at `center` with semi-axes `rx`, `ry`.
     pub fn ellipse(name: impl Into<String>, center: Vec2, rx: f64, ry: f64) -> Result<Self, &'static str> {
-        let points = build_ellipse_points(center, rx, ry)?;
+        if !rx.is_finite() || !ry.is_finite() || rx <= 0.0 || ry <= 0.0 {
+            return Err("Radii must be positive");
+        }
+        let (kx, ky) = (rx * CIRCLE_K, ry * CIRCLE_K);
+        let (cx, cy) = (center.x, center.y);
+        let points = vec![
+            Point {
+                pos: Vec2::new(cx + rx, cy),
+                kind: PointKind::Curve,
+                handle_in: Some(Vec2::new(0.0, -ky)),
+                handle_out: Some(Vec2::new(0.0, ky)),
+                allowance: None,
+            },
+            Point {
+                pos: Vec2::new(cx, cy + ry),
+                kind: PointKind::Curve,
+                handle_in: Some(Vec2::new(kx, 0.0)),
+                handle_out: Some(Vec2::new(-kx, 0.0)),
+                allowance: None,
+            },
+            Point {
+                pos: Vec2::new(cx - rx, cy),
+                kind: PointKind::Curve,
+                handle_in: Some(Vec2::new(0.0, ky)),
+                handle_out: Some(Vec2::new(0.0, -ky)),
+                allowance: None,
+            },
+            Point {
+                pos: Vec2::new(cx, cy - ry),
+                kind: PointKind::Curve,
+                handle_in: Some(Vec2::new(-kx, 0.0)),
+                handle_out: Some(Vec2::new(kx, 0.0)),
+                allowance: None,
+            },
+        ];
         Ok(Self { points, closed: true, ..Self::new(name) })
-    }
-
-    /// Closed counter-clockwise circle centered at `center`.
-    pub fn circle(name: impl Into<String>, center: Vec2, radius: f64) -> Result<Self, &'static str> {
-        Self::ellipse(name, center, radius, radius)
     }
 
     /// Inward offset of a closed piece's outline by `offset` mm (e.g. for
@@ -165,15 +144,7 @@ impl Piece {
             return Err("Piece outline is too small");
         }
         // Normalize to CCW so left of travel points inward.
-        let area: f64 = outline
-            .iter()
-            .enumerate()
-            .map(|(i, a)| {
-                let b = outline[(i + 1) % outline.len()];
-                a.x * b.y - b.x * a.y
-            })
-            .sum::<f64>()
-            * 0.5;
+        let area = signed_area(&outline);
         if area.abs() < 1e-6 {
             return Err("Piece has no area");
         }
@@ -230,67 +201,42 @@ impl Piece {
         let poly = clipped
             .into_iter()
             .filter_map(|shape| shape.into_iter().next())
-            .max_by(|a, b| poly_area_arr(a).abs().total_cmp(&poly_area_arr(b).abs()))
+            .map(|ring| ring.into_iter().map(|[x, y]| Vec2::new(x, y)).collect::<Vec<_>>())
+            .max_by(|a, b| signed_area(a).abs().total_cmp(&signed_area(b).abs()))
             .ok_or("Offset is too large for this piece")?;
-        if poly.len() < 3 || poly_area_arr(&poly).abs() < 1e-3 {
+        if poly.len() < 3 || signed_area(&poly).abs() < 1e-3 {
             return Err("Offset is too large for this piece");
         }
-        Ok(poly.into_iter().map(|[x, y]| Vec2::new(x, y)).collect())
+        Ok(poly)
     }
-}
-
-fn poly_area_arr(pts: &[[f64; 2]]) -> f64 {
-    let n = pts.len();
-    (0..n)
-        .map(|i| {
-            let j = (i + 1) % n;
-            pts[i][0] * pts[j][1] - pts[j][0] * pts[i][1]
-        })
-        .sum::<f64>()
-        * 0.5
 }
 
 impl InternalLine {
     /// Closed rectangular internal line (e.g. cutout, zipper window, or pocket).
     pub fn rectangle(origin: Vec2, width: f64, height: f64, kind: LineKind) -> Result<Self, &'static str> {
-        let points = build_rect_points(origin, width, height)?;
-        Ok(Self { points, closed: true, kind, ..Self::default() })
-    }
-
-    /// Closed rounded-rectangle internal line (e.g. die-cut handle slot).
-    pub fn rounded_rectangle(
-        origin: Vec2,
-        width: f64,
-        height: f64,
-        radius: f64,
-        kind: LineKind,
-    ) -> Result<Self, &'static str> {
-        let points = build_rounded_rect_points(origin, width, height, radius)?;
-        Ok(Self { points, closed: true, kind, ..Self::default() })
-    }
-
-    /// Closed elliptical internal line (e.g. round cutout or oval handle).
-    pub fn ellipse(center: Vec2, rx: f64, ry: f64, kind: LineKind) -> Result<Self, &'static str> {
-        let points = build_ellipse_points(center, rx, ry)?;
+        let points = build_rounded_rect_points(origin, width, height, 0.0)?;
         Ok(Self { points, closed: true, kind, ..Self::default() })
     }
 }
 
+struct StraightCorner {
+    prev: usize,
+    corner: Vec2,
+    u_in: Vec2,
+    u_out: Vec2,
+    len_in: f64,
+    len_out: f64,
+}
+
 impl Pattern {
-    /// Round corner `point` of closed `piece` into a circular arc of `radius` mm.
-    /// Both segments meeting at `point` must be straight. Seams, notches and pins
-    /// on the piece are preserved.
-    pub fn fillet_corner(&mut self, piece: usize, point: usize, radius: f64) -> Result<(), &'static str> {
+    fn straight_corner(&self, piece: usize, point: usize) -> Result<(&Piece, StraightCorner), &'static str> {
         let p = self.pieces.get(piece).ok_or("Piece index out of range")?;
         let n = p.points.len();
         if !p.closed || n < 3 {
-            return Err("Fillet needs a closed piece");
+            return Err("Corner tool needs a closed piece");
         }
         if point >= n {
             return Err("Point index out of range");
-        }
-        if !radius.is_finite() || radius <= 0.0 {
-            return Err("Radius must be positive");
         }
         let prev = (point + n - 1) % n;
         let next = (point + 1) % n;
@@ -305,16 +251,25 @@ impl Pattern {
         if len_in < 1e-6 || len_out < 1e-6 {
             return Err("Adjacent edge has zero length");
         }
-        let u = v_in * (1.0 / len_in);
-        let v = v_out * (1.0 / len_out);
-        let dot = u.dot(v).clamp(-1.0, 1.0);
+        Ok((p, StraightCorner { prev, corner, u_in: v_in * (1.0 / len_in), u_out: v_out * (1.0 / len_out), len_in, len_out }))
+    }
+
+    /// Round corner `point` of closed `piece` into a circular arc of `radius` mm.
+    /// Both segments meeting at `point` must be straight. Seams, notches and pins
+    /// on the piece are preserved.
+    pub fn fillet_corner(&mut self, piece: usize, point: usize, radius: f64) -> Result<(), &'static str> {
+        if !radius.is_finite() || radius <= 0.0 {
+            return Err("Radius must be positive");
+        }
+        let (p, c) = self.straight_corner(piece, point)?;
+        let dot = c.u_in.dot(c.u_out).clamp(-1.0, 1.0);
         let theta = dot.acos();
         if theta < 1e-3 || (std::f64::consts::PI - theta) < 1e-3 {
             return Err("Corner is too flat or too sharp to fillet");
         }
         // Tangent distance from the corner along both edges.
         let d = radius / (theta * 0.5).tan();
-        if d >= len_in - 1e-3 || d >= len_out - 1e-3 {
+        if d >= c.len_in - 1e-3 || d >= c.len_out - 1e-3 {
             return Err("Radius is too large for the adjacent edges");
         }
         // Circular arc sweep angle and exact cubic Bézier handle length.
@@ -324,10 +279,10 @@ impl Pattern {
 
         // Insert tangent point on the incoming edge, then on the outgoing edge,
         // then remove the original corner so seams/notches/pins stay attached.
-        let t_in = 1.0 - d / len_in;
-        let mut a = self.insert_point_raw(piece, prev, t_in);
+        let t_in = 1.0 - d / c.len_in;
+        let mut a = self.insert_point_raw(piece, c.prev, t_in);
         let mut corner_now = if a <= point { point + 1 } else { point };
-        let t_out = d / len_out;
+        let t_out = d / c.len_out;
         let mut b = self.insert_point_raw(piece, corner_now, t_out);
         if b <= a {
             a += 1;
@@ -346,10 +301,10 @@ impl Pattern {
         let pts = &mut self.pieces[piece].points;
         pts[a].kind = PointKind::Turn;
         pts[a].handle_in = None;
-        pts[a].handle_out = Some(u * (-h));
+        pts[a].handle_out = Some(c.u_in * (-h));
         pts[a].allowance = allow_out;
         pts[b].kind = PointKind::Turn;
-        pts[b].handle_in = Some(v * (-h));
+        pts[b].handle_in = Some(c.u_out * (-h));
         pts[b].handle_out = None;
         self.symmetries.retain(|s| !s.touches(piece));
         Ok(())
@@ -367,45 +322,26 @@ impl Pattern {
         height: f64,
         sew: bool,
     ) -> Result<(), &'static str> {
-        let p = self.pieces.get(piece).ok_or("Piece index out of range")?;
-        let n = p.points.len();
-        if !p.closed || n < 3 {
-            return Err("Box corner needs a closed piece");
-        }
-        if point >= n {
-            return Err("Point index out of range");
-        }
         if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
             return Err("Box corner width and height must be positive");
         }
-        let prev = (point + n - 1) % n;
-        let next = (point + 1) % n;
-        if p.segment_is_curved(prev) || p.segment_is_curved(point) {
-            return Err("Both edges meeting at the corner must be straight");
-        }
-        let corner = p.points[point].pos;
-        let v_in = p.points[prev].pos - corner;
-        let v_out = p.points[next].pos - corner;
-        let len_in = v_in.length();
-        let len_out = v_out.length();
-        if width >= len_in - 1e-3 || height >= len_out - 1e-3 {
+        let (p, c) = self.straight_corner(piece, point)?;
+        if width >= c.len_in - 1e-3 || height >= c.len_out - 1e-3 {
             return Err("Box corner cutout is larger than an adjacent edge");
         }
-        let u = v_in * (1.0 / len_in);
-        let v = v_out * (1.0 / len_out);
-        if (u.x * v.y - u.y * v.x).abs() < 1e-3 {
+        if (c.u_in.x * c.u_out.y - c.u_in.y * c.u_out.x).abs() < 1e-3 {
             return Err("Corner edges are collinear");
         }
-        let inner_pos = corner + u * width + v * height;
+        let inner_pos = c.corner + c.u_in * width + c.u_out * height;
         if !p.contains(inner_pos) {
             return Err("Box corner must cut into the interior of the piece");
         }
 
         // Insert p_in on incoming segment and p_out on outgoing segment, then
         // move the original corner point inward to `inner_pos`.
-        let idx_in = self.insert_point_raw(piece, prev, 1.0 - width / len_in);
+        let idx_in = self.insert_point_raw(piece, c.prev, 1.0 - width / c.len_in);
         let corner_now = if idx_in <= point { point + 1 } else { point };
-        let _idx_out = self.insert_point_raw(piece, corner_now, height / len_out);
+        let _idx_out = self.insert_point_raw(piece, corner_now, height / c.len_out);
         let inner = &mut self.pieces[piece].points[corner_now];
         inner.pos = inner_pos;
         inner.kind = PointKind::Turn;
@@ -462,7 +398,7 @@ mod tests {
 
     #[test]
     fn rectangle_and_rounded_rectangle_have_exact_dimensions() {
-        let r = Piece::rectangle("Panel", Vec2::new(10.0, 20.0), 300.0, 200.0).unwrap();
+        let r = Piece::rounded_rectangle("Panel", Vec2::new(10.0, 20.0), 300.0, 200.0, 0.0).unwrap();
         assert!((r.area() - 60_000.0).abs() < 1e-6);
         assert!((r.perimeter() - 1000.0).abs() < 1e-6);
 
@@ -480,7 +416,7 @@ mod tests {
 
     #[test]
     fn circle_and_ellipse_match_perimeter_and_area() {
-        let c = Piece::circle("Base", Vec2::new(0.0, 0.0), 100.0).unwrap();
+        let c = Piece::ellipse("Base", Vec2::new(0.0, 0.0), 100.0, 100.0).unwrap();
         assert!((c.perimeter() - std::f64::consts::TAU * 100.0).abs() < 0.5);
         assert!((c.area() - std::f64::consts::PI * 10_000.0).abs() < 20.0);
     }
@@ -488,7 +424,7 @@ mod tests {
     #[test]
     fn fillet_corner_creates_quarter_circle_arc_and_keeps_seams() {
         let mut pat = Pattern {
-            pieces: vec![Piece::rectangle("Body", Vec2::default(), 200.0, 200.0).unwrap()],
+            pieces: vec![Piece::rounded_rectangle("Body", Vec2::default(), 200.0, 200.0, 0.0).unwrap()],
             ..Pattern::default()
         };
         // Fillet bottom-right corner (index 1) by 40 mm.
@@ -513,7 +449,7 @@ mod tests {
         // Corner 0 (bottom-left at (0, 0)): closing edge wraps from tangent point A
         // at index 4 (0, 40) to tangent point B at index 0 (40, 0).
         let mut pat = Pattern {
-            pieces: vec![Piece::rectangle("Body", Vec2::default(), 200.0, 200.0).unwrap()],
+            pieces: vec![Piece::rounded_rectangle("Body", Vec2::default(), 200.0, 200.0, 0.0).unwrap()],
             ..Pattern::default()
         };
         pat.fillet_corner(0, 0, 40.0).unwrap();
@@ -533,7 +469,7 @@ mod tests {
 
         // Middle corner (index 2, top-right at (200, 200)).
         let mut pat = Pattern {
-            pieces: vec![Piece::rectangle("Body", Vec2::default(), 200.0, 200.0).unwrap()],
+            pieces: vec![Piece::rounded_rectangle("Body", Vec2::default(), 200.0, 200.0, 0.0).unwrap()],
             ..Pattern::default()
         };
         pat.fillet_corner(0, 2, 40.0).unwrap();
@@ -550,7 +486,7 @@ mod tests {
 
         // Last corner (index 3, top-left at (0, 200)).
         let mut pat = Pattern {
-            pieces: vec![Piece::rectangle("Body", Vec2::default(), 200.0, 200.0).unwrap()],
+            pieces: vec![Piece::rounded_rectangle("Body", Vec2::default(), 200.0, 200.0, 0.0).unwrap()],
             ..Pattern::default()
         };
         pat.fillet_corner(0, 3, 40.0).unwrap();
@@ -569,7 +505,7 @@ mod tests {
     #[test]
     fn box_corner_cuts_notch_and_sews_the_two_edges() {
         let mut pat = Pattern {
-            pieces: vec![Piece::rectangle("Tote", Vec2::default(), 300.0, 300.0).unwrap()],
+            pieces: vec![Piece::rounded_rectangle("Tote", Vec2::default(), 300.0, 300.0, 0.0).unwrap()],
             ..Pattern::default()
         };
         pat.box_corner(0, 1, 50.0, 50.0, true).unwrap();
@@ -590,7 +526,7 @@ mod tests {
     #[test]
     fn inward_offset_line_shrinks_rectangle_by_exact_margin() {
         let mut pat = Pattern {
-            pieces: vec![Piece::rectangle("Panel", Vec2::default(), 200.0, 100.0).unwrap()],
+            pieces: vec![Piece::rounded_rectangle("Panel", Vec2::default(), 200.0, 100.0, 0.0).unwrap()],
             ..Pattern::default()
         };
         let li = pat.add_offset_line(0, 10.0, LineKind::Stitch).unwrap();
