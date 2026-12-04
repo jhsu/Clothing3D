@@ -34,7 +34,7 @@ const TEXT_HEIGHT: f64 = 5.0;
 /// A cut-line vertex turning by more than this is exported as a turn point.
 const CORNER_DEGREES: f64 = 10.0;
 /// Layers declared in the LAYER table.
-const LAYERS: [u8; 6] = [1, 2, 3, 8, 13, 14];
+const LAYERS: [u8; 9] = [1, 2, 3, 4, 7, 8, 11, 13, 14];
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct DxfExport {
@@ -258,7 +258,8 @@ impl DxfWriter {
             if line.closed {
                 pts.pop(); // closing vertex
             }
-            self.polyline_closed(8, pts.into_iter(), line.closed);
+            let layer = if line.kind == crate::model::LineKind::Cutout { 11 } else { 8 };
+            self.polyline_closed(layer, pts.into_iter(), line.closed);
         }
 
         for notch in &piece.notches {
@@ -280,7 +281,7 @@ impl DxfWriter {
 
         let c = piece.center();
         self.text(1, c, &format!("Piece Name: {}", piece.name));
-        self.text(1, c - Vec2::new(0.0, 2.0 * TEXT_HEIGHT), "Quantity: 1");
+        self.text(1, c - Vec2::new(0.0, 2.0 * TEXT_HEIGHT), &format!("Quantity: {}", piece.quantity.max(1)));
 
         self.pair(0, "ENDBLK");
         self.pair(8, 1);

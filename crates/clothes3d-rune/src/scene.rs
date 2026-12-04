@@ -18,6 +18,16 @@ const SEAM_LIFT: f32 = 0.0015;
 pub struct Look {
     pub strain: bool,
     pub selected: Option<usize>,
+    /// Each piece's fabric color, for pieces cut from a fabric of their
+    /// own; the rest are plain cloth.
+    pub fabric_colors: Vec<Option<[u8; 3]>>,
+}
+
+impl Look {
+    pub fn new(pattern: &clothes3d_core::model::Pattern, strain: bool, selected: Option<usize>) -> Self {
+        let fabric_colors = (0..pattern.pieces.len()).map(|pi| pattern.fabric_of(pi).map(|f| f.look.color.0)).collect();
+        Self { strain, selected, fabric_colors }
+    }
 }
 
 pub fn build(frame: &DrapeFrame, cam: &OrbitCamera, look: &Look) -> Scene {
@@ -33,7 +43,8 @@ pub fn build(frame: &DrapeFrame, cam: &OrbitCamera, look: &Look) -> Scene {
     let mut scene = Scene::default();
     scene.vertices.reserve(n);
     for (((&p, normal), &strain), &piece) in frame.positions.iter().zip(&normals).zip(&frame.strain).zip(&frame.vertex_piece) {
-        let mut color = if look.strain { strain_color(strain) } else { srgb(CLOTH) };
+        let cloth = look.fabric_colors.get(piece as usize).copied().flatten().unwrap_or(CLOTH);
+        let mut color = if look.strain { strain_color(strain) } else { srgb(cloth) };
         if look.selected == Some(piece as usize) {
             color = mix(color, srgb(ACCENT), 0.35);
         }

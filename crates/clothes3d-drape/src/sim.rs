@@ -14,11 +14,12 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use clothes3d_core::mesh::{GarmentMesh, MeshOptions, PieceMesh, mesh_pattern};
-use clothes3d_core::model::{LineKind, Pattern, Piece, Polycurve, Vec2};
+use clothes3d_core::model::{DrapeForm, LineKind, Pattern, Piece, Polycurve, Vec2};
 use clothes3d_sim::glam::{DVec3, Vec3};
 use clothes3d_sim::{Cloth, Collider, Fabric, PieceSetup, SimParams, rayon};
 use serde::{Deserialize, Serialize};
 
+use super::arrange;
 use super::body;
 
 /// Fabrics to drape with.
@@ -46,11 +47,22 @@ impl FabricPreset {
         }
     }
 
-    pub fn fabric(self) -> Fabric {
+    /// The built-in fabric it is (see [`clothes3d_core::fabric::presets`]).
+    pub fn slug(self) -> &'static str {
         match self {
-            Self::CottonPoplin => Fabric::cotton_poplin(),
-            Self::CottonJersey => Fabric::cotton_jersey(),
+            Self::CottonPoplin => "cotton-poplin",
+            Self::CottonJersey => "cotton-jersey",
         }
+    }
+
+    pub fn fabric(self) -> Fabric {
+        Fabric::preset(self.slug())
+    }
+
+    /// The fabric as a pattern would hold it, for pieces cut from no
+    /// fabric of their own.
+    pub fn def(self) -> clothes3d_core::fabric::FabricDef {
+        clothes3d_core::fabric::preset(self.slug()).expect("built-in preset").to_def(0)
     }
 }
 
@@ -114,6 +126,9 @@ impl Default for SimSettings {
 #[derive(Clone, Debug, Default)]
 pub struct DrapeFrame {
     pub positions: Vec<Vec3>,
+    /// Each vertex's rest position on its flat piece, in pattern
+    /// coordinates (mm): where it was cut from the cloth.
+    pub flat: Vec<[f32; 2]>,
     pub triangles: Vec<[u32; 3]>,
     /// Pattern piece of each vertex.
     pub vertex_piece: Vec<u32>,
@@ -129,6 +144,8 @@ pub struct DrapeFrame {
     pub lines: Vec<FrameLine>,
     /// Drill holes: `(piece, hole, vertex)`.
     pub drill_holes: Vec<(usize, usize, u32)>,
+    /// Pinned vertices: `(piece, vertex)`.
+    pub pins: Vec<(usize, u32)>,
     /// Simulated time since the last change (s).
     pub sim_time: f64,
     /// When the garment stopped moving, in simulated time.
@@ -343,6 +360,8 @@ impl Drape {
         if pattern.pieces.len() != self.pattern.pieces.len()
             || pattern.seams != self.pattern.seams
             || pattern.symmetries != self.pattern.symmetries
+            || pattern.fabrics != self.pattern.fabrics
+            || pattern.form != self.pattern.form
         {
             return false;
         }
@@ -352,14 +371,20 @@ impl Drape {
         let wrap = Wrap::new(pattern);
         let mut placed = false;
         for (pi, (piece, shift)) in pattern.pieces.iter().zip(shifts).enumerate() {
-            let rearranged = piece.arrangement != self.pattern.pieces[pi].arrangement;
+            let rearranged = piece.arrangement != self.pattern.pieces[pi].arrangement
+                || piece.placement != self.pattern.pieces[pi].placement;
             let Some(Ok(mesh)) = self.garment.pieces.get_mut(pi) else { continue };
             for v in &mut mesh.vertices {
                 *v = *v + shift;
             }
             let Some(range) = self.cloth.piece_vertices(pi).filter(|_| rearranged) else { continue };
-            for (k, pos) in starting_positions(piece, mesh, &wrap).into_iter().enumerate() {
-                self.cloth.set_position(range.start as usize + k, pos);
+            let positions = starting_positions(piece, mesh, &wrap, pattern.form);
+            for (k, pos) in positions.iter().enumerate() {
+                self.cloth.set_position(range.start as usize + k, *pos);
+            }
+            for &local_v in &mesh.pins {
+                let v = range.start as usize + local_v as usize;
+                self.cloth.pin(v, Some(positions[local_v as usize]));
             }
             placed = true;
         }
@@ -405,6 +430,7 @@ fn moved_by(old: &Piece, new: &Piece) -> Option<Vec2> {
         }
     }
     moved.arrangement = new.arrangement.clone();
+    moved.placement = new.placement;
     (moved == *new).then_some(shift)
 }
 
@@ -420,9 +446,18 @@ fn solver_pool() -> rayon::ThreadPool {
         .expect("drape thread pool")
 }
 
+#[cfg(test)]
+fn colliders_for(form: DrapeForm) -> Vec<Collider> {
+    match form {
+        DrapeForm::DressForm => body::colliders(),
+        DrapeForm::None => vec![Collider::ground(0.0)],
+    }
+}
+
 fn run(channel: &Channel, wake: &dyn Fn()) {
     let pool = solver_pool();
-    let colliders = body::colliders();
+    let form_colliders = body::colliders();
+    let floor_only = vec![Collider::ground(0.0)];
     let mut drape: Option<Drape> = None;
     loop {
         // Wait for something to do.
@@ -467,13 +502,17 @@ fn run(channel: &Channel, wake: &dyn Fn()) {
             drape = Some(build(p, fabric, settings, previous));
         }
         let Some(d) = drape.as_mut() else { continue };
+        let colliders: &[Collider] = match d.pattern.form {
+            DrapeForm::DressForm => &form_colliders,
+            DrapeForm::None => &floor_only,
+        };
         if let Some(pull) = pull {
             d.cloth.pull(&pull);
             d.wake();
         }
         if !paused && d.active() {
             let t = Instant::now();
-            let stats = pool.install(|| d.cloth.step(&colliders));
+            let stats = pool.install(|| d.cloth.step(colliders));
             d.step_ms = t.elapsed().as_secs_f64() * 1e3;
             d.sim_time += d.cloth.params.dt;
             let still = stats.rms_speed < STILL_SPEED && !d.cloth.closing_seams();
@@ -482,7 +521,7 @@ fn run(channel: &Channel, wake: &dyn Fn()) {
                 d.settled_after = Some(d.sim_time);
             }
         }
-        channel.0.lock().unwrap().frame = Arc::new(frame(d, &colliders));
+        channel.0.lock().unwrap().frame = Arc::new(frame(d, colliders));
         wake();
     }
 }
@@ -492,9 +531,14 @@ fn run(channel: &Channel, wake: &dyn Fn()) {
 fn build(mut pattern: Pattern, fabric: Fabric, settings: SimSettings, previous: Option<&Drape>) -> Drape {
     pattern.assign_piece_ids();
     let garment = mesh_pattern(&pattern, &settings.mesh());
-    // The warp runs along each piece's grain line, however it lies on the table.
+    // The warp runs along each piece's grain line, however it lies on the
+    // table; a piece cut from a fabric of its own drapes as that.
     let setup: Vec<PieceSetup> = (0..garment.pieces.len())
-        .map(|pi| PieceSetup { fabric, grain: pattern.pieces.get(pi).map_or(0.0, |p| p.grain_line().angle()), ..Default::default() })
+        .map(|pi| PieceSetup {
+            fabric: pattern.fabric_of(pi).map_or(fabric, |f| f.physics.into()),
+            grain: pattern.pieces.get(pi).map_or(0.0, |p| p.grain_line().angle()),
+            ..Default::default()
+        })
         .collect();
     let mut cloth = Cloth::new(&garment, &setup, settings.params());
     let wrap = Wrap::new(&pattern);
@@ -504,8 +548,11 @@ fn build(mut pattern: Pattern, fabric: Fabric, settings: SimSettings, previous: 
         // The same piece in the old drape, carried over unless it was
         // arranged anew.
         let old = previous.and_then(|d| {
+            if d.pattern.form != pattern.form {
+                return None;
+            }
             let oi = d.pattern.pieces.iter().position(|p| p.id == piece.id)?;
-            if d.pattern.pieces[oi].arrangement != piece.arrangement {
+            if d.pattern.pieces[oi].arrangement != piece.arrangement || d.pattern.pieces[oi].placement != piece.placement {
                 return None;
             }
             match (d.garment.pieces.get(oi), d.cloth.piece_vertices(oi)) {
@@ -516,10 +563,14 @@ fn build(mut pattern: Pattern, fabric: Fabric, settings: SimSettings, previous: 
         let positions = match old {
             Some((m, x)) if m.vertices == mesh.vertices => x.to_vec(),
             Some((m, x)) => mesh.vertices.iter().map(|&p| carry(m, x, p)).collect(),
-            None => starting_positions(piece, mesh, &wrap),
+            None => starting_positions(piece, mesh, &wrap, pattern.form),
         };
-        for (k, pos) in positions.into_iter().enumerate() {
-            cloth.set_position(range.start as usize + k, pos);
+        for (k, pos) in positions.iter().enumerate() {
+            cloth.set_position(range.start as usize + k, *pos);
+        }
+        for &local_v in &mesh.pins {
+            let v = range.start as usize + local_v as usize;
+            cloth.pin(v, Some(positions[local_v as usize]));
         }
     }
     cloth.close_seams();
@@ -537,12 +588,21 @@ fn build(mut pattern: Pattern, fabric: Fabric, settings: SimSettings, previous: 
     }
 }
 
-/// Where a piece's mesh starts out: on its arrangement point, or wrapped
-/// around the form as laid out in 2D.
-fn starting_positions(piece: &Piece, mesh: &PieceMesh, wrap: &Wrap) -> Vec<DVec3> {
-    match piece.arrangement.as_ref().and_then(|a| Some((a, body::arrangement_point(&a.point)?))) {
-        Some((a, point)) => point.place(a, &mesh.vertices),
-        None => mesh.vertices.iter().map(|&p| wrap.place(p)).collect(),
+/// Where a piece's mesh starts out: at its free 3D placement if set, else on
+/// its dress-form arrangement point, else laid out automatically (wrapped
+/// around the form, or standing above the floor when there is no form).
+fn starting_positions(piece: &Piece, mesh: &PieceMesh, wrap: &Wrap, form: DrapeForm) -> Vec<DVec3> {
+    if let Some(p) = &piece.placement {
+        return arrange::place_3d(p, &mesh.vertices);
+    }
+    if form == DrapeForm::DressForm
+        && let Some((a, point)) = piece.arrangement.as_ref().and_then(|a| Some((a, body::arrangement_point(&a.point)?)))
+    {
+        return point.place(a, &mesh.vertices);
+    }
+    match form {
+        DrapeForm::DressForm => mesh.vertices.iter().map(|&p| wrap.place(p)).collect(),
+        DrapeForm::None => mesh.vertices.iter().map(|&p| wrap.place_flat(p)).collect(),
     }
 }
 
@@ -575,6 +635,7 @@ fn carry(old: &PieceMesh, x: &[DVec3], p: Vec2) -> DVec3 {
 /// layout's middle at the front, its top at the shoulders, distances kept.
 struct Wrap {
     center_x: f64,
+    bottom: f64,
     top: f64,
     radius: f64,
 }
@@ -588,13 +649,19 @@ impl Wrap {
         let width = ((hi.x - lo.x) * 1e-3).max(0.0);
         // Clear of the form, and wide enough to take the layout in one turn.
         let radius = (width / std::f64::consts::TAU).max(0.27);
-        Self { center_x: (lo.x + hi.x) * 0.5, top: hi.y, radius }
+        Self { center_x: (lo.x + hi.x) * 0.5, bottom: lo.y, top: hi.y, radius }
     }
 
     fn place(&self, p: Vec2) -> DVec3 {
         let angle = (p.x - self.center_x) * 1e-3 / self.radius;
         let y = body::SHOULDER_HEIGHT + 0.05 - (self.top - p.y) * 1e-3;
         DVec3::new(self.radius * angle.sin(), y, self.radius * angle.cos())
+    }
+
+    /// Standing upright in the XY plane just above the floor, for patterns
+    /// without a dress form.
+    fn place_flat(&self, p: Vec2) -> DVec3 {
+        DVec3::new((p.x - self.center_x) * 1e-3, 0.05 + (p.y - self.bottom) * 1e-3, 0.0)
     }
 }
 
@@ -675,8 +742,13 @@ fn frame(d: &Drape, colliders: &[Collider]) -> DrapeFrame {
     }
     let mut lines = Vec::new();
     let mut drill_holes = Vec::new();
+    let mut pins = Vec::new();
+    let mut flat = vec![[0f32; 2]; n];
     for (pi, mesh) in d.garment.pieces.iter().enumerate() {
         let (Ok(mesh), Some(range)) = (mesh, cloth.piece_vertices(pi)) else { continue };
+        for (k, v) in mesh.vertices.iter().enumerate() {
+            flat[range.start as usize + k] = [v.x as f32, v.y as f32];
+        }
         for l in &mesh.lines {
             let vertices = l.vertices.iter().map(|v| range.start + v).collect();
             lines.push(FrameLine { piece: pi, line: l.line, kind: l.kind, vertices });
@@ -686,9 +758,13 @@ fn frame(d: &Drape, colliders: &[Collider]) -> DrapeFrame {
                 drill_holes.push((pi, h, range.start + v));
             }
         }
+        for &v in &mesh.pins {
+            pins.push((pi, range.start + v));
+        }
     }
     DrapeFrame {
         positions: cloth.positions().iter().map(|p| p.as_vec3()).collect(),
+        flat,
         triangles,
         vertex_piece,
         strain,
@@ -696,6 +772,7 @@ fn frame(d: &Drape, colliders: &[Collider]) -> DrapeFrame {
         seam_gaps: seam_gaps(d, colliders),
         lines,
         drill_holes,
+        pins,
         sim_time: d.sim_time,
         settled_after: d.settled_after,
         sewing: d.cloth.closing_seams(),
@@ -770,6 +847,43 @@ mod tests {
         // The drop carries over to the new points.
         let y = |d: &Drape| d.cloth.positions().iter().map(|p| p.y).sum::<f64>() / d.cloth.positions().len() as f64;
         assert!((y(&e) - y(&d)).abs() < 0.02, "{} vs {}", y(&e), y(&d));
+    }
+
+    #[test]
+    fn pieces_drape_as_their_own_fabric() {
+        let mut pat = top();
+        assert!(pat.set_piece_fabric(1, Some("denim")));
+        let d = build(pat.clone(), Fabric::default(), SimSettings::default(), None);
+        let mass = |d: &Drape, pi: usize| d.cloth.piece_vertices(pi).unwrap().map(|v| d.cloth.mass(v as usize)).sum::<f64>();
+        let ratio = mass(&d, 1) / mass(&d, 0);
+        // Denim weighs 400 gsm against the default poplin's 120.
+        assert!((ratio / (0.40 / 0.12) - 1.0).abs() < 0.2, "{ratio}");
+        // Changing only a fabric's numbers is a change the drape takes up.
+        let mut d = d;
+        let mut tweaked = pat;
+        tweaked.fabrics[0].physics.density = 0.2;
+        assert!(!d.relayout(&tweaked));
+    }
+
+    /// Every preset drapes without blowing up: a front and back sewn at
+    /// the shoulders, dropped onto the form.
+    #[test]
+    fn every_preset_drapes_stably() {
+        let colliders = body::colliders();
+        for preset in clothes3d_core::fabric::presets() {
+            let mut pat = top();
+            for pi in 0..pat.pieces.len() {
+                assert!(pat.set_piece_fabric(pi, Some(preset.slug)));
+            }
+            let mut d = build(pat, Fabric::default(), SimSettings { particle_distance: 30.0, ..SimSettings::default() }, None);
+            for _ in 0..120 {
+                d.cloth.step(&colliders);
+            }
+            let x = d.cloth.positions();
+            assert!(x.iter().all(|p| p.is_finite()), "{} blew up", preset.slug);
+            let fastest = d.cloth.velocities().iter().map(|v| v.length()).fold(0.0, f64::max);
+            assert!(fastest < 5.0, "{} still flying about at {fastest} m/s", preset.slug);
+        }
     }
 
     #[test]
@@ -1003,5 +1117,31 @@ mod tests {
             d.settled_after,
             d.cloth.residual(&colliders)
         );
+    }
+
+    #[test]
+    fn free_placement_pins_and_floor_only_drape_a_bag_panel() {
+        use clothes3d_core::model::Placement3d;
+        use clothes3d_core::sewing::OutlinePos;
+
+        let mut panel = rect(0.0, 200.0, 200.0);
+        panel.placement = Some(Placement3d::new([0.0, 300.0, 0.0], [0.0, 0.0, 0.0]));
+        // Pin top-left and top-right corners (segment 2, t = 0 and t = 1).
+        panel.pins = vec![OutlinePos::new(2, 0.0), OutlinePos::new(2, 1.0)];
+        let pat = Pattern { pieces: vec![panel], form: DrapeForm::None, ..Default::default() };
+        let colliders = colliders_for(pat.form);
+        assert_eq!(colliders.len(), 1, "floor-only collider when form is None");
+        let mut d = build(pat, Fabric::default(), SimSettings::default(), None);
+        let f0 = frame(&d, &colliders);
+        assert_eq!(f0.pins.len(), 2);
+        let pinned_y: Vec<f32> = f0.pins.iter().map(|&(_, v)| f0.positions[v as usize].y).collect();
+        for _ in 0..30 {
+            d.cloth.step(&colliders);
+        }
+        let f1 = frame(&d, &colliders);
+        // Pinned corners stay fixed at y = 0.40 m while gravity runs.
+        for (&(_, v), y0) in f1.pins.iter().zip(pinned_y) {
+            assert!((f1.positions[v as usize].y - y0).abs() < 1e-5, "pin moved!");
+        }
     }
 }

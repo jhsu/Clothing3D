@@ -345,7 +345,9 @@ impl App {
             return;
         };
         let scene = self.drape_scene(&frame, &cam);
+        let show_form = self.pattern.form == crate::model::DrapeForm::DressForm;
         let renderer = self.drape_renderer.get_or_insert_with(|| DrapeRenderer::new(&rs));
+        renderer.set_show_form(show_form);
         let ppp = ui.ctx().pixels_per_point();
         let size = [(rect.width() * ppp).round() as u32, (rect.height() * ppp).round() as u32];
         let texture = renderer.render(&rs, vi, size, &cam, &scene);
@@ -397,7 +399,7 @@ impl App {
                 let (dash, gap, color) = match line.kind {
                     LineKind::Mark => (0.008, 0.004, if selected { color } else { color.gamma_multiply(0.55) }),
                     LineKind::Stitch => (0.004, 0.003, color),
-                    LineKind::Fold { .. } | LineKind::LengthenShorten => (f32::INFINITY, 0.0, color),
+                    LineKind::Fold { .. } | LineKind::LengthenShorten | LineKind::Cutout => (f32::INFINITY, 0.0, color),
                 };
                 for (p, q) in dashes(&pts, dash, gap) {
                     ribbon(&mut scene, eye, p, q, LINE_WIDTH, color);
@@ -511,6 +513,9 @@ impl App {
     /// every point: a dot with a tick pointing out from the body, faint
     /// when it's on the far side.
     fn paint_arrangement_points(&self, ui: &egui::Ui, rect: Rect, cam: OrbitCamera) {
+        if self.pattern.form == crate::model::DrapeForm::None {
+            return;
+        }
         let painter = ui.painter();
         let selected = self
             .selected_piece
@@ -699,6 +704,15 @@ impl App {
         }
         self.simulation_settings(ui);
         widgets::section_header(ui, "DRAPE", None);
+        let mut show_form = self.pattern.form == crate::model::DrapeForm::DressForm;
+        if widgets::checkbox(ui, &mut show_form, "Dress form").changed() {
+            self.checkpoint();
+            self.pattern.form = if show_form {
+                crate::model::DrapeForm::DressForm
+            } else {
+                crate::model::DrapeForm::None
+            };
+        }
         widgets::checkbox(ui, &mut self.show_strain, "Strain map");
         widgets::checkbox(ui, &mut self.show_seam_lines, "Seam lines");
         widgets::checkbox(ui, &mut self.show_internal_lines, "Internal lines");

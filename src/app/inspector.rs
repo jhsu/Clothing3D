@@ -509,6 +509,7 @@ impl App {
                     (LineKind::Stitch, "Where to stitch or place something: dart legs, topstitching, a pocket"),
                     (LineKind::DEFAULT_FOLD, "A crease pressed into the fabric"),
                     (LineKind::LengthenShorten, "Where to cut and spread or overlap to change the length"),
+                    (LineKind::Cutout, "A closed hole cut out of the cloth (die-cut handle, zipper window)"),
                 ];
                 for (k, tip) in kinds {
                     let same = std::mem::discriminant(&k) == std::mem::discriminant(&current);

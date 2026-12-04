@@ -164,6 +164,7 @@ enum Command {
     Save,
     SaveAs,
     ExportDxf,
+    ExportGltf,
     Fit,
     SplitView,
     CloseView,
@@ -215,6 +216,7 @@ const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::Save, "Save pattern", "Ctrl+S"),
     (Command::SaveAs, "Save pattern as…", ""),
     (Command::ExportDxf, "Export DXF (AAMA/ASTM)…", ""),
+    (Command::ExportGltf, "Export draped garment for Blender (glTF)…", ""),
     (Command::Fit, "Fit view to pattern", "F"),
     (Command::SplitView, "Split view", ""),
     (Command::DrapeView, "Show / hide 3D drape view", "D"),
@@ -710,6 +712,36 @@ impl App {
                 path.display(),
                 export.skipped.join(", ")
             ),
+            Err(e) => format!("Export failed: {e}"),
+        };
+    }
+
+    /// The drape as it stands, for Blender: a `.glb` with a material per fabric.
+    fn export_gltf(&mut self) {
+        let Some(frame) = self.drape.as_ref().map(DrapeSim::frame) else {
+            self.status = "Open a drape view first: the export is the draped garment".into();
+            return;
+        };
+        let stem = self.file.as_ref().and_then(|f| f.file_stem()).map(|s| s.to_string_lossy().into_owned());
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("glTF binary", &["glb"])
+            .set_file_name(format!("{}.glb", stem.as_deref().unwrap_or("pattern")))
+            .save_file()
+        else {
+            return;
+        };
+        let base_dir = self.file.as_deref().and_then(std::path::Path::parent);
+        let opts = crate::drape::gltf::ExportOptions {
+            default_fabric: self.fabric.def(),
+            dress_form: self.pattern.form == crate::model::DrapeForm::DressForm,
+            base_dir,
+        };
+        self.status = match crate::drape::gltf::export_glb(&self.pattern, &frame, &opts) {
+            Ok(out) => match std::fs::write(&path, &out.glb) {
+                Ok(()) if out.warnings.is_empty() => format!("Exported {} draped piece(s) to {}", out.pieces, path.display()),
+                Ok(()) => format!("Exported {} draped piece(s) to {}; {}", out.pieces, path.display(), out.warnings.join("; ")),
+                Err(e) => format!("Export failed: {e}"),
+            },
             Err(e) => format!("Export failed: {e}"),
         };
     }
@@ -2745,6 +2777,7 @@ impl App {
             Command::Save => self.save(false),
             Command::SaveAs => self.save(true),
             Command::ExportDxf => self.export_dxf(),
+            Command::ExportGltf => self.export_gltf(),
             Command::Fit => self.fit_active(),
             Command::SplitView => self.split_view(),
             Command::DrapeView => self.toggle_drape_view(),
@@ -2818,6 +2851,10 @@ impl App {
                 ui.add_enabled(false, egui::Button::new("Import DXF (AAMA/ASTM) — coming soon"));
                 if ui.button("Export DXF (AAMA/ASTM)…").clicked() {
                     self.export_dxf();
+                    ui.close();
+                }
+                if ui.add_enabled(self.drape.is_some(), egui::Button::new("Export draped garment for Blender (glTF)…")).clicked() {
+                    self.export_gltf();
                     ui.close();
                 }
             });
@@ -3276,6 +3313,9 @@ fn paint_internal_line(painter: &egui::Painter, pts: &[Pos2], kind: LineKind, co
             for side in [-2.0, 2.0] {
                 painter.line(offset_polyline(pts, side), stroke);
             }
+        }
+        LineKind::Cutout => {
+            painter.line(pts.to_vec(), Stroke::new(1.5, color));
         }
     }
 }

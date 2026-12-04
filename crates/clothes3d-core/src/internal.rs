@@ -262,6 +262,9 @@ impl Pattern {
         for n in &mut self.pieces[piece].notches {
             n.at = f(n.at);
         }
+        for pin in &mut self.pieces[piece].pins {
+            *pin = f(*pin);
+        }
     }
 
     /// Add the mirror images (across `fa`–`fb`) of `piece`'s internal lines

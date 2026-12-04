@@ -448,6 +448,26 @@ impl State {
     }
 }
 
+impl State {
+    fn export_gltf_to(&mut self, path: PathBuf) {
+        let base_dir = self.file.as_deref().and_then(std::path::Path::parent);
+        let opts = clothes3d_drape::gltf::ExportOptions {
+            default_fabric: self.fabric.def(),
+            dress_form: self.pattern.form == clothes3d_core::model::DrapeForm::DressForm,
+            base_dir,
+        };
+        let text = match clothes3d_drape::gltf::export_glb(&self.pattern, &self.frame, &opts) {
+            Ok(out) => match std::fs::write(&path, &out.glb) {
+                Ok(()) if out.warnings.is_empty() => format!("Exported {} draped piece(s) to {}", out.pieces, path.display()),
+                Ok(()) => format!("Exported {} draped piece(s) to {}; {}", out.pieces, path.display(), out.warnings.join("; ")),
+                Err(e) => format!("Export failed: {e}"),
+            },
+            Err(e) => format!("Export failed: {e}"),
+        };
+        self.message(text);
+    }
+}
+
 /// What comes back next launch: the pattern, its file and the drape setup.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Session {
@@ -519,6 +539,13 @@ pub fn save(s: &mut State, tx: &mut Tx, save_as: bool) {
             tx.save_file(options, answer(State::write));
         }
     }
+}
+
+/// The drape as it stands, for Blender: a `.glb` with a material per fabric.
+pub fn export_gltf(s: &State, tx: &mut Tx) {
+    let options = FileDialogOptions { title: "Export for Blender (glTF)".into(), file_name: Some(format!("{}.glb", s.title())), ..Default::default() }
+        .filter("glTF binary", &["glb"]);
+    tx.save_file(options, answer(State::export_gltf_to));
 }
 
 pub fn export_dxf(s: &State, tx: &mut Tx) {

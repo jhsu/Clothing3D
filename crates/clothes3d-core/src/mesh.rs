@@ -73,6 +73,8 @@ pub struct PieceMesh {
     /// The vertex at each of the piece's drill holes, `None` for holes
     /// outside it or on its outline.
     pub drill_holes: Vec<Option<u32>>,
+    /// Outline vertices pinned in place during 3D draping (from [`Piece::pins`]).
+    pub pins: Vec<u32>,
 }
 
 /// One stretch of an internal line through a piece's mesh.
@@ -124,7 +126,12 @@ pub struct GarmentMesh {
 
 /// Mesh every piece of `pattern` and pair up the vertices along its seams.
 pub fn mesh_pattern(pattern: &Pattern, opts: &MeshOptions) -> GarmentMesh {
-    let h = opts.edge_length.max(1e-3);
+    let default_h = opts.edge_length.max(1e-3);
+    let piece_h: Vec<f64> = pattern
+        .pieces
+        .iter()
+        .map(|p| p.particle_distance.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(default_h).max(1e-3))
+        .collect();
     let arcs: Vec<Option<ArcTable>> =
         pattern.pieces.iter().map(|p| p.closed.then(|| ArcTable::new(p)).flatten()).collect();
     let line_arcs: Vec<Vec<Option<ArcTable>>> = pattern
@@ -143,6 +150,7 @@ pub fn mesh_pattern(pattern: &Pattern, opts: &MeshOptions) -> GarmentMesh {
         if arcs[pi].is_none() {
             continue;
         }
+        let table = arcs[pi].as_ref().unwrap();
         for (li, line) in piece.internals.iter().enumerate() {
             let Some(table) = &line_arcs[pi][li] else { continue };
             let last = line.points.len() - 1;
@@ -156,16 +164,22 @@ pub fn mesh_pattern(pattern: &Pattern, opts: &MeshOptions) -> GarmentMesh {
         }
         for (i, p) in piece.points.iter().enumerate() {
             if p.kind == PointKind::Turn || p.has_handles() {
-                let s = arcs[pi].as_ref().unwrap().arc(piece.point_pos(i));
+                let s = table.arc(piece.point_pos(i));
                 required[pi].push(Sample { s, rank: Rank::Corner, slots: Vec::new() });
             }
         }
         for line in piece.internals.iter().filter(|l| !l.closed && l.points.len() >= 2) {
             for i in [0, line.points.len() - 1] {
                 if let Some(pos) = piece.outline_pos_at(line.points[i].pos) {
-                    let s = arcs[pi].as_ref().unwrap().arc(pos);
+                    let s = table.arc(pos);
                     required[pi].push(Sample { s, rank: Rank::LineEnd, slots: Vec::new() });
                 }
+            }
+        }
+        for &pin in &piece.pins {
+            if pin.seg < piece.segment_count() {
+                let s = table.arc(pin);
+                required[pi].push(Sample { s, rank: Rank::LineEnd, slots: Vec::new() });
             }
         }
     }
@@ -195,7 +209,8 @@ pub fn mesh_pattern(pattern: &Pattern, opts: &MeshOptions) -> GarmentMesh {
         if la <= 0.0 || lb <= 0.0 {
             continue;
         }
-        let n = ((la.max(lb) / h).round() as usize).max(1);
+        let seam_h = piece_h[seam.a.piece].min(piece_h[seam.b.piece]);
+        let n = ((la.max(lb) / seam_h).round() as usize).max(1);
         for i in 0..=n {
             let f = i as f64 / n as f64;
             let rank = if i == 0 || i == n { Rank::SeamEnd } else { Rank::Seam };
@@ -230,6 +245,7 @@ pub fn mesh_pattern(pattern: &Pattern, opts: &MeshOptions) -> GarmentMesh {
             let Some(table) = &arcs[pi] else {
                 return Err(if piece.closed { MeshError::Invalid } else { MeshError::Open });
             };
+            let h = piece_h[pi];
             let samples = outline_samples(std::mem::take(&mut required[pi]), table.total, h, true);
             let lines: Vec<LineSamples> = (0..piece.internals.len())
                 .filter_map(|li| {
@@ -481,6 +497,15 @@ fn triangulate_piece(
             .with_max_additional_vertices(budget),
     );
 
+    let cutouts: Vec<&[Vec2]> = lines
+        .iter()
+        .filter(|ls| {
+            let l = &piece.internals[ls.line];
+            l.closed && l.kind == LineKind::Cutout && ls.points.len() >= 3
+        })
+        .map(|ls| ls.points.as_slice())
+        .collect();
+
     let mut vertices = outline.clone();
     let mut index: HashMap<FixedVertexHandle, u32> =
         handles.iter().enumerate().map(|(i, &h)| (h, i as u32)).collect();
@@ -491,7 +516,7 @@ fn triangulate_piece(
             (corners[0].x + corners[1].x + corners[2].x) / 3.0,
             (corners[0].y + corners[1].y + corners[2].y) / 3.0,
         );
-        if !point_in_polygon(&outline, centroid) {
+        if !point_in_polygon(&outline, centroid) || cutouts.iter().any(|hole| point_in_polygon(hole, centroid)) {
             continue;
         }
         let tri = face.vertices().map(|v| {
@@ -515,7 +540,24 @@ fn triangulate_piece(
         .collect();
     let drill_holes = hole_handles.iter().map(|h| h.and_then(|h| index.get(&h).copied())).collect();
     let line_vertices = line_handles.iter().map(|hs| hs.iter().map(|h| h.and_then(|h| index.get(&h).copied())).collect()).collect();
-    Ok((PieceMesh { vertices, triangles, boundary, lines: mesh_lines, drill_holes }, line_vertices))
+    let mut pins = Vec::new();
+    for &pin in &piece.pins {
+        if pin.seg >= piece.segment_count() {
+            continue;
+        }
+        let target = piece.eval_pos(pin);
+        if let Some((vi, _)) = outline
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| (**a - target).length().total_cmp(&(**b - target).length()))
+        {
+            let v = vi as u32;
+            if !pins.contains(&v) {
+                pins.push(v);
+            }
+        }
+    }
+    Ok((PieceMesh { vertices, triangles, boundary, lines: mesh_lines, drill_holes, pins }, line_vertices))
 }
 
 /// Line samples closer to the outline than this fraction of the edge
@@ -1044,5 +1086,55 @@ mod tests {
         let gm = mesh_pattern(&pat, &opts(20.0));
         let m = gm.pieces[0].as_ref().unwrap();
         assert_valid(m, 12.0);
+    }
+
+    #[test]
+    fn cutout_removes_triangles_inside_closed_hole() {
+        let mut p = rect("panel", 0.0, 200.0, 200.0);
+        let hole = InternalLine::rectangle(Vec2::new(60.0, 120.0), 80.0, 30.0, LineKind::Cutout).unwrap();
+        p.internals.push(hole);
+        let pat = Pattern { pieces: vec![p], ..Default::default() };
+        let gm = mesh_pattern(&pat, &opts(15.0));
+        let m = gm.pieces[0].as_ref().unwrap();
+        // Area is 200*200 - 80*30 = 37600, all triangles CCW, Euler characteristic 0 (annulus).
+        assert!(m.triangles.iter().all(|t| tri_area(m.tri(t)) > 0.0));
+        assert!((m.area() - (40_000.0 - 2_400.0)).abs() < 1.0, "area {}", m.area());
+        let mut count: HashMap<(u32, u32), usize> = HashMap::new();
+        for t in &m.triangles {
+            for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                *count.entry((a.min(b), a.max(b))).or_default() += 1;
+            }
+        }
+        assert!(count.values().all(|&c| c <= 2));
+        let (v, e, f) = (m.vertices.len() as i64, count.len() as i64, m.triangles.len() as i64);
+        assert_eq!(v - e + f, 0, "disc with one hole has Euler characteristic 0");
+        // No triangle centroid falls inside the hole.
+        for t in &m.triangles {
+            let [a, b, c] = t.map(|i| m.vertices[i as usize]);
+            let mid = Vec2::new((a.x + b.x + c.x) / 3.0, (a.y + b.y + c.y) / 3.0);
+            assert!(!(mid.x > 60.5 && mid.x < 139.5 && mid.y > 120.5 && mid.y < 149.5), "triangle inside cutout at {mid:?}");
+        }
+    }
+
+    #[test]
+    fn per_piece_particle_distance_and_pins_mesh_cleanly() {
+        let mut body = rect("body", 0.0, 200.0, 200.0);
+        let mut strap = rect("strap", 250.0, 30.0, 200.0);
+        strap.particle_distance = Some(8.0);
+        strap.pins.push(OutlinePos::new(2, 0.5)); // middle of top edge (265, 200)
+        body.pins.push(OutlinePos::new(0, 0.0));
+        let seam = Seam { a: span(0, 1, true), b: span(1, 3, false) };
+        let pat = Pattern { pieces: vec![body, strap], seams: vec![seam], ..Default::default() };
+        let gm = mesh_pattern(&pat, &opts(25.0));
+        let mb = gm.pieces[0].as_ref().unwrap();
+        let ms = gm.pieces[1].as_ref().unwrap();
+        assert_valid(mb, 40_000.0);
+        assert_valid(ms, 6_000.0);
+        // Finer strap has multiple vertices across its 30 mm width and along the seam.
+        assert!(ms.vertices.len() > 80, "expected fine strap mesh, got {}", ms.vertices.len());
+        assert!(gm.stitches.len() >= 25, "seam sampled at finer piece's resolution");
+        assert_eq!(ms.pins.len(), 1);
+        let pin_pos = ms.vertices[ms.pins[0] as usize];
+        assert!((pin_pos - Vec2::new(265.0, 200.0)).length() < 1e-4, "{pin_pos:?}");
     }
 }

@@ -562,6 +562,11 @@ impl Cloth {
         &self.x
     }
 
+    /// Mass of vertex `i` (kg): its share of the cloth around it.
+    pub fn mass(&self, i: usize) -> f64 {
+        self.mass[i]
+    }
+
     pub fn velocities(&self) -> &[DVec3] {
         &self.v
     }
@@ -678,6 +683,14 @@ impl Cloth {
         for (i, inc) in self.incident.iter().enumerate() {
             if inc.stitched.iter().any(|&(j, _)| across(i, j) && (self.x[i] - self.x[j as usize]).length() > CLOSED_GAP) {
                 moving[piece_of[i] as usize] = true;
+            }
+        }
+        // Pieces with pinned vertices hold still during alignment so pins stay put.
+        for (pi, r) in self.pieces.iter().enumerate() {
+            if let Some(r) = r
+                && self.pinned[r.start as usize..r.end as usize].iter().any(|&p| p)
+            {
+                moving[pi] = false;
             }
         }
         if self.align_clearance.is_empty() {

@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 
-use clothes3d_core::model::{LineKind, Pattern, Piece, Point, PointKind, Polycurve, Vec2};
+use clothes3d_core::model::{DrapeForm, LineKind, Pattern, Piece, Point, PointKind, Polycurve, Vec2};
 use clothes3d_core::sewing::EdgeSpan;
 use clothes3d_core::units::Units;
 
@@ -66,6 +66,8 @@ pub fn piece_summary(f: Fmt, pattern: &Pattern, i: usize) -> Value {
         "internal_lines": p.internals.len(),
         "drill_holes": p.drill_holes.len(),
         "notches": p.notches.len(),
+        "pins": p.pins.len(),
+        "quantity": p.quantity,
     })
 }
 
@@ -117,6 +119,7 @@ pub fn piece_detail(f: Fmt, pattern: &Pattern, i: usize) -> Value {
                 LineKind::Stitch => ("stitch", None),
                 LineKind::Fold { angle } => ("fold", Some(angle)),
                 LineKind::LengthenShorten => ("lengthen_shorten", None),
+                LineKind::Cutout => ("cutout", None),
             };
             let mut v = json!({
                 "index": li,
@@ -158,6 +161,24 @@ pub fn piece_detail(f: Fmt, pattern: &Pattern, i: usize) -> Value {
             "flipped": a.flipped,
             "clearance": f.len(a.clearance),
         });
+    }
+    if let Some(pl) = &p.placement {
+        v["placement"] = json!({
+            "position": { "x": f.len(pl.position[0]), "y": f.len(pl.position[1]), "z": f.len(pl.position[2]) },
+            "rotation": pl.rotation,
+            "flipped": pl.flipped,
+        });
+    }
+    if !p.pins.is_empty() {
+        v["pins"] = p
+            .pins
+            .iter()
+            .map(|pin| json!({ "segment": pin.seg, "t": (pin.t * 1e4).round() / 1e4 }))
+            .collect::<Vec<_>>()
+            .into();
+    }
+    if let Some(pd) = p.particle_distance {
+        v["particle_distance"] = f.len(pd).into();
     }
     v
 }
@@ -230,6 +251,7 @@ pub fn seam_warnings(f: Fmt, pattern: &Pattern, pieces: &[usize], tolerance: f64
 pub fn overview(f: Fmt, pattern: &Pattern, tolerance: f64) -> Value {
     let mut v = json!({
         "units": f.name(),
+        "form": match pattern.form { DrapeForm::DressForm => "dress_form", DrapeForm::None => "none" },
         "seam_tolerance": f.len(tolerance),
         "pieces": (0..pattern.pieces.len()).map(|i| piece_summary(f, pattern, i)).collect::<Vec<_>>(),
         "seams": (0..pattern.seams.len()).map(|i| seam(f, pattern, i, tolerance)).collect::<Vec<_>>(),

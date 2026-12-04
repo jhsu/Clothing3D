@@ -536,6 +536,7 @@ impl Pattern {
             }
         }
         self.pieces[piece].notches.retain(|n| !in_fold(n.at.seg));
+        self.pieces[piece].pins.retain(|pin| !in_fold(pin.seg));
         // Original segment j now starts at index (j - b) mod n.
         self.remap_positions(piece, |pos| OutlinePos::new((pos.seg + n - b) % n, pos.t));
         self.pieces[piece].points = points;
@@ -566,6 +567,8 @@ impl Pattern {
     pub(crate) fn validate_seams(&mut self) {
         for p in &mut self.pieces {
             p.validate_notches();
+            let segs = p.segment_count();
+            p.pins.retain(|pin| pin.seg < segs);
         }
         let pieces = &self.pieces;
         self.seams.retain(|s| {

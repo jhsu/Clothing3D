@@ -181,13 +181,14 @@ impl Compositor<State> for Gfx {
         // Every drape pane on screen, rendered at its drawn size.
         let mut shown = Vec::new();
         let s = &f.rt.state;
+        drape.show_form = s.pattern.form == clothes3d_core::model::DrapeForm::DressForm;
         for (vi, cam) in s.layout.drapes() {
             let Some(([_, _, w, h], _)) = f.rt.presented(&crate::drape_key(vi)) else { continue };
             let size = [(w * scale).round() as u32, (h * scale).round() as u32];
             if size[0] == 0 || size[1] == 0 {
                 continue;
             }
-            let look = scene::Look { strain: s.show_strain, selected: s.sel.piece };
+            let look = scene::Look::new(&s.pattern, s.show_strain, s.sel.piece);
             let scene = scene::build(&s.frame, cam, &look);
             drape.encode(f.device, f.queue, f.encoder, vi, size, cam, &scene);
             shown.push(vi);

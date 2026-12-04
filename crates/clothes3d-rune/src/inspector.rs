@@ -4,7 +4,7 @@
 //! drafting and drape settings sit on the Settings side.
 
 use clothes3d_core::curves::CurveEdit;
-use clothes3d_core::model::{LineKind, Piece, PointKind, Polycurve, Vec2};
+use clothes3d_core::model::{DrapeForm, LineKind, Piece, Placement3d, PointKind, Polycurve, Vec2};
 use clothes3d_drape::FabricPreset;
 use rune::{El, ScrollSpec, col, el, row, spacer, text};
 use rune::tok::type_;
@@ -55,7 +55,7 @@ pub fn subject(sel: &Selection) -> Subject {
     }
 }
 
-pub fn view(s: &State) -> El {
+pub fn view(s: &State, overlays: &mut Vec<El>) -> El {
     let now = subject(&s.sel);
     let settings = s.settings_for == Some(now);
     // Keyed by what it shows, so a new selection's card rises in.
@@ -66,7 +66,7 @@ pub fn view(s: &State) -> El {
     } else {
         body = body.child(match now {
             Subject::Pattern => pattern_card(s),
-            Subject::Piece(pi) => piece_card(s, pi),
+            Subject::Piece(pi) => piece_card(s, pi, overlays),
             Subject::Segment(pi, seg) => segment_card(s, pi, seg),
             Subject::Line(pi, li) => line_card(s, pi, li),
             Subject::Hole(pi, h) => hole_card(s, pi, h),
@@ -162,7 +162,7 @@ fn pattern_card(s: &State) -> El {
 
 /// The selected piece: name, measurements, symmetry, seam allowance,
 /// transforms and its segment table.
-fn piece_card(s: &State, pi: usize) -> El {
+fn piece_card(s: &State, pi: usize, overlays: &mut Vec<El>) -> El {
     let u = s.settings.lengths();
     let piece = &s.pattern.pieces[pi];
     let mut body = vec![
@@ -185,6 +185,26 @@ fn piece_card(s: &State, pi: usize) -> El {
     if !piece.notches.is_empty() {
         body.push(prop("Notches", value(piece.notches.len().to_string())));
     }
+    if piece.closed {
+        body.extend(fabric(s, pi, overlays));
+        body.push(prop("Quantity", number(s, "piece-qty", f64::from(piece.quantity.max(1)), "", move |s, v| {
+            let q = v.round().clamp(1.0, 999.0) as u32;
+            s.edit(|p| p.pieces[pi].quantity = q);
+        })));
+        let pd = piece.particle_distance.unwrap_or(s.sim_settings.particle_distance);
+        let pd_ctl = if piece.particle_distance.is_some() {
+            hstack([
+                link("reset-pd", "Auto", move |s| s.edit(|p| p.pieces[pi].particle_distance = None)),
+                length(s, "piece-pd", pd, move |s, v| s.edit(|p| p.pieces[pi].particle_distance = Some(v.clamp(2.0, 200.0)))),
+            ])
+        } else {
+            length(s, "piece-pd", pd, move |s, v| s.edit(|p| p.pieces[pi].particle_distance = Some(v.clamp(2.0, 200.0))))
+        };
+        body.push(prop("Mesh edge", pd_ctl));
+        if s.pattern.form == DrapeForm::None || piece.placement.is_some() {
+            body.extend(placement_section(s, pi));
+        }
+    }
     body.extend(symmetry(s, pi));
     if piece.closed {
         body.extend(allowance(s, pi));
@@ -192,6 +212,107 @@ fn piece_card(s: &State, pi: usize) -> El {
     body.extend(transform(s));
     body.extend(segments(s, pi));
     ui::card(vec![pattern_crumb(), ui::here(&piece.name)], body)
+}
+
+/// What the piece is cut from: the drape's default fabric, a preset, or a
+/// fabric of the pattern's own.
+fn fabric(s: &State, pi: usize, overlays: &mut Vec<El>) -> Vec<El> {
+    /// A choice in the list, and what choosing it does.
+    enum Choice {
+        Default,
+        Preset(&'static str),
+        Own(u64),
+    }
+    let presets = clothes3d_core::fabric::presets();
+    let default = format!("Default · {}", s.fabric.name());
+    let mut choices: Vec<(String, Option<String>, Choice)> = vec![(default, None, Choice::Default)];
+    for p in &presets {
+        choices.push((p.name.to_string(), Some(p.description.to_string()), Choice::Preset(p.slug)));
+    }
+    // Fabrics not from a preset, as an agent or a hand-edited file made them.
+    for f in s.pattern.fabrics.iter().filter(|f| f.preset.as_deref().and_then(clothes3d_core::fabric::preset).is_none()) {
+        choices.push((format!("{} (own)", f.name), None, Choice::Own(f.id)));
+    }
+    let current = match s.pattern.fabric_of(pi) {
+        None => 0,
+        Some(f) => choices.iter().position(|(_, _, c)| match c {
+            Choice::Preset(slug) => f.preset.as_deref() == Some(*slug),
+            Choice::Own(id) => *id == f.id,
+            Choice::Default => false,
+        }).unwrap_or(0),
+    };
+    let labels: Vec<String> = choices.iter().map(|(l, _, _)| l.clone()).collect();
+    let details: Vec<Option<String>> = choices.iter().map(|(_, d, _)| d.clone()).collect();
+    let picks: std::rc::Rc<Vec<(String, Choice)>> = std::rc::Rc::new(choices.into_iter().map(|(l, _, c)| (l, c)).collect());
+    let select = rune_kit::Select::new("piece-fabric", &labels)
+        .details(&details)
+        .label("Fabric")
+        .width(180.0)
+        .current(Some(&labels[current]))
+        .open(s.fabric_select)
+        .on_toggle(|s: &mut State| s.fabric_select = !s.fabric_select)
+        .on_close(|s: &mut State| s.fabric_select = false)
+        .on_choose(move |s: &mut State, label: &str, _| {
+            s.fabric_select = false;
+            let Some((_, choice)) = picks.iter().find(|(l, _)| l == label) else { return };
+            match *choice {
+                Choice::Default => s.edit(|p| {
+                    p.set_piece_fabric(pi, None);
+                }),
+                Choice::Preset(slug) => s.edit(|p| {
+                    p.set_piece_fabric(pi, Some(slug));
+                }),
+                Choice::Own(id) => s.edit(|p| {
+                    p.pieces[pi].fabric = Some(id);
+                    p.drop_unused_fabrics();
+                }),
+            }
+        })
+        .build(theme::kit(), overlays);
+    let mut out = vec![prop("Fabric", select)];
+    if let Some(f) = s.pattern.fabric_of(pi) {
+        let gsm = f.physics.density * 1000.0;
+        out.push(note(format!("{} · {gsm:.0} gsm · {}", f.look.weave.name(), f.look.color.to_hex_string())));
+    }
+    out
+}
+
+/// Free 3D placement controls for bags and off-body pieces.
+fn placement_section(s: &State, pi: usize) -> Vec<El> {
+    let piece = &s.pattern.pieces[pi];
+    let mut out = vec![section("3D PLACEMENT", None)];
+    let Some(pl) = piece.placement else {
+        out.push(prop("Pose", button("place-front", "Place in 3D", move |s| {
+            s.edit(|p| p.pieces[pi].placement = Some(Placement3d::new([0.0, 200.0, 0.0], [0.0, 0.0, 0.0])));
+        })));
+        return out;
+    };
+    out.push(prop("Preset", hstack([
+        button("pose-front", "Front", move |s| s.edit(|p| {
+            if let Some(pl) = &mut p.pieces[pi].placement { pl.rotation = [0.0, 0.0, 0.0]; }
+        })),
+        button("pose-back", "Back", move |s| s.edit(|p| {
+            if let Some(pl) = &mut p.pieces[pi].placement { pl.rotation = [0.0, 180.0, 0.0]; }
+        })),
+        button("pose-base", "Base", move |s| s.edit(|p| {
+            if let Some(pl) = &mut p.pieces[pi].placement { pl.rotation = [90.0, 0.0, 0.0]; }
+        })),
+        link("pose-clear", "Auto", move |s| s.edit(|p| p.pieces[pi].placement = None)),
+    ])));
+    for (axis, label, id) in [(0, "Pos X", "pos-x"), (1, "Pos Y", "pos-y"), (2, "Pos Z", "pos-z")] {
+        out.push(prop(label, length(s, id, pl.position[axis], move |s, v| {
+            s.edit(|p| if let Some(pl) = &mut p.pieces[pi].placement { pl.position[axis] = v; });
+        })));
+    }
+    for (axis, label, id) in [(0, "Rot X", "rot-x"), (1, "Rot Y", "rot-y"), (2, "Rot Z", "rot-z")] {
+        out.push(prop(label, number(s, id, pl.rotation[axis], "°", move |s, v| {
+            s.edit(|p| if let Some(pl) = &mut p.pieces[pi].placement { pl.rotation[axis] = v; });
+        })));
+    }
+    out.push(switch("pose-flip", "Back side out", pl.flipped, move |s| {
+        s.edit(|p| if let Some(pl) = &mut p.pieces[pi].placement { pl.flipped = !pl.flipped; });
+    }));
+    out
 }
 
 fn symmetry(s: &State, pi: usize) -> Option<El> {
@@ -382,11 +503,12 @@ pub fn bend_outward(piece: &mut Piece, seg: usize) {
     piece.bend_segment(seg, 0.5, handles, outward);
 }
 
-const KINDS: [(LineKind, &str); 4] = [
+const KINDS: [(LineKind, &str); 5] = [
     (LineKind::Mark, "Mark"),
     (LineKind::Stitch, "Stitch"),
     (LineKind::DEFAULT_FOLD, "Fold"),
     (LineKind::LengthenShorten, "L/S"),
+    (LineKind::Cutout, "Cut"),
 ];
 
 /// One internal line: what it marks, a fold's angle, its length, and the
@@ -592,6 +714,33 @@ fn point_card(s: &State, r: PointRef) -> El {
         prop("Handles", handles),
     ];
     if r.line.is_none() {
+        if piece.closed && p.kind == PointKind::Turn {
+            let radius = s.settings.reshape_amount.max(5.0);
+            body.push(prop("Corner", hstack([
+                button("fillet-corner", "Fillet", move |s| {
+                    let mut next = s.pattern.clone();
+                    match next.fillet_corner(r.piece, r.point, radius) {
+                        Ok(()) => {
+                            s.checkpoint();
+                            s.pattern = next;
+                            s.edited();
+                        }
+                        Err(e) => s.message(e),
+                    }
+                }),
+                button("box-corner", "Box cut", move |s| {
+                    let mut next = s.pattern.clone();
+                    match next.box_corner(r.piece, r.point, radius, radius, true) {
+                        Ok(()) => {
+                            s.checkpoint();
+                            s.pattern = next;
+                            s.edited();
+                        }
+                        Err(e) => s.message(e),
+                    }
+                }),
+            ])));
+        }
         body.extend(point_edges(s, r.piece, r.point));
     }
     ui::card(vec![pattern_crumb(), piece_crumb(s, r.piece), ui::here(&format!("p{}", r.point))], body)
@@ -870,6 +1019,10 @@ fn drape(s: &State) -> El {
     let paused = s.sim.as_ref().is_some_and(|sim| sim.paused());
     col().w_full().gap(2.0)
         .child(section("DRAPE", None))
+        .child(switch("dress-form", "Dress form", s.pattern.form == DrapeForm::DressForm, |s| {
+            let next = if s.pattern.form == DrapeForm::DressForm { DrapeForm::None } else { DrapeForm::DressForm };
+            s.edit(|p| p.form = next);
+        }))
         .child(prop("Fabric", segmented("fabric", &labels, chosen, |s, i| s.set_fabric(FabricPreset::ALL[i]))))
         .child(note(s.fabric.description()))
         .child(switch("gravity", "Gravity", s.sim_settings.gravity, |s| {

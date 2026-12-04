@@ -325,6 +325,66 @@ impl Tools {
         self.edit("add piece", vec![Edit::AddPiece(p)]).await
     }
 
+    /// Add a closed rectangular (or rounded-rectangle) piece from `origin` (bottom-left),
+    /// `width`, `height`, and optional `corner_radius`, `seam_allowance`, `fabric`, `quantity`.
+    #[tool]
+    async fn add_rectangle(&self, Parameters(p): Parameters<edit::AddRectangle>) -> Result<CallToolResult, ErrorData> {
+        self.edit("add rectangle", vec![Edit::AddRectangle(p)]).await
+    }
+
+    /// Add a closed circle or ellipse piece centered at `center` with semi-axis `rx` (and optional `ry`).
+    #[tool]
+    async fn add_ellipse(&self, Parameters(p): Parameters<edit::AddEllipse>) -> Result<CallToolResult, ErrorData> {
+        self.edit("add ellipse", vec![Edit::AddEllipse(p)]).await
+    }
+
+    /// Round a straight corner `point` of a closed piece into a circular arc of `radius`.
+    #[tool]
+    async fn fillet_corner(&self, Parameters(p): Parameters<edit::FilletCorner>) -> Result<CallToolResult, ErrorData> {
+        self.edit("fillet corner", vec![Edit::FilletCorner(p)]).await
+    }
+
+    /// Cut a rectangular boxed-corner notch out of `point` (`width` along incoming edge,
+    /// `height` along outgoing edge, default square) and optionally sew the two cut edges together.
+    #[tool]
+    async fn box_corner(&self, Parameters(p): Parameters<edit::BoxCorner>) -> Result<CallToolResult, ErrorData> {
+        self.edit("box corner", vec![Edit::BoxCorner(p)]).await
+    }
+
+    /// Add a closed internal line offset inward from a piece's outline (e.g. topstitch or interfacing trim).
+    #[tool]
+    async fn add_offset_line(&self, Parameters(p): Parameters<edit::AddOffsetLine>) -> Result<CallToolResult, ErrorData> {
+        self.edit("add offset line", vec![Edit::AddOffsetLine(p)]).await
+    }
+
+    /// Place a closed piece rigidly in 3D space (position `{x,y,z}` with Y up and floor at y=0,
+    /// Euler rotation `[rx, ry, rz]` degrees applied Z, X, Y). Takes precedence over body arrangement.
+    #[tool]
+    async fn place_piece(&self, Parameters(p): Parameters<edit::PlacePiece>) -> Result<CallToolResult, ErrorData> {
+        self.edit("place piece", vec![Edit::PlacePiece(p)]).await
+    }
+
+    /// Pin outline positions on a piece so those vertices stay fixed in 3D during draping
+    /// (e.g. hanging a bag by its strap tops or tacking a base to the floor).
+    #[tool]
+    async fn set_piece_pins(&self, Parameters(p): Parameters<edit::SetPiecePins>) -> Result<CallToolResult, ErrorData> {
+        self.edit("set piece pins", vec![Edit::SetPiecePins(p)]).await
+    }
+
+    /// Set piece-level production/simulation properties: per-piece `particle_distance`
+    /// (e.g. finer mesh for narrow straps) and cut `quantity`.
+    #[tool]
+    async fn set_piece_props(&self, Parameters(p): Parameters<edit::SetPieceProps>) -> Result<CallToolResult, ErrorData> {
+        self.edit("set piece properties", vec![Edit::SetPieceProps(p)]).await
+    }
+
+    /// Set whether the pattern drapes on the dress form (`"dress_form"`) or in open space
+    /// over the floor only (`"none"`, for bags and accessories).
+    #[tool]
+    async fn set_drape_form(&self, Parameters(p): Parameters<edit::SetDrapeForm>) -> Result<CallToolResult, ErrorData> {
+        self.edit("set drape form", vec![Edit::SetDrapeForm(p)]).await
+    }
+
     /// Replace a piece's whole outline. Seams on the piece are removed.
     #[tool]
     async fn set_piece_points(
@@ -349,6 +409,13 @@ impl Tools {
     #[tool(description = "Rename a piece.")]
     async fn rename_piece(&self, Parameters(p): Parameters<edit::RenamePiece>) -> Result<CallToolResult, ErrorData> {
         self.edit("rename piece", vec![Edit::RenamePiece(p)]).await
+    }
+
+    /// Choose the fabric a piece is cut from, by preset: it drapes as that
+    /// cloth (weight, stretch, stiffness) and exports with its material.
+    #[tool]
+    async fn set_piece_fabric(&self, Parameters(p): Parameters<edit::SetPieceFabric>) -> Result<CallToolResult, ErrorData> {
+        self.edit("set piece fabric", vec![Edit::SetPieceFabric(p)]).await
     }
 
     /// Set where a closed piece starts out on the dress form for draping:

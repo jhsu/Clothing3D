@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use clothes3d_drape::glam::{Vec2, Vec3};
-pub use clothes3d_drape::{DrapeFrame, DrapeSim, FabricPreset, OrbitCamera, SeamGap, SimSettings, body, render};
+pub use clothes3d_drape::{DrapeFrame, DrapeSim, FabricPreset, OrbitCamera, SeamGap, SimSettings, body, gltf, render};
 use eframe::egui::{Color32, Pos2, Rect, Rgba, TextureId};
 use eframe::egui_wgpu::{RenderState, wgpu};
 
@@ -17,6 +17,10 @@ pub struct DrapeRenderer {
 impl DrapeRenderer {
     pub fn new(rs: &RenderState) -> Self {
         Self { inner: clothes3d_drape::DrapeRenderer::new(&rs.device, &rs.queue), textures: HashMap::new() }
+    }
+
+    pub fn set_show_form(&mut self, show: bool) {
+        self.inner.show_form = show;
     }
 
     /// Render viewport `key` at `size` pixels and return its texture.

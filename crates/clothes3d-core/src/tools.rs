@@ -307,8 +307,8 @@ impl Pattern {
         let (na, nb) = (pts_a.len(), pts_b.len());
 
         let new = self.pieces.len();
-        let mut b = Piece { id: 0, name: format!("{} 2", p.name), points: pts_b, internals: Vec::new(), drill_holes: Vec::new(), notches: Vec::new(), ..p.clone() };
-        let mut a = Piece { points: pts_a, internals: Vec::new(), drill_holes: Vec::new(), notches: Vec::new(), ..p.clone() };
+        let mut b = Piece { id: 0, name: format!("{} 2", p.name), points: pts_b, internals: Vec::new(), drill_holes: Vec::new(), notches: Vec::new(), pins: Vec::new(), ..p.clone() };
+        let mut a = Piece { points: pts_a, internals: Vec::new(), drill_holes: Vec::new(), notches: Vec::new(), pins: Vec::new(), ..p.clone() };
 
         // Where an outline span on the old piece goes: side and range.
         let to_side = |start: f64, len: f64| -> (bool, OutlinePos, OutlinePos) {
@@ -344,6 +344,10 @@ impl Pattern {
         for n in &p.notches {
             let (on_a, at, _) = to_side(n.at.seg as f64 + n.at.t, 0.0);
             (if on_a { &mut a } else { &mut b }).notches.push(Notch { at });
+        }
+        for &pin in &p.pins {
+            let (on_a, at, _) = to_side(pin.seg as f64 + pin.t, 0.0);
+            (if on_a { &mut a } else { &mut b }).pins.push(at);
         }
 
         for seam in &mut self.seams {

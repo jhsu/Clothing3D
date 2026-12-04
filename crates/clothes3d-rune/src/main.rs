@@ -84,6 +84,8 @@ pub struct State {
     recent: Vec<Tool>,
     /// The family whose tool menu is open, by [`Family::id`].
     family_menu: Option<&'static str>,
+    /// The inspector's fabric list is open.
+    fabric_select: bool,
     /// The piece outline or internal line the Draw or Line tool is adding to.
     drawing: Option<Drawing>,
     /// Where a dart being placed opens, until its tip is clicked.
@@ -193,6 +195,7 @@ impl State {
             tool: Tool::Select,
             recent: Vec::new(),
             family_menu: None,
+            fabric_select: false,
             drawing: None,
             dart: None,
             sew: SewState::default(),
@@ -365,7 +368,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(toolbar(s, &mut overlays))
         .child(row().w_full().grow(1.0).min_h(0.0).gap(1.0).fill(theme::line())
             .child(panes::view(s, cx))
-            .child(inspector::view(s)))
+            .child(inspector::view(s, &mut overlays)))
         .child(status(s));
     overlays.extend(menu::view(s));
     overlays.extend(commands::palette(s));

@@ -161,7 +161,16 @@ pub fn piece_layer(s: &State, pi: usize, plan: Plan) -> Shape {
     for (li, line) in piece.internals.iter().enumerate() {
         let pts: Vec<[f32; 2]> = line.flatten().into_iter().map(at).collect();
         let chosen = s.sel.line == Some((pi, li));
-        let (color, width) = if chosen { (theme::accent(), 2.0) } else { (theme::muted(), 1.2) };
+        if line.closed && line.kind == clothes3d_core::model::LineKind::Cutout && pts.len() >= 3 {
+            shape = shape.fill(pts.clone(), theme::table());
+        }
+        let (color, width) = if chosen {
+            (theme::accent(), 2.0)
+        } else if line.kind == clothes3d_core::model::LineKind::Cutout {
+            (theme::ink(), 1.5)
+        } else {
+            (theme::muted(), 1.2)
+        };
         shape = shape.stroke_with(pts, line.closed, width, LineCap::Round, color);
     }
     for (h, &hole) in piece.drill_holes.iter().enumerate() {

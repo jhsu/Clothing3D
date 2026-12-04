@@ -235,7 +235,7 @@ fn stress_frame_times() {
         std::hint::black_box(std::hash::Hasher::finish(&h));
     });
     // The panels around the canvas, which every view builds again.
-    for (name, f) in [("building the inspector", inspector::view as fn(&State) -> El), ("building the toolbar", |s: &State| toolbar(s, &mut Vec::new())), ("building the status bar", status)] {
+    for (name, f) in [("building the inspector", (|s: &State| inspector::view(s, &mut Vec::new())) as fn(&State) -> El), ("building the toolbar", |s: &State| toolbar(s, &mut Vec::new())), ("building the status bar", status)] {
         let t = Instant::now();
         for _ in 0..50 {
             std::hint::black_box(f(&rt.state));
@@ -1117,4 +1117,23 @@ fn a_check_badge_marks_an_uneven_seam_and_selects_it() {
     click(&mut rt, badge);
     assert_eq!(rt.state.sel.seams, [seam]);
     assert!(rt.state.status.as_deref().is_some_and(|m| m.contains("differ")), "{:?}", rt.state.status);
+}
+
+#[test]
+fn the_inspector_cuts_a_piece_from_a_fabric_preset_and_undo_takes_it_back() {
+    let mut rt = runtime();
+    assert!(rt.state.pattern.pieces[0].closed, "the sample's first piece is closed");
+    rt.update(|s, _| s.sel = Selection::piece(0));
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0);
+    let trigger = rt.find("piece-fabric-trigger").expect("fabric picker");
+    click(&mut rt, trigger);
+    assert!(rt.state.fabric_select, "the list opened");
+    // Default, then the presets in order: poplin, jersey, rib, linen, denim.
+    let denim = rt.find("rows/option5").expect("the denim option");
+    click(&mut rt, denim);
+    assert!(!rt.state.fabric_select, "choosing closes the list");
+    assert_eq!(rt.state.pattern.fabric_of(0).map(|f| f.name.as_str()), Some("Denim"));
+    undo(&mut rt);
+    assert!(rt.state.pattern.fabric_of(0).is_none() && rt.state.pattern.fabrics.is_empty());
 }

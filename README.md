@@ -183,6 +183,40 @@ DXF import is not implemented.
 Seams store each edge as positions along a piece outline (segment + parameter),
 so they follow the outline as points and pieces move.
 
+## Fabrics and Blender export
+
+Each closed piece can be cut from a fabric: select it and pick one under
+**Fabric** in the inspector (Rune app), or have an agent call
+`set_piece_fabric`. Pieces without one drape as the default fabric chosen in
+the drape settings. The built-in presets are cotton poplin, cotton jersey, rib
+knit, linen, denim, cotton canvas, wool suiting, wool melton, silk charmeuse,
+chiffon, velvet and lambskin. Each one sets how the cloth drapes (weight,
+stretch, shear, bending, friction, thickness) and how it looks (color,
+roughness, sheen, opacity, weave and thread count). The pattern file keeps
+the fabrics it uses under `fabrics`, so they can be tweaked there, including
+an optional `print` image repeated at a real size in mm.
+
+**Export draped garment for Blender (glTF)…** (command palette, or File in
+the egui app) writes the drape as it stands to a `.glb`. Blender's
+File → Import → glTF 2.0 brings in:
+
+- one object per piece under a `Garment` empty, plus the `Dress form`;
+- a material per fabric: Principled BSDF with base color, roughness,
+  sheen and alpha, and a print as an image texture scaled to its real size;
+- two UV maps: `UVMap` is the cloth coordinates, in metres across the
+  weft and along the warp from the grain line, so any texture repeats at
+  its real size and follows the grain. `UVMap.001` is the table layout
+  fitted into 0–1, for baking;
+- `_SEAM` (1 on sewn edges) and `_STRAIN` (stretch, 0.05 = 5%) attributes,
+  usable with an Attribute node;
+- the fabric's full definition as custom properties on each material
+  (`clothes3d`), and piece id, fabric and grain angle on each object.
+
+To export without the app:
+
+    cargo run --release -p clothes3d-drape --example export_glb -- \
+        pattern.json out.glb [fabric-preset] [seconds]
+
 ## Web / WebAssembly
 
 The pattern model and sewing logic live in `crates/clothes3d-core`, which has

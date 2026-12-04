@@ -145,9 +145,12 @@ pub struct DrapeRenderer {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     form: GpuMesh,
+    floor: GpuMesh,
     targets: HashMap<usize, Target>,
     /// Background behind the form; [`STAGE`] unless a host theme changes it.
     pub stage: [u8; 3],
+    /// Draw the stand-in dress form (false for bags / free-space draping).
+    pub show_form: bool,
 }
 
 impl DrapeRenderer {
@@ -209,7 +212,15 @@ impl DrapeRenderer {
             multiview_mask: None,
             cache: None,
         });
-        Self { pipeline, layout, form: upload_mesh(device, queue, &form_vertices()), targets: HashMap::new(), stage: STAGE }
+        Self {
+            pipeline,
+            layout,
+            form: upload_mesh(device, queue, &form_vertices()),
+            floor: upload_mesh(device, queue, &floor_vertices()),
+            targets: HashMap::new(),
+            stage: STAGE,
+            show_form: true,
+        }
     }
 
     /// Record viewport `key` at `size` pixels into `encoder`. Returns true
@@ -283,9 +294,14 @@ impl DrapeRenderer {
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &target.bind_group, &[]);
-        pass.set_vertex_buffer(0, self.form.vertices.slice(..));
-        pass.set_index_buffer(self.form.indices.slice(..), wgpu::IndexFormat::Uint32);
-        pass.draw_indexed(0..self.form.count, 0, 0..1);
+        pass.set_vertex_buffer(0, self.floor.vertices.slice(..));
+        pass.set_index_buffer(self.floor.indices.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..self.floor.count, 0, 0..1);
+        if self.show_form {
+            pass.set_vertex_buffer(0, self.form.vertices.slice(..));
+            pass.set_index_buffer(self.form.indices.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..self.form.count, 0, 0..1);
+        }
         if count > 0 {
             pass.set_vertex_buffer(0, target.scene_vertices.slice(..));
             pass.set_index_buffer(target.scene_indices.slice(..), wgpu::IndexFormat::Uint32);
@@ -388,20 +404,25 @@ fn upload_mesh(device: &wgpu::Device, queue: &wgpu::Queue, (vertices, indices): 
     GpuMesh { vertices: v, indices: i, count: indices.len() as u32 }
 }
 
-/// The dress form and a floor disc under it.
+/// The dress form mesh.
 fn form_vertices() -> (Vec<Vertex>, Vec<u32>) {
     let mesh = body::mesh();
-    let (form, floor) = (linear(FORM), linear(FLOOR));
-    let mut vertices: Vec<Vertex> =
+    let form = linear(FORM);
+    let vertices: Vec<Vertex> =
         mesh.positions.iter().zip(&mesh.normals).map(|(&p, &n)| Vertex::new(p, n, form)).collect();
-    let mut indices = mesh.indices;
-    let center = vertices.len() as u32;
-    vertices.push(Vertex::new(Vec3::ZERO, Vec3::Y, floor));
+    (vertices, mesh.indices)
+}
+
+/// The floor disc at y = 0.
+fn floor_vertices() -> (Vec<Vertex>, Vec<u32>) {
+    let floor = linear(FLOOR);
+    let mut vertices = vec![Vertex::new(Vec3::ZERO, Vec3::Y, floor)];
+    let mut indices = Vec::new();
     const AROUND: u32 = 64;
     for i in 0..AROUND {
         let a = std::f32::consts::TAU * i as f32 / AROUND as f32;
         vertices.push(Vertex::new(Vec3::new(a.cos() * 0.6, 0.0, a.sin() * 0.6), Vec3::Y, floor));
-        indices.extend([center, center + 1 + i, center + 1 + (i + 1) % AROUND]);
+        indices.extend([0, 1 + i, 1 + (i + 1) % AROUND]);
     }
     (vertices, indices)
 }

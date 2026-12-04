@@ -6,7 +6,7 @@ use rmcp::schemars::{self, JsonSchema};
 use serde::Deserialize;
 
 use clothes3d_core::curves::{CurveEdit, HandleSide};
-use clothes3d_core::model::{InternalLine, Isometry, LineKind, Pattern, Piece, Point, PointKind, Polycurve, Vec2};
+use clothes3d_core::model::{DrapeForm, InternalLine, Isometry, LineKind, Pattern, Piece, Placement3d, Point, PointKind, Polycurve, Vec2};
 use clothes3d_core::sewing::{EdgeSpan, OutlinePos, Seam, sew_proportionally};
 use clothes3d_core::units::Units;
 
@@ -262,6 +262,16 @@ pub struct RenamePiece {
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct SetPieceFabric {
+    pub piece: PieceRef,
+    /// Fabric preset the piece is cut from (cotton-poplin, cotton-jersey,
+    /// rib-knit, linen, denim, canvas, wool-suiting, wool-melton,
+    /// silk-charmeuse, chiffon, velvet, lambskin); null for the drape's
+    /// default fabric. Pieces cut from the same preset share one fabric.
+    pub preset: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
 pub struct ArrangePiece {
     pub piece: PieceRef,
     /// Arrangement point to start the piece on for draping; null places it
@@ -443,6 +453,8 @@ pub enum LineKindSpec {
     Fold,
     /// Where to cut and spread or overlap to change the length.
     LengthenShorten,
+    /// A closed interior cutout / hole removed from the cloth.
+    Cutout,
 }
 
 /// The line kind for `spec`, with a fold's angle from `angle` or `keep`
@@ -457,6 +469,7 @@ fn line_kind(spec: LineKindSpec, angle: Option<f64>, keep: LineKind) -> Result<L
         LineKindSpec::Mark => LineKind::Mark,
         LineKindSpec::Stitch => LineKind::Stitch,
         LineKindSpec::LengthenShorten => LineKind::LengthenShorten,
+        LineKindSpec::Cutout => LineKind::Cutout,
         LineKindSpec::Fold => match (angle, keep) {
             (Some(angle), _) => LineKind::Fold { angle },
             (None, k @ LineKind::Fold { .. }) => k,
@@ -582,16 +595,151 @@ pub struct SetGrain {
     pub angle: f64,
 }
 
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct AddRectangle {
+    pub name: String,
+    /// Bottom-left corner of the rectangle in 2D pattern space.
+    pub origin: Xy,
+    pub width: Length,
+    pub height: Length,
+    /// Optional circular corner radius (0 for sharp corners).
+    #[serde(default)]
+    pub corner_radius: Option<Length>,
+    #[serde(default)]
+    pub seam_allowance: Option<Length>,
+    /// Optional fabric preset slug (e.g. `canvas`, `veg-tan-leather`, `cordura`, `webbing`).
+    #[serde(default)]
+    pub fabric: Option<String>,
+    /// Optional cut quantity (default 1).
+    #[serde(default)]
+    pub quantity: Option<u32>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct AddEllipse {
+    pub name: String,
+    pub center: Xy,
+    /// Horizontal semi-axis (radius in X).
+    pub rx: Length,
+    /// Vertical semi-axis (radius in Y); defaults to `rx` for a circle.
+    #[serde(default)]
+    pub ry: Option<Length>,
+    #[serde(default)]
+    pub seam_allowance: Option<Length>,
+    #[serde(default)]
+    pub fabric: Option<String>,
+    #[serde(default)]
+    pub quantity: Option<u32>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct FilletCorner {
+    pub piece: PieceRef,
+    /// Outline corner point index to round.
+    pub point: usize,
+    pub radius: Length,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct BoxCorner {
+    pub piece: PieceRef,
+    /// Outline corner point index to notch into a boxed corner.
+    pub point: usize,
+    /// Cutout distance along the incoming edge.
+    pub width: Length,
+    /// Cutout distance along the outgoing edge; defaults to `width`.
+    #[serde(default)]
+    pub height: Option<Length>,
+    /// Sew the two newly cut box-corner edges together (default true).
+    #[serde(default = "default_true")]
+    pub sew: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct AddOffsetLine {
+    pub piece: PieceRef,
+    /// Inward offset distance from the outline.
+    pub offset: Length,
+    /// Line kind (default `stitch`).
+    #[serde(default)]
+    pub kind: Option<LineKindSpec>,
+}
+
+/// A 3D position `{x, y, z}` (Y up, floor at y = 0).
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct Xyz {
+    pub x: Length,
+    pub y: Length,
+    pub z: Length,
+}
+
+impl Xyz {
+    fn mm(&self, units: Units) -> Result<[f64; 3], String> {
+        Ok([self.x.mm(units)?, self.y.mm(units)?, self.z.mm(units)?])
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct PlacePiece {
+    pub piece: PieceRef,
+    /// World position of the piece's center (Y up, floor at y = 0); null clears free placement.
+    pub position: Option<Xyz>,
+    /// Euler rotation `[rx, ry, rz]` in degrees (applied Z, X, Y). Default `[0, 0, 0]`.
+    #[serde(default)]
+    pub rotation: Option<[f64; 3]>,
+    /// Mirror back side out before rotation (default false).
+    #[serde(default)]
+    pub flipped: Option<bool>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct SetPiecePins {
+    pub piece: PieceRef,
+    /// Outline positions to pin in place during 3D draping (empty clears pins).
+    pub pins: Vec<OutlineSpec>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct SetPieceProps {
+    pub piece: PieceRef,
+    /// Optional per-piece simulation mesh edge length (null resets to global).
+    #[serde(default)]
+    pub particle_distance: Option<Option<Length>>,
+    /// Cut quantity (>= 1).
+    #[serde(default)]
+    pub quantity: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FormSpec {
+    DressForm,
+    None,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct SetDrapeForm {
+    /// `"dress_form"` for garments on the mannequin, `"none"` for floor-only open space (bags).
+    pub form: FormSpec,
+}
+
 /// One pattern edit, tagged by `op`.
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Edit {
     AddPiece(AddPiece),
+    AddRectangle(AddRectangle),
+    AddEllipse(AddEllipse),
     SetPiecePoints(SetPiecePoints),
     RemovePiece(PieceOnly),
     DuplicatePiece(PieceOnly),
     RenamePiece(RenamePiece),
+    SetPieceFabric(SetPieceFabric),
     ArrangePiece(ArrangePiece),
+    PlacePiece(PlacePiece),
+    SetPiecePins(SetPiecePins),
+    SetPieceProps(SetPieceProps),
+    SetDrapeForm(SetDrapeForm),
     TransformPiece(TransformPiece),
     UnfoldPiece(UnfoldPiece),
     MovePoint(MovePoint),
@@ -604,6 +752,9 @@ pub enum Edit {
     SetSegmentHandles(SetSegmentHandles),
     BendSegment(BendSegment),
     StraightenSegment(SegmentOnly),
+    FilletCorner(FilletCorner),
+    BoxCorner(BoxCorner),
+    AddOffsetLine(AddOffsetLine),
     SetSeamAllowance(SetSeamAllowance),
     AddSeam(AddSeam),
     SewMany(SewMany),
@@ -825,6 +976,14 @@ impl Edit {
             Edit::RenamePiece(e) => {
                 let i = e.piece.resolve(pattern)?;
                 pattern.pieces[i].name = e.name.clone();
+                Ok(Outcome::piece(i))
+            }
+            Edit::SetPieceFabric(e) => {
+                let i = e.piece.resolve(pattern)?;
+                if !pattern.set_piece_fabric(i, e.preset.as_deref()) {
+                    let slugs: Vec<&str> = clothes3d_core::fabric::presets().iter().map(|p| p.slug).collect();
+                    return Err(format!("no fabric preset {:?}; there are {}", e.preset.as_deref().unwrap_or(""), slugs.join(", ")));
+                }
                 Ok(Outcome::piece(i))
             }
             Edit::ArrangePiece(e) => {
@@ -1178,6 +1337,125 @@ impl Edit {
                 pattern.slash_spread(i, e.line, e.hinge, e.amount.mm(u)?)?;
                 Ok(Outcome::piece(i))
             }
+            Edit::AddRectangle(e) => {
+                let origin = e.origin.mm(u)?;
+                let w = e.width.mm(u)?;
+                let h = e.height.mm(u)?;
+                let r = e.corner_radius.as_ref().map(|r| r.mm(u)).transpose()?.unwrap_or(0.0);
+                let mut piece = Piece::rounded_rectangle(&e.name, origin, w, h, r)?;
+                if let Some(a) = &e.seam_allowance {
+                    piece.seam_allowance = allowance_mm(a, u)?;
+                }
+                if let Some(q) = e.quantity {
+                    piece.quantity = q.max(1);
+                }
+                let i = pattern.pieces.len();
+                pattern.pieces.push(piece);
+                if let Some(slug) = e.fabric.as_deref()
+                    && !pattern.set_piece_fabric(i, Some(slug))
+                {
+                    let slugs: Vec<&str> = clothes3d_core::fabric::presets().iter().map(|p| p.slug).collect();
+                    return Err(format!("no fabric preset {slug:?}; there are {}", slugs.join(", ")));
+                }
+                Ok(Outcome { created: Some(("piece", i)), ..Outcome::piece(i) })
+            }
+            Edit::AddEllipse(e) => {
+                let center = e.center.mm(u)?;
+                let rx = e.rx.mm(u)?;
+                let ry = e.ry.as_ref().map(|v| v.mm(u)).transpose()?.unwrap_or(rx);
+                let mut piece = Piece::ellipse(&e.name, center, rx, ry)?;
+                if let Some(a) = &e.seam_allowance {
+                    piece.seam_allowance = allowance_mm(a, u)?;
+                }
+                if let Some(q) = e.quantity {
+                    piece.quantity = q.max(1);
+                }
+                let i = pattern.pieces.len();
+                pattern.pieces.push(piece);
+                if let Some(slug) = e.fabric.as_deref()
+                    && !pattern.set_piece_fabric(i, Some(slug))
+                {
+                    let slugs: Vec<&str> = clothes3d_core::fabric::presets().iter().map(|p| p.slug).collect();
+                    return Err(format!("no fabric preset {slug:?}; there are {}", slugs.join(", ")));
+                }
+                Ok(Outcome { created: Some(("piece", i)), ..Outcome::piece(i) })
+            }
+            Edit::FilletCorner(e) => {
+                let i = e.piece.resolve(pattern)?;
+                let r = e.radius.mm(u)?;
+                pattern.fillet_corner(i, e.point, r)?;
+                Ok(Outcome::piece(i))
+            }
+            Edit::BoxCorner(e) => {
+                let i = e.piece.resolve(pattern)?;
+                let w = e.width.mm(u)?;
+                let h = e.height.as_ref().map(|v| v.mm(u)).transpose()?.unwrap_or(w);
+                pattern.box_corner(i, e.point, w, h, e.sew)?;
+                let created = e.sew.then(|| ("seam", pattern.seams.len() - 1));
+                Ok(Outcome { created, ..Outcome::piece(i) })
+            }
+            Edit::AddOffsetLine(e) => {
+                let i = e.piece.resolve(pattern)?;
+                let offset = e.offset.mm(u)?;
+                let kind = line_kind(e.kind.unwrap_or(LineKindSpec::Stitch), None, LineKind::Stitch)?;
+                let li = pattern.add_offset_line(i, offset, kind)?;
+                Ok(Outcome { created: Some(("line", li)), ..Outcome::piece(i) })
+            }
+            Edit::PlacePiece(e) => {
+                let i = e.piece.resolve(pattern)?;
+                let Some(pos) = &e.position else {
+                    pattern.pieces[i].placement = None;
+                    return Ok(Outcome::piece(i));
+                };
+                let position = pos.mm(u)?;
+                let rotation = e.rotation.unwrap_or([0.0, 0.0, 0.0]);
+                if !rotation.iter().all(|v| v.is_finite()) {
+                    return Err("rotation angles must be finite".into());
+                }
+                pattern.pieces[i].placement = Some(Placement3d {
+                    position,
+                    rotation,
+                    flipped: e.flipped.unwrap_or(false),
+                });
+                Ok(Outcome::piece(i))
+            }
+            Edit::SetPiecePins(e) => {
+                let i = e.piece.resolve(pattern)?;
+                let piece = &pattern.pieces[i];
+                let name = format!("{:?}", piece.name);
+                let pins = e.pins.iter().map(|spec| path_pos(piece, &name, spec)).collect::<Result<Vec<_>, _>>()?;
+                pattern.pieces[i].pins = pins;
+                Ok(Outcome::piece(i))
+            }
+            Edit::SetPieceProps(e) => {
+                let i = e.piece.resolve(pattern)?;
+                if let Some(pd) = &e.particle_distance {
+                    pattern.pieces[i].particle_distance = match pd {
+                        Some(len) => {
+                            let mm = len.mm(u)?;
+                            if !(2.0..=200.0).contains(&mm) {
+                                return Err(format!("particle_distance must be between 2 and 200 mm, got {mm}"));
+                            }
+                            Some(mm)
+                        }
+                        None => None,
+                    };
+                }
+                if let Some(q) = e.quantity {
+                    if q == 0 {
+                        return Err("quantity must be at least 1".into());
+                    }
+                    pattern.pieces[i].quantity = q;
+                }
+                Ok(Outcome::piece(i))
+            }
+            Edit::SetDrapeForm(e) => {
+                pattern.form = match e.form {
+                    FormSpec::DressForm => DrapeForm::DressForm,
+                    FormSpec::None => DrapeForm::None,
+                };
+                Ok(Outcome::default())
+            }
             Edit::FlipSeam(e) => {
                 check_seam(pattern, e.seam)?;
                 let seam = &mut pattern.seams[e.seam];
@@ -1449,6 +1727,20 @@ mod tests {
     }
 
     #[test]
+    fn pieces_take_a_fabric_preset() {
+        let mut p = square_pattern();
+        let edits: Vec<Edit> = json(serde_json::json!([{"op": "set_piece_fabric", "piece": 0, "preset": "denim"}]));
+        apply_all(&edits, &mut p, &env(Units::Millimeters)).unwrap();
+        assert_eq!(p.fabric_of(0).map(|f| f.name.as_str()), Some("Denim"));
+        let bad: Vec<Edit> = json(serde_json::json!([{"op": "set_piece_fabric", "piece": 0, "preset": "tweed"}]));
+        let err = apply_all(&bad, &mut p, &env(Units::Millimeters)).unwrap_err();
+        assert!(err.contains("silk-charmeuse"), "{err}");
+        let back: Vec<Edit> = json(serde_json::json!([{"op": "set_piece_fabric", "piece": 0, "preset": null}]));
+        apply_all(&back, &mut p, &env(Units::Millimeters)).unwrap();
+        assert!(p.fabric_of(0).is_none() && p.fabrics.is_empty());
+    }
+
+    #[test]
     fn batch_failure_reports_step() {
         let mut p = square_pattern();
         let edits: Vec<Edit> = json(serde_json::json!([
@@ -1479,5 +1771,30 @@ mod tests {
             assert!((q.x + m.x - 300.0).abs() < 1e-9 && (q.y - m.y).abs() < 1e-9, "{i}: {q:?} vs {m:?}");
         }
         assert_eq!(pts.iter().filter(|q| q.y == 20.0 || q.y == 90.0).count(), 4);
+    }
+
+    #[test]
+    fn bag_drafting_and_placement_edits_work_together() {
+        let mut p = Pattern::default();
+        let edits: Vec<Edit> = json(serde_json::json!([
+            {"op": "set_drape_form", "form": "none"},
+            {"op": "add_rectangle", "name": "Front", "origin": {"x": 0, "y": 0}, "width": 300, "height": 340, "seam_allowance": 10, "fabric": "canvas", "quantity": 2},
+            {"op": "box_corner", "piece": "Front", "point": 0, "width": 40, "sew": true},
+            {"op": "add_ellipse", "name": "Base", "center": {"x": 400, "y": 100}, "rx": 90, "ry": 60, "fabric": "veg-tan-leather"},
+            {"op": "add_offset_line", "piece": "Base", "offset": 8, "kind": "stitch"},
+            {"op": "place_piece", "piece": "Base", "position": {"x": 0, "y": 5, "z": 0}, "rotation": [90, 0, 0]},
+            {"op": "set_piece_pins", "piece": "Front", "pins": [{"segment": 3, "t": 0.5}]},
+            {"op": "set_piece_props", "piece": "Front", "particle_distance": 12, "quantity": 2}
+        ]));
+        apply_all(&edits, &mut p, &env(Units::Millimeters)).unwrap();
+        assert_eq!(p.form, DrapeForm::None);
+        assert_eq!(p.pieces.len(), 2);
+        assert_eq!(p.pieces[0].quantity, 2);
+        assert_eq!(p.pieces[0].particle_distance, Some(12.0));
+        assert_eq!(p.pieces[0].pins.len(), 1);
+        assert_eq!(p.seams.len(), 1);
+        assert_eq!(p.pieces[1].placement, Some(Placement3d::new([0.0, 5.0, 0.0], [90.0, 0.0, 0.0])));
+        assert_eq!(p.pieces[1].internals.len(), 1);
+        assert_eq!(p.fabric_of(1).map(|f| f.preset.as_deref()), Some(Some("veg-tan-leather")));
     }
 }

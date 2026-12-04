@@ -107,9 +107,11 @@ impl Pattern {
         let lines = std::mem::take(&mut self.pieces[pb].internals);
         let holes = std::mem::take(&mut self.pieces[pb].drill_holes);
         let notches = std::mem::take(&mut self.pieces[pb].notches);
+        let pins = std::mem::take(&mut self.pieces[pb].pins);
         self.pieces[pa].internals.extend(lines);
         self.pieces[pa].drill_holes.extend(holes);
         self.pieces[pa].notches.extend(notches);
+        self.pieces[pa].pins.extend(pins);
         self.remove_piece(pb);
         Some(pa - usize::from(pb < pa))
     }
