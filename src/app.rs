@@ -731,19 +731,8 @@ impl App {
             return;
         };
         let base_dir = self.file.as_deref().and_then(std::path::Path::parent);
-        let opts = crate::drape::gltf::ExportOptions {
-            default_fabric: self.fabric.def(),
-            dress_form: self.pattern.form == crate::model::DrapeForm::DressForm,
-            base_dir,
-        };
-        self.status = match crate::drape::gltf::export_glb(&self.pattern, &frame, &opts) {
-            Ok(out) => match std::fs::write(&path, &out.glb) {
-                Ok(()) if out.warnings.is_empty() => format!("Exported {} draped piece(s) to {}", out.pieces, path.display()),
-                Ok(()) => format!("Exported {} draped piece(s) to {}; {}", out.pieces, path.display(), out.warnings.join("; ")),
-                Err(e) => format!("Export failed: {e}"),
-            },
-            Err(e) => format!("Export failed: {e}"),
-        };
+        self.status = crate::drape::gltf::export_to(&path, &self.pattern, &frame, self.fabric.def(), base_dir)
+            .unwrap_or_else(|e| e);
     }
 
     // --------------------------------------------------------------- editing

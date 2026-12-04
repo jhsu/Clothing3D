@@ -9,8 +9,8 @@
 
 use std::time::{Duration, Instant};
 
-use clothes3d_core::model::{DrapeForm, Pattern};
-use clothes3d_drape::gltf::{ExportOptions, export_glb};
+use clothes3d_core::model::Pattern;
+use clothes3d_drape::gltf::export_to;
 use clothes3d_drape::{DrapeSim, FabricPreset, SimSettings};
 
 fn main() -> Result<(), String> {
@@ -57,16 +57,7 @@ fn main() -> Result<(), String> {
         if frame.settled_after.is_some() { "settled" } else { "still moving" }
     );
     let base_dir = std::path::Path::new(input).parent();
-    let opts = ExportOptions {
-        default_fabric: FabricPreset::default().def(),
-        dress_form: pattern.form == DrapeForm::DressForm,
-        base_dir,
-    };
-    let out = export_glb(&pattern, &frame, &opts)?;
-    for w in &out.warnings {
-        eprintln!("warning: {w}");
-    }
-    std::fs::write(output, &out.glb).map_err(|e| format!("{output}: {e}"))?;
-    eprintln!("wrote {} piece(s), {} KB, to {output}", out.pieces, out.glb.len() / 1024);
+    let msg = export_to(std::path::Path::new(output), &pattern, &frame, FabricPreset::default().def(), base_dir)?;
+    eprintln!("{msg}");
     Ok(())
 }

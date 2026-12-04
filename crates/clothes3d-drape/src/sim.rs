@@ -9,7 +9,7 @@
 //! point, or without one wrapped around a cylinder around the form, laid
 //! out as in the 2D view; then their seams are drawn shut.
 
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -446,18 +446,17 @@ fn solver_pool() -> rayon::ThreadPool {
         .expect("drape thread pool")
 }
 
-#[cfg(test)]
-fn colliders_for(form: DrapeForm) -> Vec<Collider> {
+fn colliders_for(form: DrapeForm) -> &'static [Collider] {
+    static FORM: OnceLock<Vec<Collider>> = OnceLock::new();
+    static FLOOR: OnceLock<[Collider; 1]> = OnceLock::new();
     match form {
-        DrapeForm::DressForm => body::colliders(),
-        DrapeForm::None => vec![Collider::ground(0.0)],
+        DrapeForm::DressForm => FORM.get_or_init(body::colliders),
+        DrapeForm::None => FLOOR.get_or_init(|| [Collider::ground(0.0)]),
     }
 }
 
 fn run(channel: &Channel, wake: &dyn Fn()) {
     let pool = solver_pool();
-    let form_colliders = body::colliders();
-    let floor_only = vec![Collider::ground(0.0)];
     let mut drape: Option<Drape> = None;
     loop {
         // Wait for something to do.
@@ -502,10 +501,7 @@ fn run(channel: &Channel, wake: &dyn Fn()) {
             drape = Some(build(p, fabric, settings, previous));
         }
         let Some(d) = drape.as_mut() else { continue };
-        let colliders: &[Collider] = match d.pattern.form {
-            DrapeForm::DressForm => &form_colliders,
-            DrapeForm::None => &floor_only,
-        };
+        let colliders = colliders_for(d.pattern.form);
         if let Some(pull) = pull {
             d.cloth.pull(&pull);
             d.wake();
@@ -1132,13 +1128,13 @@ mod tests {
         let colliders = colliders_for(pat.form);
         assert_eq!(colliders.len(), 1, "floor-only collider when form is None");
         let mut d = build(pat, Fabric::default(), SimSettings::default(), None);
-        let f0 = frame(&d, &colliders);
+        let f0 = frame(&d, colliders);
         assert_eq!(f0.pins.len(), 2);
         let pinned_y: Vec<f32> = f0.pins.iter().map(|&(_, v)| f0.positions[v as usize].y).collect();
         for _ in 0..30 {
-            d.cloth.step(&colliders);
+            d.cloth.step(colliders);
         }
-        let f1 = frame(&d, &colliders);
+        let f1 = frame(&d, colliders);
         // Pinned corners stay fixed at y = 0.40 m while gravity runs.
         for (&(_, v), y0) in f1.pins.iter().zip(pinned_y) {
             assert!((f1.positions[v as usize].y - y0).abs() < 1e-5, "pin moved!");

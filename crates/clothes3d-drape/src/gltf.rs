@@ -25,7 +25,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use clothes3d_core::fabric::FabricDef;
-use clothes3d_core::model::{Pattern, Polycurve, Vec2};
+use clothes3d_core::model::{DrapeForm, Pattern, Polycurve, Vec2};
 use clothes3d_sim::glam::Vec3;
 use serde_json::{Value, json};
 
@@ -59,6 +59,29 @@ pub struct Export {
     pub pieces: usize,
     /// Things left out, such as a print image that couldn't be read.
     pub warnings: Vec<String>,
+}
+
+/// Export `frame` as a `.glb` file at `path`, returning a user-facing status
+/// message on both success and failure.
+pub fn export_to(
+    path: &Path,
+    pattern: &Pattern,
+    frame: &DrapeFrame,
+    default_fabric: FabricDef,
+    base_dir: Option<&Path>,
+) -> Result<String, String> {
+    let opts = ExportOptions {
+        default_fabric,
+        dress_form: pattern.form == DrapeForm::DressForm,
+        base_dir,
+    };
+    let out = export_glb(pattern, frame, &opts).map_err(|e| format!("Export failed: {e}"))?;
+    std::fs::write(path, &out.glb).map_err(|e| format!("Export failed: {e}"))?;
+    if out.warnings.is_empty() {
+        Ok(format!("Exported {} draped piece(s) to {}", out.pieces, path.display()))
+    } else {
+        Ok(format!("Exported {} draped piece(s) to {}; {}", out.pieces, path.display(), out.warnings.join("; ")))
+    }
 }
 
 /// The garment in `frame`, draped from `pattern`, as a `.glb` file.
