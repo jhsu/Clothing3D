@@ -325,15 +325,24 @@ impl Pattern {
         // Insert tangent point on the incoming edge, then on the outgoing edge,
         // then remove the original corner so seams/notches/pins stay attached.
         let t_in = 1.0 - d / len_in;
-        let idx_a = self.insert_point_raw(piece, prev, t_in);
-        let corner_now = if idx_a <= point { point + 1 } else { point };
+        let mut a = self.insert_point_raw(piece, prev, t_in);
+        let mut corner_now = if a <= point { point + 1 } else { point };
         let t_out = d / len_out;
-        let _idx_b = self.insert_point_raw(piece, corner_now, t_out);
+        let mut b = self.insert_point_raw(piece, corner_now, t_out);
+        if b <= a {
+            a += 1;
+        }
+        if b <= corner_now {
+            corner_now += 1;
+        }
         self.remove_point_raw(piece, corner_now);
+        if a > corner_now {
+            a -= 1;
+        }
+        if b > corner_now {
+            b -= 1;
+        }
 
-        let m = self.pieces[piece].points.len();
-        let a = if idx_a > corner_now { idx_a - 1 } else { idx_a };
-        let b = (a + 1) % m;
         let pts = &mut self.pieces[piece].points;
         pts[a].kind = PointKind::Turn;
         pts[a].handle_in = None;
@@ -497,6 +506,64 @@ mod tests {
         // Midpoint of arc should sit at radius 40 from (160, 40).
         let mid = p.eval_segment(1, 0.5);
         assert!(((mid - Vec2::new(160.0, 40.0)).length() - 40.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn fillet_corner_at_index_zero_and_other_corners_places_arc_between_tangent_points() {
+        // Corner 0 (bottom-left at (0, 0)): closing edge wraps from tangent point A
+        // at index 4 (0, 40) to tangent point B at index 0 (40, 0).
+        let mut pat = Pattern {
+            pieces: vec![Piece::rectangle("Body", Vec2::default(), 200.0, 200.0).unwrap()],
+            ..Pattern::default()
+        };
+        pat.fillet_corner(0, 0, 40.0).unwrap();
+        let p = &pat.pieces[0];
+        assert_eq!(p.points.len(), 5);
+        assert!((p.points[4].pos - Vec2::new(0.0, 40.0)).length() < 1e-6);
+        assert!((p.points[0].pos - Vec2::new(40.0, 0.0)).length() < 1e-6);
+        for seg in 0..4 {
+            assert!(!p.segment_is_curved(seg), "segment {seg} should be straight");
+        }
+        assert!(p.segment_is_curved(4), "closing arc segment 4->0 should be curved");
+        assert!((p.segment_length(0) - 160.0).abs() < 1e-4);
+        assert!((p.segment_length(3) - 160.0).abs() < 1e-4);
+        assert!((p.segment_length(4) - std::f64::consts::FRAC_PI_2 * 40.0).abs() < 0.1);
+        let mid0 = p.eval_segment(4, 0.5);
+        assert!(((mid0 - Vec2::new(40.0, 40.0)).length() - 40.0).abs() < 0.05);
+
+        // Middle corner (index 2, top-right at (200, 200)).
+        let mut pat = Pattern {
+            pieces: vec![Piece::rectangle("Body", Vec2::default(), 200.0, 200.0).unwrap()],
+            ..Pattern::default()
+        };
+        pat.fillet_corner(0, 2, 40.0).unwrap();
+        let p = &pat.pieces[0];
+        assert_eq!(p.points.len(), 5);
+        assert!((p.points[2].pos - Vec2::new(200.0, 160.0)).length() < 1e-6);
+        assert!((p.points[3].pos - Vec2::new(160.0, 200.0)).length() < 1e-6);
+        for seg in 0..5 {
+            assert_eq!(p.segment_is_curved(seg), seg == 2, "segment {seg}");
+        }
+        assert!((p.segment_length(2) - std::f64::consts::FRAC_PI_2 * 40.0).abs() < 0.1);
+        let mid2 = p.eval_segment(2, 0.5);
+        assert!(((mid2 - Vec2::new(160.0, 160.0)).length() - 40.0).abs() < 0.05);
+
+        // Last corner (index 3, top-left at (0, 200)).
+        let mut pat = Pattern {
+            pieces: vec![Piece::rectangle("Body", Vec2::default(), 200.0, 200.0).unwrap()],
+            ..Pattern::default()
+        };
+        pat.fillet_corner(0, 3, 40.0).unwrap();
+        let p = &pat.pieces[0];
+        assert_eq!(p.points.len(), 5);
+        assert!((p.points[3].pos - Vec2::new(40.0, 200.0)).length() < 1e-6);
+        assert!((p.points[4].pos - Vec2::new(0.0, 160.0)).length() < 1e-6);
+        for seg in 0..5 {
+            assert_eq!(p.segment_is_curved(seg), seg == 3, "segment {seg}");
+        }
+        assert!((p.segment_length(3) - std::f64::consts::FRAC_PI_2 * 40.0).abs() < 0.1);
+        let mid3 = p.eval_segment(3, 0.5);
+        assert!(((mid3 - Vec2::new(40.0, 160.0)).length() - 40.0).abs() < 0.05);
     }
 
     #[test]
