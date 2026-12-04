@@ -190,7 +190,8 @@ Each closed piece can be cut from a fabric: select it and pick one under
 `set_piece_fabric`. Pieces without one drape as the default fabric chosen in
 the drape settings. The built-in presets are cotton poplin, cotton jersey, rib
 knit, linen, denim, cotton canvas, wool suiting, wool melton, silk charmeuse,
-chiffon, velvet and lambskin. Each one sets how the cloth drapes (weight,
+chiffon, velvet, lambskin leather, veg-tan leather, Cordura 1000D, strap webbing
+and foam bag stabilizer. Each one sets how the cloth drapes (weight,
 stretch, shear, bending, friction, thickness) and how it looks (color,
 roughness, sheen, opacity, weave and thread count). The pattern file keeps
 the fabrics it uses under `fabrics`, so they can be tweaked there, including

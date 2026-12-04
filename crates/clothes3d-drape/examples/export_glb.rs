@@ -32,8 +32,7 @@ fn main() -> Result<(), String> {
     if let Some(slug) = rest.first().filter(|s| !s.is_empty()) {
         for pi in 0..pattern.pieces.len() {
             if pattern.pieces[pi].fabric.is_none() && !pattern.set_piece_fabric(pi, Some(slug)) {
-                let known: Vec<_> = clothes3d_core::fabric::presets().iter().map(|p| p.slug).collect();
-                return Err(format!("no preset {slug:?}; try one of {}", known.join(", ")));
+                return Err(clothes3d_core::fabric::unknown_preset(slug));
             }
         }
     }

@@ -264,10 +264,9 @@ pub struct RenamePiece {
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 pub struct SetPieceFabric {
     pub piece: PieceRef,
-    /// Fabric preset the piece is cut from (cotton-poplin, cotton-jersey,
-    /// rib-knit, linen, denim, canvas, wool-suiting, wool-melton,
-    /// silk-charmeuse, chiffon, velvet, lambskin); null for the drape's
-    /// default fabric. Pieces cut from the same preset share one fabric.
+    /// Fabric preset slug the piece is cut from (an unknown slug returns the
+    /// list); null for the drape's default fabric. Pieces cut from the same
+    /// preset share one fabric.
     pub preset: Option<String>,
 }
 
@@ -607,10 +606,10 @@ pub struct AddRectangle {
     pub corner_radius: Option<Length>,
     #[serde(default)]
     pub seam_allowance: Option<Length>,
-    /// Optional fabric preset slug (e.g. `canvas`, `veg-tan-leather`, `cordura`, `webbing`).
+    /// Optional fabric preset slug (an unknown slug returns the list).
     #[serde(default)]
     pub fabric: Option<String>,
-    /// Optional cut quantity (default 1).
+    /// Optional cut quantity (>= 1, default 1).
     #[serde(default)]
     pub quantity: Option<u32>,
 }
@@ -853,6 +852,35 @@ fn check_t(t: f64) -> Result<f64, String> {
     if (0.0..=1.0).contains(&t) { Ok(t) } else { Err(format!("t must be between 0 and 1, got {t}")) }
 }
 
+fn check_quantity(q: u32) -> Result<u32, String> {
+    if q == 0 { Err("quantity must be at least 1".into()) } else { Ok(q) }
+}
+
+fn push_shape(
+    pattern: &mut Pattern,
+    mut piece: Piece,
+    seam_allowance: Option<&Length>,
+    fabric: Option<&str>,
+    quantity: Option<u32>,
+    u: Units,
+) -> Result<Outcome, String> {
+    if let Some(a) = seam_allowance {
+        piece.seam_allowance = allowance_mm(a, u)?;
+    }
+    if let Some(q) = quantity {
+        piece.quantity = check_quantity(q)?;
+    }
+    let i = pattern.pieces.len();
+    pattern.pieces.push(piece);
+    if let Some(slug) = fabric
+        && !pattern.set_piece_fabric(i, Some(slug))
+    {
+        pattern.pieces.pop();
+        return Err(clothes3d_core::fabric::unknown_preset(slug));
+    }
+    Ok(Outcome { created: Some(("piece", i)), ..Outcome::piece(i) })
+}
+
 /// Drop seams on `piece` (its outline was replaced) and report how many.
 fn drop_seams_on(pattern: &mut Pattern, piece: usize, out: &mut Outcome) {
     let before = pattern.seams.len();
@@ -981,8 +1009,7 @@ impl Edit {
             Edit::SetPieceFabric(e) => {
                 let i = e.piece.resolve(pattern)?;
                 if !pattern.set_piece_fabric(i, e.preset.as_deref()) {
-                    let slugs: Vec<&str> = clothes3d_core::fabric::presets().iter().map(|p| p.slug).collect();
-                    return Err(format!("no fabric preset {:?}; there are {}", e.preset.as_deref().unwrap_or(""), slugs.join(", ")));
+                    return Err(clothes3d_core::fabric::unknown_preset(e.preset.as_deref().unwrap_or("")));
                 }
                 Ok(Outcome::piece(i))
             }
@@ -1342,43 +1369,15 @@ impl Edit {
                 let w = e.width.mm(u)?;
                 let h = e.height.mm(u)?;
                 let r = e.corner_radius.as_ref().map(|r| r.mm(u)).transpose()?.unwrap_or(0.0);
-                let mut piece = Piece::rounded_rectangle(&e.name, origin, w, h, r)?;
-                if let Some(a) = &e.seam_allowance {
-                    piece.seam_allowance = allowance_mm(a, u)?;
-                }
-                if let Some(q) = e.quantity {
-                    piece.quantity = q.max(1);
-                }
-                let i = pattern.pieces.len();
-                pattern.pieces.push(piece);
-                if let Some(slug) = e.fabric.as_deref()
-                    && !pattern.set_piece_fabric(i, Some(slug))
-                {
-                    let slugs: Vec<&str> = clothes3d_core::fabric::presets().iter().map(|p| p.slug).collect();
-                    return Err(format!("no fabric preset {slug:?}; there are {}", slugs.join(", ")));
-                }
-                Ok(Outcome { created: Some(("piece", i)), ..Outcome::piece(i) })
+                let piece = Piece::rounded_rectangle(&e.name, origin, w, h, r)?;
+                push_shape(pattern, piece, e.seam_allowance.as_ref(), e.fabric.as_deref(), e.quantity, u)
             }
             Edit::AddEllipse(e) => {
                 let center = e.center.mm(u)?;
                 let rx = e.rx.mm(u)?;
                 let ry = e.ry.as_ref().map(|v| v.mm(u)).transpose()?.unwrap_or(rx);
-                let mut piece = Piece::ellipse(&e.name, center, rx, ry)?;
-                if let Some(a) = &e.seam_allowance {
-                    piece.seam_allowance = allowance_mm(a, u)?;
-                }
-                if let Some(q) = e.quantity {
-                    piece.quantity = q.max(1);
-                }
-                let i = pattern.pieces.len();
-                pattern.pieces.push(piece);
-                if let Some(slug) = e.fabric.as_deref()
-                    && !pattern.set_piece_fabric(i, Some(slug))
-                {
-                    let slugs: Vec<&str> = clothes3d_core::fabric::presets().iter().map(|p| p.slug).collect();
-                    return Err(format!("no fabric preset {slug:?}; there are {}", slugs.join(", ")));
-                }
-                Ok(Outcome { created: Some(("piece", i)), ..Outcome::piece(i) })
+                let piece = Piece::ellipse(&e.name, center, rx, ry)?;
+                push_shape(pattern, piece, e.seam_allowance.as_ref(), e.fabric.as_deref(), e.quantity, u)
             }
             Edit::FilletCorner(e) => {
                 let i = e.piece.resolve(pattern)?;
@@ -1442,10 +1441,7 @@ impl Edit {
                     };
                 }
                 if let Some(q) = e.quantity {
-                    if q == 0 {
-                        return Err("quantity must be at least 1".into());
-                    }
-                    pattern.pieces[i].quantity = q;
+                    pattern.pieces[i].quantity = check_quantity(q)?;
                 }
                 Ok(Outcome::piece(i))
             }
@@ -1796,5 +1792,12 @@ mod tests {
         assert_eq!(p.pieces[1].placement, Some(Placement3d::new([0.0, 5.0, 0.0], [90.0, 0.0, 0.0])));
         assert_eq!(p.pieces[1].internals.len(), 1);
         assert_eq!(p.fabric_of(1).map(|f| f.preset.as_deref()), Some(Some("veg-tan-leather")));
+        for bad in [
+            serde_json::json!({"op": "add_rectangle", "name": "Bad", "origin": {"x": 0, "y": 0}, "width": 50, "height": 50, "quantity": 0}),
+            serde_json::json!({"op": "add_ellipse", "name": "Bad", "center": {"x": 0, "y": 0}, "rx": 20, "quantity": 0}),
+            serde_json::json!({"op": "set_piece_props", "piece": "Front", "quantity": 0}),
+        ] {
+            assert_eq!(json::<Edit>(bad).apply(&mut p, &env(Units::Millimeters)).unwrap_err(), "quantity must be at least 1");
+        }
     }
 }

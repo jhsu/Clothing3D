@@ -356,6 +356,12 @@ pub fn preset(slug: &str) -> Option<Preset> {
     presets().into_iter().find(|p| p.slug == slug)
 }
 
+/// Error message for an unknown fabric preset slug, listing the built-in ones.
+pub fn unknown_preset(slug: &str) -> String {
+    let slugs: Vec<&str> = presets().iter().map(|p| p.slug).collect();
+    format!("no fabric preset {slug:?}; there are {}", slugs.join(", "))
+}
+
 /// The fabric a pattern drapes with where nothing else is said.
 pub fn default_physics() -> FabricPhysics {
     preset("cotton-poplin").expect("built-in preset").physics
