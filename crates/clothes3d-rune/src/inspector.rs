@@ -4,7 +4,7 @@
 //! drafting and drape settings sit on the Settings side.
 
 use clothes3d_core::curves::CurveEdit;
-use clothes3d_core::model::{DrapeForm, LineKind, Piece, Placement3d, PointKind, Polycurve, Vec2};
+use clothes3d_core::model::{DrapeForm, LineKind, Pattern, Piece, Placement3d, PointKind, Polycurve, Vec2};
 use clothes3d_drape::FabricPreset;
 use rune::{El, ScrollSpec, col, el, row, spacer, text};
 use rune::tok::type_;
@@ -192,14 +192,10 @@ fn piece_card(s: &State, pi: usize, overlays: &mut Vec<El>) -> El {
             s.edit(|p| p.pieces[pi].quantity = q);
         })));
         let pd = piece.particle_distance.unwrap_or(s.sim_settings.particle_distance);
-        let pd_ctl = if piece.particle_distance.is_some() {
-            hstack([
-                link("reset-pd", "Auto", move |s| s.edit(|p| p.pieces[pi].particle_distance = None)),
-                length(s, "piece-pd", pd, move |s, v| s.edit(|p| p.pieces[pi].particle_distance = Some(v.clamp(2.0, 200.0)))),
-            ])
-        } else {
-            length(s, "piece-pd", pd, move |s, v| s.edit(|p| p.pieces[pi].particle_distance = Some(v.clamp(2.0, 200.0))))
-        };
+        let mut pd_ctl = length(s, "piece-pd", pd, move |s, v| s.edit(|p| p.pieces[pi].particle_distance = Some(v.clamp(2.0, 200.0))));
+        if piece.particle_distance.is_some() {
+            pd_ctl = hstack([link("reset-pd", "Auto", move |s| s.edit(|p| p.pieces[pi].particle_distance = None)), pd_ctl]);
+        }
         body.push(prop("Mesh edge", pd_ctl));
         if s.pattern.form == DrapeForm::None || piece.placement.is_some() {
             body.extend(placement_section(s, pi));
@@ -287,18 +283,15 @@ fn placement_section(s: &State, pi: usize) -> Vec<El> {
         })));
         return out;
     };
-    out.push(prop("Preset", hstack([
-        button("pose-front", "Front", move |s| s.edit(|p| {
-            if let Some(pl) = &mut p.pieces[pi].placement { pl.rotation = [0.0, 0.0, 0.0]; }
-        })),
-        button("pose-back", "Back", move |s| s.edit(|p| {
-            if let Some(pl) = &mut p.pieces[pi].placement { pl.rotation = [0.0, 180.0, 0.0]; }
-        })),
-        button("pose-base", "Base", move |s| s.edit(|p| {
-            if let Some(pl) = &mut p.pieces[pi].placement { pl.rotation = [90.0, 0.0, 0.0]; }
-        })),
-        link("pose-clear", "Auto", move |s| s.edit(|p| p.pieces[pi].placement = None)),
-    ])));
+    let poses = [
+        ("pose-front", "Front", [0.0, 0.0, 0.0]),
+        ("pose-back", "Back", [0.0, 180.0, 0.0]),
+        ("pose-base", "Base", [90.0, 0.0, 0.0]),
+    ];
+    let presets = poses.into_iter().map(|(id, label, rot)| {
+        button(id, label, move |s| s.edit(|p| if let Some(pl) = &mut p.pieces[pi].placement { pl.rotation = rot; }))
+    }).chain([link("pose-clear", "Auto", move |s| s.edit(|p| p.pieces[pi].placement = None))]);
+    out.push(prop("Preset", hstack(presets)));
     for (axis, label, id) in [(0, "Pos X", "pos-x"), (1, "Pos Y", "pos-y"), (2, "Pos Z", "pos-z")] {
         out.push(prop(label, length(s, id, pl.position[axis], move |s, v| {
             s.edit(|p| if let Some(pl) = &mut p.pieces[pi].placement { pl.position[axis] = v; });
@@ -680,6 +673,20 @@ fn points_card(s: &State) -> El {
     ui::card(crumbs, body)
 }
 
+/// Try a fallible pattern edit on a copy; commit with a checkpoint on success,
+/// or show the error in the status bar.
+fn try_edit<E: Into<String>>(s: &mut State, f: impl FnOnce(&mut Pattern) -> Result<(), E>) {
+    let mut next = s.pattern.clone();
+    match f(&mut next) {
+        Ok(()) => {
+            s.checkpoint();
+            s.pattern = next;
+            s.edited();
+        }
+        Err(e) => s.message(e),
+    }
+}
+
 fn point_card(s: &State, r: PointRef) -> El {
     let p = *r.get(&s.pattern);
     let piece = &s.pattern.pieces[r.piece];
@@ -717,28 +724,8 @@ fn point_card(s: &State, r: PointRef) -> El {
         if piece.closed && p.kind == PointKind::Turn {
             let radius = s.settings.reshape_amount.max(5.0);
             body.push(prop("Corner", hstack([
-                button("fillet-corner", "Fillet", move |s| {
-                    let mut next = s.pattern.clone();
-                    match next.fillet_corner(r.piece, r.point, radius) {
-                        Ok(()) => {
-                            s.checkpoint();
-                            s.pattern = next;
-                            s.edited();
-                        }
-                        Err(e) => s.message(e),
-                    }
-                }),
-                button("box-corner", "Box cut", move |s| {
-                    let mut next = s.pattern.clone();
-                    match next.box_corner(r.piece, r.point, radius, radius, true) {
-                        Ok(()) => {
-                            s.checkpoint();
-                            s.pattern = next;
-                            s.edited();
-                        }
-                        Err(e) => s.message(e),
-                    }
-                }),
+                button("fillet-corner", "Fillet", move |s| try_edit(s, |p| p.fillet_corner(r.piece, r.point, radius))),
+                button("box-corner", "Box cut", move |s| try_edit(s, |p| p.box_corner(r.piece, r.point, radius, radius, true))),
             ])));
         }
         body.extend(point_edges(s, r.piece, r.point));
