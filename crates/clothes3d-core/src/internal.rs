@@ -267,8 +267,8 @@ impl Pattern {
         }
     }
 
-    /// Add the mirror images (across `fa`–`fb`) of `piece`'s internal lines
-    /// and drill holes, except those that are their own.
+    /// Add the mirror images (across `fa`–`fb`) of `piece`'s internal lines,
+    /// drill holes, notches and pins, except those that are their own.
     pub(crate) fn mirror_internals_across(&mut self, piece: usize, fa: Vec2, fb: Vec2) {
         let map = Isometry::mirror(fa, fb);
         let p = &mut self.pieces[piece];
@@ -290,6 +290,14 @@ impl Pattern {
                 && let Some((seg, t, ..)) = p.closest_on_outline(image)
             {
                 p.notches.push(Notch { at: OutlinePos::new(seg, t) });
+            }
+        }
+        let pins: Vec<Vec2> = p.pins.iter().map(|&pin| map.apply(p.eval_pos(pin))).collect();
+        for image in pins {
+            if !p.pins.iter().any(|&pin| (p.eval_pos(pin) - image).length() < SAME)
+                && let Some((seg, t, ..)) = p.closest_on_outline(image)
+            {
+                p.pins.push(OutlinePos::new(seg, t));
             }
         }
     }
@@ -409,6 +417,25 @@ mod tests {
         pat.unfold(0, &[1]).unwrap();
         assert_eq!(pat.pieces[0].internals.len(), 2);
         assert_eq!(pat.pieces[0].drill_holes.len(), 1);
+    }
+
+    #[test]
+    fn unfold_mirrors_pins() {
+        let mut pat = Pattern { pieces: vec![rect(0.0, 100.0)], ..Pattern::default() };
+        // Off-fold pin at (30, 100) on the top edge (segment 2: (100, 100) -> (0, 100)).
+        pat.pieces[0].pins.push(OutlinePos::new(2, 0.7));
+        // On-fold pin at the top fold corner (100, 100).
+        pat.pieces[0].pins.push(OutlinePos::new(2, 0.0));
+        // Pin on the fold edge itself (100, 50), dropped by unfold.
+        pat.pieces[0].pins.push(OutlinePos::new(1, 0.5));
+        pat.unfold_symmetric(0, &[1]).unwrap();
+        let p = &pat.pieces[0];
+        let positions: Vec<Vec2> = p.pins.iter().map(|&pin| p.eval_pos(pin)).collect();
+        let count_near = |target: Vec2| positions.iter().filter(|&&q| (q - target).length() < 1e-6).count();
+        assert_eq!(positions.len(), 3, "{positions:?}");
+        assert_eq!(count_near(Vec2::new(30.0, 100.0)), 1);
+        assert_eq!(count_near(Vec2::new(170.0, 100.0)), 1);
+        assert_eq!(count_near(Vec2::new(100.0, 100.0)), 1);
     }
 
     #[test]
