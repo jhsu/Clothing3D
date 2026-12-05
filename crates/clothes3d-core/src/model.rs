@@ -161,6 +161,41 @@ pub struct Point {
     /// the piece's default. `Some(0.0)` means no allowance on that segment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowance: Option<f64>,
+    /// How the cut line turns the corner at this point (see
+    /// [`CutCorner`]); only matters at corners of closed pieces.
+    #[serde(default, skip_serializing_if = "CutCorner::is_auto")]
+    pub corner: CutCorner,
+}
+
+/// How the seam allowance (cut line) turns a convex corner of the sew line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CutCorner {
+    /// Extend both allowance edges to a point, cutting it straight across
+    /// when that point would be a long spike (very acute corners).
+    #[default]
+    Auto,
+    /// Always extend to a point, however sharp: a visor tip or strap point
+    /// keeps its shape on the cut line.
+    Sharp,
+    /// Always cut straight across the corner, trimming bulk.
+    Bevel,
+}
+
+impl CutCorner {
+    pub const ALL: [CutCorner; 3] = [CutCorner::Auto, CutCorner::Sharp, CutCorner::Bevel];
+
+    pub fn is_auto(&self) -> bool {
+        *self == CutCorner::Auto
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CutCorner::Auto => "Auto",
+            CutCorner::Sharp => "Sharp",
+            CutCorner::Bevel => "Bevel",
+        }
+    }
 }
 
 impl Point {
@@ -760,6 +795,7 @@ pub trait Polycurve {
             handle_in: Some(r0 - pos),
             handle_out: Some(r1 - pos),
             allowance,
+            corner: CutCorner::Auto,
         };
         self.points_mut().insert(idx, mid);
         idx
@@ -1033,6 +1069,9 @@ pub struct Pattern {
     /// What the pattern drapes against in 3D (dress form or open floor).
     #[serde(default, skip_serializing_if = "DrapeForm::is_default")]
     pub form: DrapeForm,
+    /// Reusable mark layouts placed along piece edges.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guides: Vec<crate::guide::MarkGuide>,
 }
 
 impl Pattern {

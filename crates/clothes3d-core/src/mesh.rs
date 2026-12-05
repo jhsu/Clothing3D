@@ -876,7 +876,7 @@ mod tests {
         // eased in), both running bottom to top.
         let a = rect("front", 0.0, 200.0, 300.0);
         let b = rect("back", 300.0, 200.0, 330.0);
-        let seam = Seam { a: span(0, 1, true), b: span(1, 3, false) };
+        let seam = Seam::new(span(0, 1, true), span(1, 3, false));
         let pat = Pattern { pieces: vec![a, b], seams: vec![seam], ..Default::default() };
         let gm = mesh_pattern(&pat, &opts(15.0));
         let n = (330.0f64 / 15.0).round() as usize;
@@ -902,8 +902,8 @@ mod tests {
         let b = rect("b", 200.0, 100.0, 100.0);
         // Two seams ending at A's corner (100, 100): edge 1 and edge 2.
         let seams = vec![
-            Seam { a: span(0, 1, true), b: span(1, 3, false) },
-            Seam { a: span(0, 2, true), b: span(1, 0, false) },
+            Seam::new(span(0, 1, true), span(1, 3, false)),
+            Seam::new(span(0, 2, true), span(1, 0, false)),
         ];
         let pat = Pattern { pieces: vec![a, b], seams, ..Default::default() };
         let gm = mesh_pattern(&pat, &opts(10.0));
@@ -924,7 +924,7 @@ mod tests {
         }
         bowtie.closed = true;
         let ok = rect("ok", 300.0, 100.0, 100.0);
-        let seam = Seam { a: span(0, 1, true), b: span(2, 3, false) };
+        let seam = Seam::new(span(0, 1, true), span(2, 3, false));
         let pat = Pattern { pieces: vec![open, bowtie, ok], seams: vec![seam], ..Default::default() };
         let gm = mesh_pattern(&pat, &opts(10.0));
         assert_eq!(gm.pieces[0], Err(MeshError::Open));
@@ -1050,8 +1050,8 @@ mod tests {
             forward: end >= start,
         };
         let seams = vec![
-            Seam { a: span(1, 2, true), b: on_line(ids[0], 1.0, 0.0) },
-            Seam { a: on_line(ids[1], 0.0, 1.0), b: on_line(ids[2], 0.0, 1.0) },
+            Seam::new(span(1, 2, true), on_line(ids[0], 1.0, 0.0)),
+            Seam::new(on_line(ids[1], 0.0, 1.0), on_line(ids[2], 0.0, 1.0)),
         ];
         let pat = Pattern { pieces: vec![front, pocket], seams, ..Default::default() };
         let gm = mesh_pattern(&pat, &opts(10.0));
@@ -1123,7 +1123,7 @@ mod tests {
         strap.particle_distance = Some(8.0);
         strap.pins.push(OutlinePos::new(2, 0.5)); // middle of top edge (265, 200)
         body.pins.push(OutlinePos::new(0, 0.0));
-        let seam = Seam { a: span(0, 1, true), b: span(1, 3, false) };
+        let seam = Seam::new(span(0, 1, true), span(1, 3, false));
         let pat = Pattern { pieces: vec![body, strap], seams: vec![seam], ..Default::default() };
         let gm = mesh_pattern(&pat, &opts(25.0));
         let mb = gm.pieces[0].as_ref().unwrap();

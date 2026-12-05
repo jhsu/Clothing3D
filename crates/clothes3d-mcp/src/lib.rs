@@ -1,4 +1,4 @@
-//! The clothes3d MCP server, shared by the desktop front ends, so AI agents
+//! The clothes3d MCP server, run by the desktop app, so AI agents
 //! can edit the open pattern live. Serves Streamable HTTP on
 //! `127.0.0.1:<port>/mcp`; each tool call is handed to the UI thread as a
 //! [`Job`] on the app's [`Host`], applied as one undo step and repainted.
@@ -563,6 +563,115 @@ impl Tools {
         self.edit("remove seam", vec![Edit::RemoveSeam(p)]).await
     }
 
+    /// Walk two edges notch by notch before sewing them: pairs the notches
+    /// inside each edge (in order, or as given in `pairs`) and reports each
+    /// span between them with both lengths and the difference, so you can
+    /// see which stretch is off rather than one total. Edges as in add_seam.
+    #[tool(annotations(read_only_hint = true))]
+    async fn walk_edges(&self, Parameters(p): Parameters<edit::WalkEdges>) -> Result<CallToolResult, ErrorData> {
+        self.on_ui(move |host| match p.walk(host.pattern()) {
+            Ok(w) => ok_json(&report::walk(fmt(host), host.pattern(), &w)),
+            Err(e) => fail(e),
+        })
+        .await
+    }
+
+    /// Sew two edges one seam per span between paired notches (see
+    /// walk_edges), so the notches meet. Spans in `ease_spans` are marked as
+    /// intentional ease and not reported as mismatched.
+    #[tool]
+    async fn sew_walked(&self, Parameters(p): Parameters<edit::SewWalked>) -> Result<CallToolResult, ErrorData> {
+        self.edit("sew walked", vec![Edit::SewWalked(p)]).await
+    }
+
+    /// Reshape one span of a walk (see walk_edges) to a length, by default
+    /// the other edge's: its ends (the notches or edge ends) and every other
+    /// span stay exactly where they are; the curve between bows out or
+    /// flattens.
+    #[tool]
+    async fn adjust_walk_span(&self, Parameters(p): Parameters<edit::AdjustWalkSpan>) -> Result<CallToolResult, ErrorData> {
+        self.edit("adjust span", vec![Edit::AdjustWalkSpan(p)]).await
+    }
+
+    /// Mark a seam's length difference as intentional ease (or not).
+    #[tool]
+    async fn set_seam_ease(&self, Parameters(p): Parameters<edit::SetSeamEase>) -> Result<CallToolResult, ErrorData> {
+        self.edit("seam ease", vec![Edit::SetSeamEase(p)]).await
+    }
+
+    /// Copy a piece as a linked copy, for a lining or facing (or, with
+    /// `mirrored`, the other side): edits to either's outline, curves,
+    /// notches, internal lines, drill holes and grain repeat on the other.
+    /// Fabric, 3D placement and pins stay each piece's own, and the seam
+    /// allowance too unless `own_allowance` is false.
+    #[tool]
+    async fn duplicate_linked(&self, Parameters(p): Parameters<edit::DuplicateLinked>) -> Result<CallToolResult, ErrorData> {
+        self.edit("linked copy", vec![Edit::DuplicateLinked(p)]).await
+    }
+
+    /// Link two existing pieces of the same shape (`b` a moved, turned or
+    /// flipped copy of `a`, point for point), like a main piece and its
+    /// lining drafted separately, so later edits carry over.
+    #[tool]
+    async fn link_pieces(&self, Parameters(p): Parameters<edit::LinkPieces>) -> Result<CallToolResult, ErrorData> {
+        self.edit("link pieces", vec![Edit::LinkPieces(p)]).await
+    }
+
+    /// Unlink a piece from its linked copies and mirrored halves, so they
+    /// can be edited apart.
+    #[tool]
+    async fn unlink_piece(&self, Parameters(p): Parameters<edit::PieceOnly>) -> Result<CallToolResult, ErrorData> {
+        self.edit("unlink piece", vec![Edit::UnlinkPiece(p)]).await
+    }
+
+    /// Draft from the cut line: take the piece's outline as drawn to be its
+    /// cut line, move it inward by `allowance` to make the sew line, and
+    /// give the piece that allowance, so the cut line stays where it was
+    /// drawn. `corners`: `keep` (default) keeps every drawn corner however
+    /// sharp, `auto` lets very sharp tips be cut across, `bevel` cuts every
+    /// corner across.
+    #[tool]
+    async fn inset_to_sew_line(&self, Parameters(p): Parameters<edit::InsetToSewLine>) -> Result<CallToolResult, ErrorData> {
+        self.edit("inset to sew line", vec![Edit::InsetToSewLine(p)]).await
+    }
+
+    /// How the cut line turns the corner at a point: `auto`, `sharp` (always
+    /// a point) or `bevel` (always cut across).
+    #[tool]
+    async fn set_cut_corner(&self, Parameters(p): Parameters<edit::SetCutCorner>) -> Result<CallToolResult, ErrorData> {
+        self.edit("cut corner", vec![Edit::SetCutCorner(p)]).await
+    }
+
+    /// Make a reusable mark guide from the drill holes (snap centers…) and
+    /// mark lines along an edge. The guide keeps them relative to the edge;
+    /// place it on other edges with place_guide. Moving one of its marks on
+    /// any piece, or changing the guide, updates every placement.
+    #[tool]
+    async fn guide_from_edge(&self, Parameters(p): Parameters<edit::GuideFromEdge>) -> Result<CallToolResult, ErrorData> {
+        self.edit("guide from edge", vec![Edit::GuideFromEdge(p)]).await
+    }
+
+    /// Place a mark guide along an edge (from its start towards its end),
+    /// adding its marks on the inside; on the matching edge of a mirror-image
+    /// piece the marks come out mirrored.
+    #[tool]
+    async fn place_guide(&self, Parameters(p): Parameters<edit::PlaceGuide>) -> Result<CallToolResult, ErrorData> {
+        self.edit("place guide", vec![Edit::PlaceGuide(p)]).await
+    }
+
+    /// Change a mark guide's holes and/or mark lines (`{x: along, y: in}`);
+    /// every placement follows.
+    #[tool]
+    async fn set_guide_marks(&self, Parameters(p): Parameters<edit::SetGuideMarks>) -> Result<CallToolResult, ErrorData> {
+        self.edit("guide marks", vec![Edit::SetGuideMarks(p)]).await
+    }
+
+    /// Delete a mark guide, or take it off one placement.
+    #[tool(annotations(destructive_hint = true))]
+    async fn remove_guide(&self, Parameters(p): Parameters<edit::RemoveGuide>) -> Result<CallToolResult, ErrorData> {
+        self.edit("remove guide", vec![Edit::RemoveGuide(p)]).await
+    }
+
     /// Reverse a seam's second edge, swapping which ends are sewn together.
     #[tool]
     async fn flip_seam(&self, Parameters(p): Parameters<edit::SeamOnly>) -> Result<CallToolResult, ErrorData> {
@@ -724,7 +833,9 @@ reply as \"units\"); bare numbers are in those units, and strings may name a uni
 \"3 1/2 in\". Y points up. Pieces are outlines of turn (corner) and curve (smooth) points; segment i \
 runs from point i to point i+1. Outlines are sew lines; seam allowance (set_seam_allowance) adds a \
 cut line outside them, per piece or per segment. Symmetric pieces (get_pattern lists them under \
-\"symmetries\") are linked: an edit to one side is repeated, mirrored, on the other. Call get_pattern first, render to look at shapes, and batch for \
+\"symmetries\") are linked: an edit to one side is repeated, mirrored, on the other; linings and facings can be \
+linked copies (duplicate_linked, link_pieces). Check edges with walk_edges before sewing them notch by notch; \
+mark guides (guide_from_edge, place_guide) keep repeated marks in step. Call get_pattern first, render to look at shapes, and batch for \
 multi-step changes. Indices shift after inserting or removing points, pieces and seams; every edit \
 reply lists the updated pieces."
 )]

@@ -1,6 +1,6 @@
 //! What a drape viewport draws over the form: the garment, colored by
 //! strain or plain with the selected piece tinted, and its seams as ribbons
-//! facing the camera. A trimmed port of `drape_scene` in the egui app.
+//! facing the camera.
 
 use clothes3d_drape::glam::{Vec2, Vec3};
 use clothes3d_drape::render::{Scene, Vertex, linear};
@@ -104,8 +104,7 @@ fn ribbon(scene: &mut Scene, eye: Vec3, p: Vec3, q: Vec3, width: f32, color: [f3
     scene.indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
 }
 
-/// Gamma-space color in 0..1, mixed in gamma space like egui's
-/// `lerp_to_gamma`, so the two UIs tint alike.
+/// Gamma-space color in 0..1, mixed in gamma space.
 fn srgb(c: [u8; 3]) -> [f32; 3] {
     c.map(|c| c as f32 / 255.0)
 }

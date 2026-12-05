@@ -1604,7 +1604,7 @@ mod tests {
             end: OutlinePos::new(0, 1.0),
             forward: true,
         };
-        let seams = vec![Seam { a: leg(0), b: leg(1) }];
+        let seams = vec![Seam::new(leg(0), leg(1))];
         let pat = Pattern { pieces: vec![p], seams, ..Default::default() };
         let gm = mesh_pattern(&pat, &MeshOptions { edge_length: 10.0 });
         assert!(gm.stitches.len() > 10);
@@ -1633,10 +1633,10 @@ mod tests {
         // of the other, resting on the ground so only the seam moves them.
         let pat = Pattern {
             pieces: vec![rect(0.0, 0.0, 200.0, 200.0), rect(260.0, 0.0, 200.0, 200.0)],
-            seams: vec![Seam {
-                a: EdgeSpan { line: None, piece: 0, start: OutlinePos::new(1, 0.0), end: OutlinePos::new(1, 1.0), forward: true },
-                b: EdgeSpan { line: None, piece: 1, start: OutlinePos::new(3, 1.0), end: OutlinePos::new(3, 0.0), forward: false },
-            }],
+            seams: vec![Seam::new(
+                EdgeSpan { line: None, piece: 0, start: OutlinePos::new(1, 0.0), end: OutlinePos::new(1, 1.0), forward: true },
+                EdgeSpan { line: None, piece: 1, start: OutlinePos::new(3, 1.0), end: OutlinePos::new(3, 0.0), forward: false },
+            )],
             ..Default::default()
         };
         let setup = PieceSetup {
@@ -1760,10 +1760,10 @@ mod tests {
         // Two panels 300 mm apart in mid-air, sewn edge to edge.
         let pat = Pattern {
             pieces: vec![rect(0.0, 0.0, 200.0, 200.0), rect(500.0, 0.0, 200.0, 200.0)],
-            seams: vec![Seam {
-                a: EdgeSpan { line: None, piece: 0, start: OutlinePos::new(1, 0.0), end: OutlinePos::new(1, 1.0), forward: true },
-                b: EdgeSpan { line: None, piece: 1, start: OutlinePos::new(3, 1.0), end: OutlinePos::new(3, 0.0), forward: false },
-            }],
+            seams: vec![Seam::new(
+                EdgeSpan { line: None, piece: 0, start: OutlinePos::new(1, 0.0), end: OutlinePos::new(1, 1.0), forward: true },
+                EdgeSpan { line: None, piece: 1, start: OutlinePos::new(3, 1.0), end: OutlinePos::new(3, 0.0), forward: false },
+            )],
             ..Default::default()
         };
         let gm = mesh_pattern(&pat, &MeshOptions { edge_length: 20.0 });
@@ -1814,10 +1814,10 @@ mod tests {
         // off, sewn edge to edge.
         let pat = Pattern {
             pieces: vec![rect(0.0, 0.0, 200.0, 200.0), rect(500.0, 0.0, 200.0, 200.0)],
-            seams: vec![Seam {
-                a: EdgeSpan { line: None, piece: 0, start: OutlinePos::new(1, 0.0), end: OutlinePos::new(1, 1.0), forward: true },
-                b: EdgeSpan { line: None, piece: 1, start: OutlinePos::new(3, 1.0), end: OutlinePos::new(3, 0.0), forward: false },
-            }],
+            seams: vec![Seam::new(
+                EdgeSpan { line: None, piece: 0, start: OutlinePos::new(1, 0.0), end: OutlinePos::new(1, 1.0), forward: true },
+                EdgeSpan { line: None, piece: 1, start: OutlinePos::new(3, 1.0), end: OutlinePos::new(3, 0.0), forward: false },
+            )],
             ..Default::default()
         };
         let gm = mesh_pattern(&pat, &MeshOptions { edge_length: 20.0 });
@@ -1867,10 +1867,10 @@ mod tests {
         // The same panels either side of a ball in the way.
         let pat = Pattern {
             pieces: vec![rect(0.0, 0.0, 200.0, 200.0), rect(500.0, 0.0, 200.0, 200.0)],
-            seams: vec![Seam {
-                a: EdgeSpan { line: None, piece: 0, start: OutlinePos::new(1, 0.0), end: OutlinePos::new(1, 1.0), forward: true },
-                b: EdgeSpan { line: None, piece: 1, start: OutlinePos::new(3, 1.0), end: OutlinePos::new(3, 0.0), forward: false },
-            }],
+            seams: vec![Seam::new(
+                EdgeSpan { line: None, piece: 0, start: OutlinePos::new(1, 0.0), end: OutlinePos::new(1, 1.0), forward: true },
+                EdgeSpan { line: None, piece: 1, start: OutlinePos::new(3, 1.0), end: OutlinePos::new(3, 0.0), forward: false },
+            )],
             ..Default::default()
         };
         let gm = mesh_pattern(&pat, &MeshOptions { edge_length: 20.0 });
@@ -1888,10 +1888,10 @@ mod tests {
     fn closed_seams_need_no_closing() {
         let pat = Pattern {
             pieces: vec![rect(0.0, 0.0, 200.0, 200.0), rect(200.0, 0.0, 200.0, 200.0)],
-            seams: vec![Seam {
-                a: EdgeSpan { line: None, piece: 0, start: OutlinePos::new(1, 0.0), end: OutlinePos::new(1, 1.0), forward: true },
-                b: EdgeSpan { line: None, piece: 1, start: OutlinePos::new(3, 1.0), end: OutlinePos::new(3, 0.0), forward: false },
-            }],
+            seams: vec![Seam::new(
+                EdgeSpan { line: None, piece: 0, start: OutlinePos::new(1, 0.0), end: OutlinePos::new(1, 1.0), forward: true },
+                EdgeSpan { line: None, piece: 1, start: OutlinePos::new(3, 1.0), end: OutlinePos::new(3, 0.0), forward: false },
+            )],
             ..Default::default()
         };
         let mut c = build(&pat, 20.0, PieceSetup::default(), SimParams::default());

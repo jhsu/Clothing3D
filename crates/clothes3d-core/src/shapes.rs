@@ -61,9 +61,9 @@ fn build_rounded_rect_points(origin: Vec2, width: f64, height: f64, radius: f64)
             prev.kind = PointKind::Curve;
             prev.handle_out = Some(h_out);
         } else {
-            pts.push(Point { pos: start, kind: PointKind::Turn, handle_in: None, handle_out: Some(h_out), allowance: None });
+            pts.push(Point { pos: start, kind: PointKind::Turn, handle_in: None, handle_out: Some(h_out), allowance: None, ..Point::default() });
         }
-        pts.push(Point { pos: end, kind: PointKind::Turn, handle_in: Some(h_in), handle_out: None, allowance: None });
+        pts.push(Point { pos: end, kind: PointKind::Turn, handle_in: Some(h_in), handle_out: None, allowance: None, ..Point::default() });
     }
     // Check wrap-around coincidence between last and first point.
     if pts.len() >= 2 && (pts.last().unwrap().pos - pts[0].pos).length() < 1e-6 {
@@ -100,28 +100,28 @@ impl Piece {
                 kind: PointKind::Curve,
                 handle_in: Some(Vec2::new(0.0, -ky)),
                 handle_out: Some(Vec2::new(0.0, ky)),
-                allowance: None,
+                ..Point::default()
             },
             Point {
                 pos: Vec2::new(cx, cy + ry),
                 kind: PointKind::Curve,
                 handle_in: Some(Vec2::new(kx, 0.0)),
                 handle_out: Some(Vec2::new(-kx, 0.0)),
-                allowance: None,
+                ..Point::default()
             },
             Point {
                 pos: Vec2::new(cx - rx, cy),
                 kind: PointKind::Curve,
                 handle_in: Some(Vec2::new(0.0, ky)),
                 handle_out: Some(Vec2::new(0.0, -ky)),
-                allowance: None,
+                ..Point::default()
             },
             Point {
                 pos: Vec2::new(cx, cy - ry),
                 kind: PointKind::Curve,
                 handle_in: Some(Vec2::new(-kx, 0.0)),
                 handle_out: Some(Vec2::new(kx, 0.0)),
-                allowance: None,
+                ..Point::default()
             },
         ];
         Ok(Self { points, closed: true, ..Self::new(name) })
@@ -367,7 +367,7 @@ impl Pattern {
                 end: OutlinePos::new(seg_out, 0.0),
                 forward: false,
             };
-            self.seams.push(Seam { a, b });
+            self.seams.push(Seam::new(a, b));
         }
         self.symmetries.retain(|s| !s.touches(piece));
         Ok(())

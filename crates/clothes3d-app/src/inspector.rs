@@ -4,7 +4,8 @@
 //! drafting and drape settings sit on the Settings side.
 
 use clothes3d_core::curves::CurveEdit;
-use clothes3d_core::model::{DrapeForm, LineKind, Pattern, Piece, Placement3d, PointKind, Polycurve, Vec2};
+use clothes3d_core::model::{CutCorner, DrapeForm, LineKind, Pattern, Piece, Placement3d, PointKind, Polycurve, Vec2};
+use clothes3d_core::sewing::OutlinePos;
 use clothes3d_drape::FabricPreset;
 use rune::{El, ScrollSpec, col, el, row, spacer, text};
 use rune::tok::type_;
@@ -63,6 +64,8 @@ pub fn view(s: &State, overlays: &mut Vec<El>) -> El {
     let mut body = col().key(&format!("inspector-{shown}")).w_full().padding(theme::PAD + 4.0).gap(2.0).transition(crate::motion::replace());
     if settings {
         body = body.child(drafting(s)).child(drape(s)).child(agents(s));
+    } else if s.walk.is_some() && s.tool == crate::tools::Tool::Walk {
+        body = body.child(crate::walk::card(s));
     } else {
         body = body.child(match now {
             Subject::Pattern => pattern_card(s),
@@ -114,8 +117,9 @@ fn seams_to_check(s: &State) -> usize {
 
 /// Seam `i`'s two sides differ by more than the tolerance.
 fn over_tolerance(s: &State, i: usize) -> bool {
-    let [la, lb] = s.pattern.seams[i].spans().map(|sp| sp.length(&s.pattern.pieces));
-    (la - lb).abs() > s.settings.seam_tolerance
+    let seam = &s.pattern.seams[i];
+    let [la, lb] = seam.spans().map(|sp| sp.length(&s.pattern.pieces));
+    !seam.ease && (la - lb).abs() > s.settings.seam_tolerance
 }
 
 fn diff_color(s: &State, d: f64) -> rune::Color {
@@ -205,6 +209,7 @@ fn piece_card(s: &State, pi: usize, overlays: &mut Vec<El>) -> El {
     if piece.closed {
         body.extend(allowance(s, pi));
     }
+    body.extend(guides(s, pi));
     body.extend(transform(s));
     body.extend(segments(s, pi));
     ui::card(vec![pattern_crumb(), ui::here(&piece.name)], body)
@@ -308,26 +313,62 @@ fn placement_section(s: &State, pi: usize) -> Vec<El> {
     out
 }
 
-fn symmetry(s: &State, pi: usize) -> Option<El> {
+/// Links to other pieces (linked copies, mirror images) and halves; making
+/// a linked lining or linking to a piece of the same shape.
+fn symmetry(s: &State, pi: usize) -> Vec<El> {
     let pieces = &s.pattern.pieces;
-    let links: Vec<String> = s.pattern.symmetries.iter().filter(|m| m.touches(pi)).map(|m| {
+    let mut out = Vec::new();
+    for (k, m) in s.pattern.symmetries.iter().enumerate().filter(|(_, m)| m.touches(pi)) {
         let other = &pieces[if m.a == pi { m.b } else { m.a }].name;
-        match (m.is_halves(), m.axis().is_some()) {
+        let what = match (m.is_halves(), m.axis().is_some()) {
             (true, _) => "Linked halves".to_owned(),
             (false, true) => format!("Mirrors {other}"),
             (false, false) => format!("Copy of {other}"),
+        };
+        out.push(prop("Linked", value(what).truncate()));
+        if !m.is_halves() {
+            let own = m.own_allowance;
+            out.push(switch(&format!("own-allowance-{k}"), "Own seam allowance", own, move |s| {
+                s.edit(|p| p.symmetries[k].own_allowance = !own);
+            }));
         }
-    }).collect();
-    (!links.is_empty()).then(|| prop("Symmetry", hstack([value(links.join(", ")), link("unlink", "Unlink", State::unlink)])))
+    }
+    if s.pattern.is_linked(pi) {
+        out.push(prop("", link("unlink", "Unlink to edit apart", State::unlink)));
+    }
+    if pieces[pi].closed {
+        out.push(prop("Linked copy", hstack([
+            button("linked-copy", "Lining", move |s| s.duplicate_linked(pi, false)),
+            button("linked-mirror", "Mirrored", move |s| s.duplicate_linked(pi, true)),
+        ])));
+        // Pieces of the same shape it could be linked to.
+        let n = pieces[pi].points.len();
+        let same: Vec<usize> = (0..pieces.len())
+            .filter(|&j| j != pi && pieces[j].closed && pieces[j].points.len() == n && s.pattern.link_between(pi, j).is_none())
+            .take(4)
+            .collect();
+        if !same.is_empty() {
+            out.push(prop("Link to", hstack(same.into_iter().map(|j| {
+                link(&format!("link-to-{j}"), &s.pattern.pieces[j].name, move |s| s.link_to(pi, j))
+            }))));
+        }
+    }
+    out
 }
 
 fn allowance(s: &State, pi: usize) -> Vec<El> {
     let u = s.settings.lengths();
     let piece = &s.pattern.pieces[pi];
     let mut out = Vec::new();
+    let inset_w = if piece.seam_allowance > 0.0 { piece.seam_allowance } else { s.settings.seam_allowance };
+    let draft = prop("From cut line", hstack([
+        segmented("inset-corners", &["Keep", "Auto", "Bevel"], Some(s.inset_corners), |s, i| s.inset_corners = i),
+        ui::action("inset", &format!("Inset {}", u.format(inset_w)), true, "Take the outline as drawn to be the cut line: move it in by the allowance to make the sew line", move |s| s.inset_to_sew_line(pi, inset_w)),
+    ]));
     if !piece.has_allowance() {
         let w = s.settings.seam_allowance;
         out.push(prop("Allowance", button("add-allowance", &format!("Add {}", u.format(w)), move |s| s.set_allowance(pi, w))));
+        out.push(draft);
         return out;
     }
     out.push(prop("Allowance", hstack([
@@ -339,6 +380,7 @@ fn allowance(s: &State, pi: usize) -> Vec<El> {
         let t = if own == 1 { "1 segment has its own".to_string() } else { format!("{own} segments have their own") };
         out.push(prop(&t, link("reset-allowance", "Reset ↺", move |s| s.edit(|p| p.pieces[pi].clear_allowance_overrides()))));
     }
+    out.push(draft);
     out
 }
 
@@ -360,6 +402,65 @@ fn transform(s: &State) -> Vec<El> {
             action("unfold-sym", "Symmetric", can, if can { "Unfold and keep the halves linked (Shift+U)" } else { fold }, |s| s.unfold(true)),
         ])),
     ]
+}
+
+/// Mark guides placed on piece `pi`: each one's marks, editable (every
+/// placement follows), and the placement's direction.
+fn guides(s: &State, pi: usize) -> Vec<El> {
+    let placed = s.pattern.guides_on(pi);
+    if placed.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![section("MARK GUIDES", Some(placed.len().to_string()))];
+    for (g, k) in placed {
+        let guide = &s.pattern.guides[g];
+        let others = guide.placements.len() - 1;
+        out.push(row().w_full().min_h(theme::ROW_H).items_center().gap(6.0)
+            .child(text(guide.name.clone()).font(type_::BODY).color(theme::ink()))
+            .child(text(if others == 0 { "here only".to_string() } else { format!("+{others} more") }).font(type_::LABEL).color(theme::faint()))
+            .child(spacer())
+            .child(link(&format!("guide-flip-{g}-{k}"), "Flip", move |s| s.edit(|p| {
+                let pl = &mut p.guides[g].placements[k];
+                std::mem::swap(&mut pl.start, &mut pl.end);
+            })))
+            .child(link(&format!("guide-off-{g}-{k}"), "Remove", move |s| s.edit(|p| p.remove_guide_placement(g, k, false)))));
+        for (j, h) in guide.holes.iter().enumerate() {
+            out.push(prop(&format!("Hole {}", j + 1), hstack([
+                length(s, &format!("guide-{g}-hole-{j}-x"), h.x, move |s, v| s.edit(|p| p.guides[g].holes[j].x = v)),
+                length(s, &format!("guide-{g}-hole-{j}-y"), h.y, move |s, v| s.edit(|p| p.guides[g].holes[j].y = v)),
+            ])));
+        }
+        for (j, l) in guide.lines.iter().enumerate() {
+            let Some(&first) = l.first() else { continue };
+            out.push(prop(&format!("Line {}", j + 1), hstack([
+                length(s, &format!("guide-{g}-line-{j}-x"), first.x, move |s, v| s.edit(|p| shift_line(&mut p.guides[g].lines[j], Vec2::new(v - first.x, 0.0)))),
+                length(s, &format!("guide-{g}-line-{j}-y"), first.y, move |s, v| s.edit(|p| shift_line(&mut p.guides[g].lines[j], Vec2::new(0.0, v - first.y)))),
+            ])));
+        }
+    }
+    out.push(note("Along the edge, then in from it. Moving a guide's mark on any piece moves it everywhere."));
+    out
+}
+
+fn shift_line(line: &mut [Vec2], d: Vec2) {
+    for p in line {
+        *p = *p + d;
+    }
+}
+
+/// Mark guides along segment `seg` of piece `pi`: make one from the marks
+/// beside it, or place one here.
+fn guide_edge(s: &State, pi: usize, seg: usize) -> Vec<El> {
+    let (start, end) = (OutlinePos::new(seg, 0.0), OutlinePos::new(seg, 1.0));
+    let mut out = vec![section("MARK GUIDE", None)];
+    out.push(prop("New", button("guide-new", "From marks here", move |s| s.new_guide(pi, start, end))));
+    for (g, guide) in s.pattern.guides.iter().enumerate() {
+        out.push(prop(&guide.name, hstack([
+            button(&format!("guide-place-{g}"), "Place →", move |s| s.place_guide(g, pi, start, end)),
+            button(&format!("guide-place-rev-{g}"), "← Place", move |s| s.place_guide(g, pi, end, start)),
+        ])));
+    }
+    out
 }
 
 /// Seam badges `(tag, seam)` along segment `seg` of piece `pi`.
@@ -444,6 +545,9 @@ fn segment_card(s: &State, pi: usize, seg: usize) -> El {
         body.push(prop("Allowance", hstack(items)));
     }
     body.extend(sewn_to(s, pi, seg));
+    if piece.closed {
+        body.extend(guide_edge(s, pi, seg));
+    }
     ui::card(vec![pattern_crumb(), piece_crumb(s, pi), ui::here(&format!("s{seg}"))], body)
 }
 
@@ -722,6 +826,10 @@ fn point_card(s: &State, r: PointRef) -> El {
     ];
     if r.line.is_none() {
         if piece.closed && p.kind == PointKind::Turn {
+            let chosen = CutCorner::ALL.iter().position(|&c| c == p.corner);
+            body.push(prop("Cut corner", segmented("cut-corner", &["Auto", "Sharp", "Bevel"], chosen, move |s, i| {
+                s.edit(|pat| pat.pieces[r.piece].points[r.point].corner = CutCorner::ALL[i]);
+            })));
             let radius = s.settings.reshape_amount.max(5.0);
             body.push(prop("Corner", hstack([
                 button("fillet-corner", "Fillet", move |s| try_edit(s, |p| p.fillet_corner(r.piece, r.point, radius))),
@@ -812,7 +920,13 @@ fn seam_card(s: &State, i: usize) -> El {
         };
         body.push(prop(&format!("{label} · {on}"), value(u.format(len))));
     }
-    body.push(prop("Difference", colored(u.number(la - lb), diff_color(s, la - lb))));
+    body.push(prop("Difference", colored(u.number(la - lb), if seam.ease { theme::muted() } else { diff_color(s, la - lb) })));
+    body.push(switch("seam-ease", "Intentional ease", seam.ease, move |s| s.edit(|p| p.seams[i].ease = !p.seams[i].ease)));
+    body.push(prop("Notches", button("seam-walk", "Walk this seam", move |s| {
+        let seam = s.pattern.seams[i];
+        s.set_tool(crate::tools::Tool::Walk);
+        s.walk = Some(crate::walk::Walk { replaces: Some(i), ..crate::walk::Walk::new(seam.a, seam.b) });
+    })));
     let b_closed = pieces[seam.b.piece].closed;
     body.push(prop("Edge B", hstack([
         button("seam-flip", "Flip", move |s| s.edit(|p| p.seams[i].b = p.seams[i].b.reversed())),
@@ -909,7 +1023,7 @@ fn seam_list(s: &State, only: Option<usize>) -> El {
                 .child(ui::pill((i + 1).to_string(), theme::seam(i)))
                 .child(text(format!("{} ↔ {}", pieces[seam.a.piece].name, pieces[seam.b.piece].name)).font(type_::BODY).color(theme::ink()).truncate())
                 .child(spacer())
-                .child(colored(u.number(la - lb), diff_color(s, la - lb))),
+                .child(colored(u.number(la - lb), if seam.ease { theme::muted() } else { diff_color(s, la - lb) })),
         );
     }
     c

@@ -152,7 +152,7 @@ fn splitting_a_pane_adds_a_viewport_with_its_own_camera() {
 }
 
 /// Frame times on the stress pattern (2,560 points, 40 selected). Run with
-/// `cargo test -p clothes3d-rune --release -- --ignored --nocapture stress`.
+/// `cargo test -p clothes3d --release -- --ignored --nocapture stress`.
 #[test]
 #[ignore]
 fn stress_frame_times() {
@@ -746,14 +746,14 @@ fn agents_edit_through_the_host_as_one_undo_step() {
 #[test]
 fn the_window_title_marks_unsaved_changes_until_undone() {
     let mut rt = runtime();
-    assert_eq!(rt.state.shown_title, "Untitled — clothes3d (Rune)");
+    assert_eq!(rt.state.shown_title, "Untitled — clothes3d");
     let from = window_at(&rt, outline(0, 0).get(&rt.state.pattern).pos);
     drag(&mut rt, from, (from.0 + 37.0, from.1 + 23.0));
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.shown_title, "Untitled • — clothes3d (Rune)");
+    assert_eq!(rt.state.shown_title, "Untitled • — clothes3d");
     undo(&mut rt);
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.shown_title, "Untitled — clothes3d (Rune)");
+    assert_eq!(rt.state.shown_title, "Untitled — clothes3d");
 }
 
 
@@ -1136,4 +1136,118 @@ fn the_inspector_cuts_a_piece_from_a_fabric_preset_and_undo_takes_it_back() {
     assert_eq!(rt.state.pattern.fabric_of(0).map(|f| f.name.as_str()), Some("Denim"));
     undo(&mut rt);
     assert!(rt.state.pattern.fabric_of(0).is_none() && rt.state.pattern.fabrics.is_empty());
+}
+
+/// Two 100-wide panels beside each other, the left 300 tall with notches
+/// 100 and 200 up its right side, the right 320 tall with notches 110 and
+/// 210 up its left side: the middle span matches, the outer ones don't.
+fn walk_pattern() -> Pattern {
+    use clothes3d_core::model::{Notch, Point};
+    use clothes3d_core::sewing::OutlinePos;
+    let rect = |name: &str, x: f64, h: f64| {
+        let mut p = Piece::new(name);
+        for (px, py) in [(x, 0.0), (x + 100.0, 0.0), (x + 100.0, h), (x, h)] {
+            p.points.push(Point::turn(Vec2::new(px, py)));
+        }
+        p.closed = true;
+        p
+    };
+    let mut a = rect("Back", 0.0, 300.0);
+    a.notches = vec![Notch { at: OutlinePos::new(1, 1.0 / 3.0) }, Notch { at: OutlinePos::new(1, 2.0 / 3.0) }];
+    let mut b = rect("Front", 200.0, 320.0);
+    b.notches = vec![Notch { at: OutlinePos::new(3, 210.0 / 320.0) }, Notch { at: OutlinePos::new(3, 110.0 / 320.0) }];
+    let mut pat = Pattern { pieces: vec![a, b], ..Pattern::default() };
+    pat.assign_piece_ids();
+    pat
+}
+
+fn with_pattern(pat: Pattern) -> Runtime<State> {
+    let mut rt = runtime();
+    rt.update(move |s, _| {
+        s.pattern = pat;
+        s.after_history();
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    rt
+}
+
+#[test]
+fn walking_two_edges_shows_each_span_and_sews_one_seam_per_span() {
+    let mut rt = with_pattern(walk_pattern());
+    key(&mut rt, rune::Key::Text("w".into()), rune::Mods::default());
+    assert_eq!(rt.state.tool, tools::Tool::Walk);
+    // Up Back's right side, then up Front's left side (which runs down).
+    for (pi, seg, t) in [(0, 1, 0.0), (0, 1, 1.0), (1, 3, 1.0), (1, 3, 0.0)] {
+        let at = on_edge(&rt, pi, seg, t);
+        click(&mut rt, at);
+    }
+    let w = rt.state.walk.clone().expect("walking");
+    let walk = w.run(&rt.state);
+    assert_eq!(walk.spans.len(), 3);
+    assert!(walk.spans[1].within_tolerance && !walk.spans[0].within_tolerance, "{:?}", walk.spans);
+
+    // Ease on the first span, match the last, then sew.
+    press_key(&mut rt, "walk-ease-0");
+    assert!(rt.state.walk.as_ref().unwrap().ease[0]);
+    press_key(&mut rt, "walk-fix-a-2");
+    let walk = rt.state.walk.as_ref().unwrap().run(&rt.state);
+    assert!(walk.spans[2].within_tolerance, "{:?}", walk.spans[2]);
+    assert!(walk.spans[1].within_tolerance, "the crown kept its length");
+    key(&mut rt, rune::Key::Enter, rune::Mods::default());
+    assert!(rt.state.walk.is_none());
+    assert_eq!(rt.state.pattern.seams.len(), 3);
+    assert!(rt.state.pattern.seams[0].ease);
+    assert_eq!(rt.state.sel.seams.len(), 3);
+}
+
+#[test]
+fn a_linked_lining_and_drafting_from_the_cut_line_from_the_piece_card() {
+    let mut rt = with_pattern(walk_pattern());
+    rt.update(|s, _| s.sel = Selection::piece(0));
+    rt.frame(1.0 / 60.0);
+    press_key(&mut rt, "linked-copy");
+    assert_eq!(rt.state.pattern.pieces.len(), 3);
+    assert_eq!(rt.state.pattern.symmetries.len(), 1);
+    assert_eq!(rt.state.sel.piece, Some(2), "the lining is selected");
+
+    // Drafted from its cut line, the lining's outline moves in; the
+    // original follows (shapes are linked) but keeps no allowance.
+    rt.frame(1.0 / 60.0);
+    press_key(&mut rt, "inset");
+    let p = &rt.state.pattern;
+    let w = p.pieces[2].seam_allowance;
+    assert!(w > 0.0);
+    let lining_min = p.pieces[2].bounds().unwrap().0;
+    assert!((p.pieces[0].bounds().unwrap().0 - Vec2::new(w, w)).length() < 1e-6, "the main piece follows the shape");
+    assert_eq!(p.pieces[0].seam_allowance, 0.0, "but keeps its own allowance");
+    assert!(lining_min.y > 0.0);
+}
+
+#[test]
+fn a_mark_guide_is_made_on_one_strap_and_placed_on_the_other() {
+    let mut pat = walk_pattern();
+    pat.pieces[0].drill_holes = vec![Vec2::new(20.0, 280.0)];
+    let mut rt = with_pattern(pat);
+    // Back's left edge (segment 3, running down from the top).
+    rt.update(|s, _| s.sel.select_segment(0, 3, false));
+    rt.frame(1.0 / 60.0);
+    press_key(&mut rt, "guide-new");
+    assert_eq!(rt.state.pattern.guides.len(), 1);
+    assert_eq!(rt.state.pattern.guides[0].holes.len(), 1);
+    // Front's right edge runs up: place the guide from its top.
+    rt.update(|s, _| s.sel.select_segment(1, 1, false));
+    rt.frame(1.0 / 60.0);
+    press_key(&mut rt, "guide-place-rev-0");
+    let front = &rt.state.pattern.pieces[1];
+    assert!(front.drill_holes.iter().any(|h| (*h - Vec2::new(280.0, 300.0)).length() < 1e-6), "{:?}", front.drill_holes);
+
+    // Moving the hole on Back moves it on Front.
+    rt.update(|s, _| {
+        s.checkpoint();
+        s.pattern.pieces[0].drill_holes[0] = Vec2::new(30.0, 270.0);
+        s.edited();
+    });
+    let front = &rt.state.pattern.pieces[1];
+    assert!(front.drill_holes.iter().any(|h| (*h - Vec2::new(270.0, 290.0)).length() < 1e-6), "{:?}", front.drill_holes);
 }

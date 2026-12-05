@@ -1,6 +1,5 @@
 //! Everything the app can do, as commands: run from the command palette
 //! (Ctrl+K), from keyboard shortcuts, and from the toolbar and inspector.
-//! The same list, labels and keys as the egui app.
 
 use rune::tok::type_;
 use rune::{El, Key, KeyEvent, TextEdit, Tx, col, el, row, spacer, text};
@@ -66,6 +65,7 @@ pub const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::Tool(Tool::SelectSeam), "Select seam tool", "V"),
     (Command::Tool(Tool::Sew), "Free sewing tool", "S"),
     (Command::Tool(Tool::SewMany), "M:N sewing tool", "M"),
+    (Command::Tool(Tool::Walk), "Walk edges notch by notch", "W"),
     (Command::ToggleMode, "Switch pattern / sewing mode", "Tab"),
     (Command::ClosePiece, "Close piece or line being drawn", "Enter"),
     (Command::Undo, "Undo", "Ctrl+Z"),
@@ -306,9 +306,10 @@ pub fn on_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
                 s.finish_drawing(false);
             } else if s.dart.is_some() {
                 s.dart = None;
-            } else if !matches!(s.sew, crate::sew::SewState::Idle) || !s.sew_many.is_empty() {
+            } else if !matches!(s.sew, crate::sew::SewState::Idle) || !s.sew_many.is_empty() || s.walk.is_some() {
                 s.sew = Default::default();
                 s.sew_many = Default::default();
+                s.walk = None;
             } else {
                 s.sel.clear();
             }
@@ -318,6 +319,10 @@ pub fn on_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
             s.checkpoint();
             s.finish_drawing(s.tool == Tool::Draw);
             s.drop_unchanged_checkpoint();
+            return true;
+        }
+        Key::Enter if s.tool == Tool::Walk && s.walk.is_some() => {
+            crate::walk::sew(s);
             return true;
         }
         Key::Enter if s.tool == Tool::SewMany => {

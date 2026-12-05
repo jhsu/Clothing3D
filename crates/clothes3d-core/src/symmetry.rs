@@ -34,6 +34,10 @@ pub struct Symmetry {
     pub pairs: Vec<usize>,
     /// Whether `b`'s outline runs the opposite way to `a`'s (always for halves).
     pub reversed: bool,
+    /// Each piece keeps its own seam allowance (piece default and per-segment
+    /// widths) instead of sharing it, e.g. a lining cut with a narrower one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_allowance: bool,
 }
 
 impl Symmetry {
@@ -110,6 +114,48 @@ fn mirrored(p: &Point, map: &Isometry, reversed: bool, target: Point) -> Point {
     Point { pos: map.apply(p.pos), kind: p.kind, handle_in, handle_out, ..target }
 }
 
+/// The isometry best mapping `src` onto `dst` point for point (least
+/// squares), a reflection when `flipped`. `None` if `src` has no extent.
+fn fit_isometry(src: &[Vec2], dst: &[Vec2], flipped: bool) -> Option<Isometry> {
+    let flip = if flipped { Isometry { x: Vec2::new(-1.0, 0.0), ..Isometry::IDENTITY } } else { Isometry::IDENTITY };
+    let src: Vec<Vec2> = src.iter().map(|&p| flip.linear(p)).collect();
+    let mean = |v: &[Vec2]| v.iter().fold(Vec2::default(), |acc, &p| acc + p) * (1.0 / v.len() as f64);
+    let (cs, cd) = (mean(&src), mean(dst));
+    let (mut dot, mut cross) = (0.0, 0.0);
+    for (&p, &q) in src.iter().zip(dst) {
+        let (p, q) = (p - cs, q - cd);
+        dot += p.dot(q);
+        cross += p.x * q.y - p.y * q.x;
+    }
+    if dot.abs() + cross.abs() < 1e-12 {
+        return None;
+    }
+    let (sin, cos) = cross.atan2(dot).sin_cos();
+    let rot = Isometry { x: Vec2::new(cos, sin), y: Vec2::new(-sin, cos), t: Vec2::default() };
+    let linear = flip.then(&rot);
+    // `cs` is the flipped centroid; `rot` takes it onto `cd`.
+    Some(Isometry { t: cd - rot.linear(cs), ..linear })
+}
+
+/// The largest distance (mm) between `b`'s points and handles (as drawn,
+/// automatic ones included) and the images of their partners on `a` under
+/// `link`; infinite where a corner meets a smooth point.
+fn link_error(a: &Piece, b: &Piece, link: &Symmetry) -> f64 {
+    let mut worst: f64 = 0.0;
+    for (i, p) in a.points.iter().enumerate() {
+        let j = link.pairs[i];
+        let q = &b.points[j];
+        if p.kind != q.kind {
+            return f64::INFINITY;
+        }
+        worst = worst.max((link.map.apply(p.pos) - q.pos).length());
+        let (hin, hout) = (link.map.linear(a.in_handle(i)), link.map.linear(a.out_handle(i)));
+        let (hin, hout) = if link.reversed { (hout, hin) } else { (hin, hout) };
+        worst = worst.max((hin - b.in_handle(j)).length()).max((hout - b.out_handle(j)).length());
+    }
+    worst
+}
+
 impl Pattern {
     /// Drop links that no longer fit their pieces, e.g. after points were
     /// added to or removed from one side only.
@@ -161,6 +207,7 @@ impl Pattern {
             map: Isometry::mirror(fa, fb),
             pairs: (0..n).map(|i| (n - i) % n).collect(),
             reversed: true,
+            own_allowance: false,
         });
         Ok(())
     }
@@ -169,20 +216,92 @@ impl Pattern {
     /// the two, so that later edits to either are mirrored onto the other.
     /// Returns the copy's index.
     pub fn duplicate_mirrored(&mut self, piece: usize) -> usize {
+        let copy = self.duplicate_linked(piece, true, false);
+        self.pieces[copy].name = format!("{} mirrored", self.pieces[piece].name);
+        copy
+    }
+
+    /// Copy `piece` next to the original (flipped left-right when
+    /// `mirrored`) and link the two: later edits to the outline, curves,
+    /// notches, internal lines, drill holes and grain of either are repeated
+    /// on the other. Fabric, 3D placement and pins are always the copy's
+    /// own; with `own_allowance` so is its seam allowance. Use it for
+    /// linings and facings. Returns the copy's index.
+    pub fn duplicate_linked(&mut self, piece: usize, mirrored: bool, own_allowance: bool) -> usize {
         let shift = Isometry::translation(self.duplicate_offset(piece));
         let copy = self.duplicate_piece(piece);
-        let flip = self.pieces[copy].flipping(true);
-        self.pieces[copy].transform(&flip);
-        self.pieces[copy].name = format!("{} mirrored", self.pieces[piece].name);
+        let map = if mirrored {
+            let flip = self.pieces[copy].flipping(true);
+            self.pieces[copy].transform(&flip);
+            shift.then(&flip)
+        } else {
+            shift
+        };
+        self.pieces[copy].name = format!("{} linked", self.pieces[piece].name);
         let n = self.pieces[piece].points.len();
-        self.symmetries.push(Symmetry {
-            a: piece,
-            b: copy,
-            map: shift.then(&flip),
-            pairs: (0..n).collect(),
-            reversed: false,
-        });
+        self.symmetries.push(Symmetry { a: piece, b: copy, map, pairs: (0..n).collect(), reversed: false, own_allowance });
         copy
+    }
+
+    /// Link two existing pieces with the same shape, such as a main piece
+    /// and its lining drafted separately: `b` must be `a` moved, turned or
+    /// flipped, point for point (starting anywhere, running either way),
+    /// within `tolerance` mm. Fails without changing anything otherwise.
+    pub fn link_pieces(&mut self, a: usize, b: usize, own_allowance: bool, tolerance: f64) -> Result<(), String> {
+        if a == b || a >= self.pieces.len() || b >= self.pieces.len() {
+            return Err("pick two different pieces".into());
+        }
+        let (pa, pb) = (&self.pieces[a], &self.pieces[b]);
+        let n = pa.points.len();
+        if pb.points.len() != n || pa.closed != pb.closed || n < 2 {
+            return Err(format!(
+                "{:?} has {} points and {:?} has {}: linked pieces need the same points",
+                pa.name,
+                n,
+                pb.name,
+                pb.points.len()
+            ));
+        }
+        let mut best: Option<(f64, Symmetry)> = None;
+        for reversed in [false, true] {
+            for shift in 0..if pa.closed { n } else { 1 } {
+                let pairs: Vec<usize> = (0..n)
+                    .map(|i| match (pa.closed, reversed) {
+                        (true, true) => (shift + n - i) % n,
+                        (true, false) => (shift + i) % n,
+                        (false, true) => n - 1 - i,
+                        (false, false) => i,
+                    })
+                    .collect();
+                for flipped in [false, true] {
+                    let src: Vec<Vec2> = pa.points.iter().map(|p| p.pos).collect();
+                    let dst: Vec<Vec2> = pairs.iter().map(|&j| pb.points[j].pos).collect();
+                    let Some(map) = fit_isometry(&src, &dst, flipped) else { continue };
+                    let link = Symmetry { a, b, map, pairs: pairs.clone(), reversed, own_allowance };
+                    let err = link_error(pa, pb, &link);
+                    if best.as_ref().is_none_or(|(e, _)| err < *e) {
+                        best = Some((err, link));
+                    }
+                }
+            }
+        }
+        match best {
+            Some((err, link)) if err <= tolerance => {
+                self.symmetries.retain(|s| !(s.touches(a) && s.touches(b) && !s.is_halves()));
+                self.symmetries.push(link);
+                Ok(())
+            }
+            Some((err, _)) => Err(format!(
+                "{:?} and {:?} differ by up to {err:.2} mm: they aren't copies of each other",
+                pa.name, pb.name
+            )),
+            None => Err("the pieces have no length to compare".into()),
+        }
+    }
+
+    /// The link between `a` and `b` (not the halves of one piece), if any.
+    pub fn link_between(&self, a: usize, b: usize) -> Option<usize> {
+        self.symmetries.iter().position(|s| !s.is_halves() && s.touches(a) && s.touches(b))
     }
 
     // ------------------------------------------------------ whole pieces
@@ -330,7 +449,7 @@ impl Pattern {
         let mut queue = VecDeque::from([src]);
         while let Some((pi, seg)) = queue.pop_front() {
             let width = self.pieces[pi].points[seg].allowance;
-            for s in &self.symmetries {
+            for s in self.symmetries.iter().filter(|s| !s.own_allowance) {
                 let Some((to, t)) = s.partner_segment(&self.pieces, pi, seg) else { continue };
                 let target = &mut self.pieces[to].points[t].allowance;
                 if *target != width {
@@ -349,7 +468,7 @@ impl Pattern {
         let mut changed = false;
         for _ in 0..self.symmetries.len() {
             let mut pass = false;
-            for s in self.symmetries.iter().filter(|s| !s.is_halves()) {
+            for s in self.symmetries.iter().filter(|s| !s.is_halves() && !s.own_allowance) {
                 let (wa, wb) = (self.pieces[s.a].seam_allowance, self.pieces[s.b].seam_allowance);
                 if wa == wb {
                     continue;
@@ -742,5 +861,96 @@ mod tests {
         let json = serde_json::to_string(&pat).unwrap();
         assert_eq!(serde_json::from_str::<Pattern>(&json).unwrap(), pat);
         assert!(!serde_json::to_string(&half()).unwrap().contains("symmetries"));
+    }
+
+    #[test]
+    fn linked_copy_shares_shape_but_keeps_its_own_allowance_fabric_and_pose() {
+        let mut pat = half();
+        pat.pieces[0].seam_allowance = 10.0;
+        pat.pieces[0].notches.push(crate::model::Notch { at: crate::sewing::OutlinePos::new(0, 0.5) });
+        let lining = pat.duplicate_linked(0, false, true);
+        assert_eq!(pat.pieces[lining].name, "front linked");
+        assert!(pat.symmetries[0].axis().is_none(), "a plain copy, not a mirror image");
+
+        // The lining's own allowance, fabric and pose stay put.
+        pat.pieces[lining].seam_allowance = 6.0;
+        pat.pieces[lining].fabric = Some(7);
+        let before = pat.clone();
+        pat.pieces[0].points[2].pos = Vec2::new(90.0, 130.0);
+        pat.pieces[0].seam_allowance = 12.0;
+        pat.mirror_changes(&before, Some((0, 2)));
+        let shift = pat.pieces[lining].points[0].pos - pat.pieces[0].points[0].pos;
+        assert!(close(pat.pieces[lining].points[2].pos, Vec2::new(90.0, 130.0) + shift));
+        assert_eq!(pat.pieces[lining].seam_allowance, 6.0);
+        assert_eq!(pat.pieces[lining].fabric, Some(7));
+
+        // Notches carry over.
+        let before = pat.clone();
+        pat.pieces[0].notches.push(crate::model::Notch { at: crate::sewing::OutlinePos::new(1, 0.25) });
+        pat.mirror_changes(&before, None);
+        assert_eq!(pat.pieces[lining].notches.len(), 2);
+
+        // Unlinked, they diverge.
+        pat.unlink(lining);
+        let before = pat.clone();
+        pat.pieces[0].points[2].pos = Vec2::new(80.0, 130.0);
+        pat.mirror_changes(&before, Some((0, 2)));
+        assert!(close(pat.pieces[lining].points[2].pos, Vec2::new(90.0, 130.0) + shift));
+    }
+
+    #[test]
+    fn link_pieces_finds_moved_turned_and_mirrored_copies() {
+        let base = half();
+        for (turn, flip, start) in [(0.0, false, 0), (35.0, false, 2), (0.0, true, 1), (120.0, true, 3)] {
+            let mut pat = base.clone();
+            let mut copy = pat.pieces[0].clone();
+            copy.points.rotate_left(start);
+            if flip {
+                let f = copy.flipping(true);
+                copy.transform(&f);
+                copy.points.reverse();
+            }
+            let r = copy.rotation(turn);
+            copy.transform(&r);
+            copy.translate(Vec2::new(400.0, 50.0));
+            pat.pieces.push(copy);
+            pat.link_pieces(0, 1, true, 0.01).unwrap();
+            let before = pat.clone();
+            pat.pieces[0].points[1].pos.x += 7.0;
+            pat.mirror_changes(&before, Some((0, 1)));
+            let link = &pat.symmetries[0];
+            let j = link.pairs[1];
+            assert!(close(pat.pieces[1].points[j].pos, link.map.apply(pat.pieces[0].points[1].pos)), "turn {turn} flip {flip}");
+        }
+        // Different shapes don't link.
+        let mut pat = base.clone();
+        let mut other = pat.pieces[0].clone();
+        other.points[1].pos.x += 5.0;
+        pat.pieces.push(other);
+        assert!(pat.link_pieces(0, 1, false, 0.01).is_err());
+        assert!(pat.symmetries.is_empty());
+    }
+
+    #[test]
+    fn cozy_bopeep_main_and_lining_link() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../patterns/CozyBopeepbySoftySupply/Cozy Bopeep by Softy Supply/Cozy Bopeep - Size B - Small Visor Assembly.json"
+        );
+        let Ok(json) = std::fs::read_to_string(path) else { return };
+        let mut pat: Pattern = serde_json::from_str(&json).unwrap();
+        // Main and lining, visor top and underside, left and right tie: mirror images.
+        for (a, b) in [(0, 1), (2, 3), (4, 5), (6, 7)] {
+            pat.link_pieces(a, b, true, 0.05).unwrap();
+            assert!(pat.symmetries.last().unwrap().axis().is_some());
+        }
+        // Reshaping the main back hood reshapes its lining, which keeps its allowance.
+        pat.pieces[1].seam_allowance = 6.0;
+        let before = pat.clone();
+        pat.pieces[0].points[3].pos.y += 4.0;
+        pat.mirror_changes(&before, Some((0, 3)));
+        let link = &pat.symmetries[0];
+        assert!(close(pat.pieces[1].points[link.pairs[3]].pos, link.map.apply(pat.pieces[0].points[3].pos)));
+        assert_eq!(pat.pieces[1].seam_allowance, 6.0);
     }
 }

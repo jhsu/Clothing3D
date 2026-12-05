@@ -1,8 +1,7 @@
 //! The pattern tools (drawing pieces and internal lines, inserting points,
 //! adding darts, bending edges), their previews, typed lengths, and the
-//! history every edit goes through. Each tool calls the same core function
-//! as the egui app's tool of the same name; the sewing tools are in
-//! [`crate::sew`].
+//! history every edit goes through. The sewing tools are in [`crate::sew`]
+//! and [`crate::walk`].
 
 use clothes3d_core::annotate::{About, Annotation, SpotName, Tone};
 use clothes3d_core::curves::CurveEdit;
@@ -30,11 +29,12 @@ pub enum Tool {
     SelectSeam,
     Sew,
     SewMany,
+    Walk,
 }
 
 impl Tool {
     pub const PATTERN: [Tool; 8] = [Tool::Select, Tool::Curve, Tool::Draw, Tool::AddPoint, Tool::Line, Tool::Dart, Tool::Notch, Tool::DrillHole];
-    pub const SEWING: [Tool; 3] = [Tool::SelectSeam, Tool::Sew, Tool::SewMany];
+    pub const SEWING: [Tool; 4] = [Tool::SelectSeam, Tool::Sew, Tool::SewMany, Tool::Walk];
 
     pub fn sewing(self) -> bool {
         Tool::SEWING.contains(&self)
@@ -53,6 +53,7 @@ impl Tool {
             Tool::SelectSeam => "Seams",
             Tool::Sew => "Sew",
             Tool::SewMany => "Sew M:N",
+            Tool::Walk => "Walk",
         }
     }
 
@@ -70,6 +71,7 @@ impl Tool {
             Tool::DrillHole => "d",
             Tool::Sew => "s",
             Tool::SewMany => "m",
+            Tool::Walk => "w",
         }
     }
 
@@ -99,6 +101,7 @@ impl Tool {
             Tool::SelectSeam => "Click a seam to select it (Shift adds) · drag a box across seams · Del removes",
             Tool::Sew => crate::sew::hint(s),
             Tool::SewMany => crate::sew::many_hint(s),
+            Tool::Walk => crate::walk::hint(s),
         }
     }
 }
@@ -122,7 +125,7 @@ impl Family {
     ];
     pub const SEWING: &'static [Family] = &[
         Family { id: "seams", label: "Seams", tools: &[Tool::SelectSeam] },
-        Family { id: "sew", label: "Sew", tools: &[Tool::Sew, Tool::SewMany] },
+        Family { id: "sew", label: "Sew", tools: &[Tool::Sew, Tool::SewMany, Tool::Walk] },
     ];
 
     /// The families of the current mode's toolbar.
@@ -215,6 +218,7 @@ impl State {
         (self.drawing, self.dart, self.drag, self.snapped) = (None, None, None, None);
         self.sew = Default::default();
         self.sew_many = Default::default();
+        self.walk = None;
         self.sel.validate(&self.pattern);
         self.send_pattern();
     }
@@ -231,6 +235,9 @@ impl State {
         self.typed.clear();
         self.sew = Default::default();
         self.sew_many = Default::default();
+        if tool != Tool::Walk {
+            self.walk = None;
+        }
     }
 
     /// End the path being drawn, closing it if asked and it has 3+ points;
@@ -392,7 +399,7 @@ pub fn hover_note(s: &State, plan: Plan, at: [f32; 2]) -> Option<Annotation> {
             let w = plan.to_world(at);
             piece_at(p, w).map(|_| Annotation::new(Tone::Neutral, w, "Drill hole", About::Spot))
         }
-        Tool::Sew | Tool::SewMany => crate::sew::readout(s, plan, at).map(|(text, tone)| Annotation::new(tone, plan.to_world(at), text, About::Spot)),
+        Tool::Sew | Tool::SewMany | Tool::Walk => crate::sew::readout(s, plan, at).map(|(text, tone)| Annotation::new(tone, plan.to_world(at), text, About::Spot)),
         _ => None,
     }
 }
@@ -744,6 +751,8 @@ pub fn preview(s: &State, pane: usize, plan: Plan, mut shape: Shape) -> Shape {
             shape = ring(shape, c, 4.0);
         }
         Tool::Sew | Tool::SewMany => shape = crate::sew::preview(s, plan, at, shape),
+        Tool::Walk if s.walk.is_some() => shape = crate::walk::preview(s, plan, shape),
+        Tool::Walk => shape = crate::sew::preview(s, plan, at, shape),
         Tool::Select | Tool::Curve | Tool::SelectSeam => {}
     }
     // A spot the tool can't use is ringed in amber.

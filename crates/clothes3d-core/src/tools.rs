@@ -159,7 +159,7 @@ impl Pattern {
             end: OutlinePos::new(0, 1.0),
             forward: true,
         };
-        self.seams.push(Seam { a: leg(first), b: leg(first + 1) });
+        self.seams.push(Seam::new(leg(first), leg(first + 1)));
         Ok([first, first + 1])
     }
 
@@ -250,7 +250,7 @@ impl Pattern {
             let at = OutlinePos::new(k, 0.0);
             let parts = [EdgeSpan { end: at, ..mine }, EdgeSpan { start: at, ..mine }];
             for s in sew_proportionally(&self.pieces, &parts, &[theirs]) {
-                self.seams.push(if side == 0 { s } else { Seam { a: s.b, b: s.a } });
+                self.seams.push(if side == 0 { s } else { Seam::with_ease(s.b, s.a, s.ease) });
             }
         }
     }
@@ -383,7 +383,7 @@ impl Pattern {
                 end: OutlinePos::new(count - 1, 1.0),
                 forward: true,
             };
-            self.seams.push(Seam { a: edge(piece, len_a, na).reversed(), b: edge(new, len_b, nb) });
+            self.seams.push(Seam::new(edge(piece, len_a, na).reversed(), edge(new, len_b, nb)));
         }
         self.symmetries.retain(|s| !s.touches(piece));
         self.assign_piece_ids();
@@ -643,7 +643,7 @@ mod tests {
         pat.pieces.push(other);
         // The left side, crossing the cut, sewn to the other piece's right side.
         let side = |piece, seg| EdgeSpan { piece, line: None, start: OutlinePos::new(seg, 0.0), end: OutlinePos::new(seg, 1.0), forward: true };
-        pat.seams.push(Seam { a: side(0, 3), b: side(1, 1).reversed() });
+        pat.seams.push(Seam::new(side(0, 3), side(1, 1).reversed()));
         pat.pieces[0].drill_holes = vec![Vec2::new(50.0, 20.0), Vec2::new(50.0, 150.0)];
         pat.pieces[0].arrangement = Some(crate::model::Arrangement::at("front"));
         let new = pat.cut_along_line(0, 0, true).unwrap();
@@ -688,7 +688,7 @@ mod tests {
         let ids: Vec<u32> = pat.pieces[0].internals.iter().map(|l| l.id).collect();
         let on = |line: u32, seg: usize| EdgeSpan { piece: 0, line: Some(line), start: OutlinePos::new(seg, 0.0), end: OutlinePos::new(seg, 1.0), forward: true };
         let top = EdgeSpan { piece: 1, line: None, start: OutlinePos::new(2, 0.0), end: OutlinePos::new(2, 1.0), forward: true };
-        pat.seams = vec![Seam { a: on(ids[1], 0), b: top }, Seam { a: on(ids[0], 0), b: top }];
+        pat.seams = vec![Seam::new(on(ids[1], 0), top), Seam::new(on(ids[0], 0), top)];
         let before: Vec<Vec<Vec2>> = pat.seams.iter().map(|s| s.a.polyline(&pat.pieces)).collect();
         let new = pat.cut_along_line(0, 0, false).unwrap();
         let (a, b) = (&pat.pieces[0], &pat.pieces[new]);
@@ -722,7 +722,7 @@ mod tests {
         // The bottom edge, sewn to itself reversed, follows its points.
         let bottom = EdgeSpan { piece: 0, line: None, start: OutlinePos::new(0, 0.0), end: OutlinePos::new(0, 1.0), forward: true };
         let left = EdgeSpan { piece: 0, line: None, start: OutlinePos::new(3, 0.0), end: OutlinePos::new(3, 1.0), forward: true };
-        pat.seams.push(Seam { a: bottom, b: left });
+        pat.seams.push(Seam::new(bottom, left));
         pat.lengthen(0, 0, 30.0).unwrap();
         let p = &pat.pieces[0];
         assert_eq!(bounds(p), (Vec2::new(0.0, -30.0), Vec2::new(100.0, 200.0)));

@@ -383,7 +383,7 @@ mod tests {
         pat.assign_piece_ids();
         let partner = pat.pieces[0].internals[1].id;
         let span = |piece, line| EdgeSpan { piece, line, start: OutlinePos::new(0, 0.0), end: OutlinePos::new(0, 1.0), forward: true };
-        pat.seams.push(Seam { a: span(0, Some(partner)), b: span(1, None) });
+        pat.seams.push(Seam::new(span(0, Some(partner)), span(1, None)));
         // Moving the line moves its partner, which keeps its id and seam.
         let before = pat.clone();
         pat.pieces[0].internals[0].points[1].pos = Vec2::new(50.0, 70.0);

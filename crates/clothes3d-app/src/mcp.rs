@@ -1,4 +1,4 @@
-//! The MCP server (the `clothes3d-mcp` crate) on the Rune app, so AI agents
+//! The MCP server (the `clothes3d-mcp` crate) in the app, so AI agents
 //! can edit the open pattern live: tool calls queue their work and wake the
 //! window, and [`State::run_agent_jobs`] runs it at the next frame, each
 //! edit one undo step.

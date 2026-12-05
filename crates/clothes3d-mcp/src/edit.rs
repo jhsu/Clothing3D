@@ -6,7 +6,8 @@ use rmcp::schemars::{self, JsonSchema};
 use serde::Deserialize;
 
 use clothes3d_core::curves::{CurveEdit, HandleSide};
-use clothes3d_core::model::{DrapeForm, InternalLine, Isometry, LineKind, Pattern, Piece, Placement3d, Point, PointKind, Polycurve, Vec2};
+use clothes3d_core::allowance::InsetCorners;
+use clothes3d_core::model::{CutCorner, DrapeForm, InternalLine, Isometry, LineKind, Pattern, Piece, Placement3d, Point, PointKind, Polycurve, Vec2};
 use clothes3d_core::sewing::{EdgeSpan, OutlinePos, Seam, sew_proportionally};
 use clothes3d_core::units::Units;
 
@@ -128,6 +129,31 @@ pub struct PointSpec {
     /// piece's (0 for none, e.g. on a fold).
     #[serde(default)]
     pub allowance: Option<Length>,
+    /// How the cut line turns this corner (default `auto`).
+    #[serde(default)]
+    pub corner: Option<CornerSpec>,
+}
+
+/// How the seam allowance (cut line) turns a corner.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CornerSpec {
+    /// Extend to a point, cut straight across when that would be a spike.
+    Auto,
+    /// Always extend to a point, however sharp (visor tips, strap points).
+    Sharp,
+    /// Always cut straight across.
+    Bevel,
+}
+
+impl From<CornerSpec> for CutCorner {
+    fn from(c: CornerSpec) -> Self {
+        match c {
+            CornerSpec::Auto => CutCorner::Auto,
+            CornerSpec::Sharp => CutCorner::Sharp,
+            CornerSpec::Bevel => CutCorner::Bevel,
+        }
+    }
 }
 
 impl PointSpec {
@@ -138,6 +164,7 @@ impl PointSpec {
             handle_in: self.handle_in.as_ref().map(|h| h.mm(units)).transpose()?,
             handle_out: self.handle_out.as_ref().map(|h| h.mm(units)).transpose()?,
             allowance: self.allowance.as_ref().map(|a| allowance_mm(a, units)).transpose()?,
+            corner: self.corner.map_or(CutCorner::Auto, Into::into),
         })
     }
 }
@@ -722,6 +749,151 @@ pub struct SetDrapeForm {
     pub form: FormSpec,
 }
 
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct WalkEdges {
+    /// One edge, as in add_seam.
+    pub a: SpanSpec,
+    /// The edge it's sewn to, walked the same way.
+    pub b: SpanSpec,
+    /// Notch pairs `[notch on a's piece, notch on b's piece]` (indices from
+    /// get_piece). Omit to pair the notches inside each edge in order.
+    #[serde(default)]
+    pub pairs: Option<Vec<[usize; 2]>>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct SewWalked {
+    #[serde(flatten)]
+    pub walk: WalkEdges,
+    /// Spans (by index, from walk_edges) whose difference is intentional
+    /// ease: their seams aren't reported as mismatched.
+    #[serde(default)]
+    pub ease_spans: Vec<usize>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Side {
+    #[default]
+    A,
+    B,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct AdjustWalkSpan {
+    #[serde(flatten)]
+    pub walk: WalkEdges,
+    /// The span to reshape (index from walk_edges).
+    pub span: usize,
+    /// Which edge's part of the span to reshape.
+    #[serde(default)]
+    pub side: Side,
+    /// Its new length; omit to match the other edge's part.
+    #[serde(default)]
+    pub length: Option<Length>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct SetSeamEase {
+    pub seam: usize,
+    /// The length difference is intentional (easing in fullness): don't
+    /// report the seam as mismatched.
+    pub ease: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct DuplicateLinked {
+    pub piece: PieceRef,
+    /// Flip the copy left-right (the other side of a garment).
+    #[serde(default)]
+    pub mirrored: bool,
+    /// The copy keeps its own seam allowance (default true); fabric, 3D
+    /// placement and pins are always its own.
+    #[serde(default = "default_true")]
+    pub own_allowance: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct LinkPieces {
+    pub a: PieceRef,
+    /// A moved, turned or flipped copy of `a`, point for point.
+    pub b: PieceRef,
+    /// Each keeps its own seam allowance (default true).
+    #[serde(default = "default_true")]
+    pub own_allowance: bool,
+}
+
+/// What happens to the drawn corners when drafting from the cut line.
+#[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum InsetCornersSpec {
+    /// Keep every drawn corner, however sharp.
+    #[default]
+    Keep,
+    /// Very sharp tips get cut straight across.
+    Auto,
+    /// Cut every corner of the allowance straight across.
+    Bevel,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct InsetToSewLine {
+    pub piece: PieceRef,
+    /// The seam allowance the drawn outline (taken as the cut line) is
+    /// moved inward by; segments with their own allowance use theirs.
+    pub allowance: Length,
+    #[serde(default)]
+    pub corners: InsetCornersSpec,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct SetCutCorner {
+    pub piece: PieceRef,
+    pub point: usize,
+    pub corner: CornerSpec,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct GuideFromEdge {
+    pub name: String,
+    /// The edge the guide lies along, from its start towards its end (as in
+    /// add_seam; only its ends matter).
+    pub edge: SpanSpec,
+    /// Take drill holes and mark lines this far in from the edge (default 50 mm).
+    #[serde(default)]
+    pub reach: Option<Length>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct PlaceGuide {
+    pub guide: usize,
+    /// The edge to place it along, from its start towards its end. Marks go
+    /// on the inside, so the matching edge of a mirror-image piece mirrors them.
+    pub edge: SpanSpec,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct SetGuideMarks {
+    pub guide: usize,
+    /// Drill holes as `{x: along the edge from its start, y: in from it}`.
+    #[serde(default)]
+    pub holes: Option<Vec<Xy>>,
+    /// Mark lines, each a list of points as for `holes`.
+    #[serde(default)]
+    pub lines: Option<Vec<Vec<Xy>>>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct RemoveGuide {
+    pub guide: usize,
+    /// Take it off only this placement (index); omit to delete the guide.
+    #[serde(default)]
+    pub placement: Option<usize>,
+    /// Leave its marks on the pieces as plain marks (default false).
+    #[serde(default)]
+    pub keep_marks: bool,
+}
+
 /// One pattern edit, tagged by `op`.
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -771,6 +943,18 @@ pub enum Edit {
     CutPiece(CutPiece),
     LengthenPiece(LengthenPiece),
     SlashSpread(SlashSpread),
+    SewWalked(SewWalked),
+    AdjustWalkSpan(AdjustWalkSpan),
+    SetSeamEase(SetSeamEase),
+    DuplicateLinked(DuplicateLinked),
+    LinkPieces(LinkPieces),
+    UnlinkPiece(PieceOnly),
+    InsetToSewLine(InsetToSewLine),
+    SetCutCorner(SetCutCorner),
+    GuideFromEdge(GuideFromEdge),
+    PlaceGuide(PlaceGuide),
+    SetGuideMarks(SetGuideMarks),
+    RemoveGuide(RemoveGuide),
 }
 
 /// What an edit did, for the reply.
@@ -845,6 +1029,29 @@ fn check_seam(pattern: &Pattern, i: usize) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("seam {i} doesn't exist (the pattern has {} seams)", pattern.seams.len()))
+    }
+}
+
+fn check_guide(pattern: &Pattern, g: usize) -> Result<(), String> {
+    if g < pattern.guides.len() {
+        Ok(())
+    } else {
+        Err(format!("guide {g} doesn't exist (the pattern has {} guides)", pattern.guides.len()))
+    }
+}
+
+/// Pieces guide `g` is placed on.
+fn guide_pieces(pattern: &Pattern, g: usize) -> Vec<usize> {
+    let ids: Vec<u64> = pattern.guides[g].placements.iter().map(|pl| pl.piece).collect();
+    (0..pattern.pieces.len()).filter(|&i| ids.contains(&pattern.pieces[i].id)).collect()
+}
+
+impl WalkEdges {
+    /// The walk these edges and pairs describe.
+    pub fn walk(&self, pattern: &Pattern) -> Result<clothes3d_core::walk::EdgeWalk, String> {
+        let (a, b) = (span(pattern, &self.a)?, span(pattern, &self.b)?);
+        let pairs: Option<Vec<(usize, usize)>> = self.pairs.as_ref().map(|p| p.iter().map(|&[x, y]| (x, y)).collect());
+        Ok(pattern.walk_edges(a, b, pairs.as_deref(), &[], 0.0))
     }
 }
 
@@ -1205,7 +1412,7 @@ impl Edit {
             }
             Edit::AddSeam(e) => {
                 let (a, b) = (span(pattern, &e.a)?, span(pattern, &e.b)?);
-                pattern.seams.push(Seam { a, b });
+                pattern.seams.push(Seam::new(a, b));
                 let mut out = Outcome { created: Some(("seam", pattern.seams.len() - 1)), ..Outcome::default() };
                 out.touched = if a.piece == b.piece { vec![a.piece] } else { vec![a.piece, b.piece] };
                 Ok(out)
@@ -1458,6 +1665,121 @@ impl Edit {
                 seam.b = seam.b.reversed();
                 Ok(Outcome::default())
             }
+            Edit::SewWalked(e) => {
+                let mut walk = e.walk.walk(pattern)?;
+                let n = walk.spans.len();
+                for &i in &e.ease_spans {
+                    walk.spans.get_mut(i).ok_or_else(|| format!("span {i} doesn't exist (the walk has {n})"))?.ease = true;
+                }
+                let made = pattern.sew_walked(&walk);
+                let first = *made.first().ok_or("the edges have no length to sew")?;
+                let mut out = Outcome { created: Some(("seam", first)), ..Outcome::default() };
+                out.notes.push(format!("{} seams, one per span between paired notches: {}..={}", made.len(), first, first + made.len() - 1));
+                Ok(out)
+            }
+            Edit::AdjustWalkSpan(e) => {
+                let walk = e.walk.walk(pattern)?;
+                let span = walk.spans.get(e.span).ok_or_else(|| format!("span {} doesn't exist (the walk has {})", e.span, walk.spans.len()))?;
+                let (side, other) = match e.side {
+                    Side::A => (0, span.length_b),
+                    Side::B => (1, span.length_a),
+                };
+                let target = e.length.as_ref().map(|l| l.mm(u)).transpose()?.unwrap_or(other);
+                let piece = if side == 0 { walk.a.piece } else { walk.b.piece };
+                pattern.adjust_walk_span(&walk, e.span, side, target)?;
+                Ok(Outcome::piece(piece))
+            }
+            Edit::SetSeamEase(e) => {
+                check_seam(pattern, e.seam)?;
+                pattern.seams[e.seam].ease = e.ease;
+                Ok(Outcome::default())
+            }
+            Edit::DuplicateLinked(e) => {
+                let i = e.piece.resolve(pattern)?;
+                let copy = pattern.duplicate_linked(i, e.mirrored, e.own_allowance);
+                Ok(Outcome { created: Some(("piece", copy)), ..Outcome::piece(copy) })
+            }
+            Edit::LinkPieces(e) => {
+                let (a, b) = (e.a.resolve(pattern)?, e.b.resolve(pattern)?);
+                pattern.link_pieces(a, b, e.own_allowance, 0.05)?;
+                Ok(Outcome { touched: vec![a, b], ..Outcome::default() })
+            }
+            Edit::UnlinkPiece(e) => {
+                let i = e.piece.resolve(pattern)?;
+                if !pattern.is_linked(i) {
+                    return Err(format!("{:?} isn't linked to anything", pattern.pieces[i].name));
+                }
+                pattern.unlink(i);
+                Ok(Outcome::piece(i))
+            }
+            Edit::InsetToSewLine(e) => {
+                let i = e.piece.resolve(pattern)?;
+                let corners = match e.corners {
+                    InsetCornersSpec::Keep => InsetCorners::Keep,
+                    InsetCornersSpec::Auto => InsetCorners::Auto,
+                    InsetCornersSpec::Bevel => InsetCorners::Bevel,
+                };
+                let r = pattern.inset_to_sew_line(i, allowance_mm(&e.allowance, u)?, corners)?;
+                let mut out = Outcome::piece(i);
+                out.notes.push(format!(
+                    "the cut line follows the drawn outline within {:.2} mm along the edges; {} points added on curves, {} corners kept sharp",
+                    r.max_deviation, r.added_points, r.sharp_corners
+                ));
+                Ok(out)
+            }
+            Edit::SetCutCorner(e) => {
+                let i = e.piece.resolve(pattern)?;
+                let p = &mut pattern.pieces[i];
+                let n = p.points.len();
+                p.points.get_mut(e.point).ok_or_else(|| format!("point {} doesn't exist ({n} points)", e.point))?.corner = e.corner.into();
+                Ok(Outcome::piece(i))
+            }
+            Edit::GuideFromEdge(e) => {
+                let edge = span(pattern, &e.edge)?;
+                if edge.line.is_some() {
+                    return Err("a guide lies along a piece's outline, not an internal line".into());
+                }
+                let reach = e.reach.as_ref().map(|r| r.mm(u)).transpose()?.unwrap_or(50.0);
+                let g = pattern.guide_from_edge(e.name.clone(), edge.piece, edge.start, edge.end, reach)?;
+                let guide = &pattern.guides[g];
+                let mut out = Outcome { created: Some(("guide", g)), ..Outcome::piece(edge.piece) };
+                out.notes.push(format!("guide {g} took {} holes and {} mark lines", guide.holes.len(), guide.lines.len()));
+                Ok(out)
+            }
+            Edit::PlaceGuide(e) => {
+                let edge = span(pattern, &e.edge)?;
+                if edge.line.is_some() {
+                    return Err("a guide lies along a piece's outline, not an internal line".into());
+                }
+                check_guide(pattern, e.guide)?;
+                pattern.place_guide(e.guide, edge.piece, edge.start, edge.end)?;
+                Ok(Outcome::piece(edge.piece))
+            }
+            Edit::SetGuideMarks(e) => {
+                check_guide(pattern, e.guide)?;
+                if let Some(holes) = &e.holes {
+                    pattern.guides[e.guide].holes = holes.iter().map(|h| h.mm(u)).collect::<Result<_, _>>()?;
+                }
+                if let Some(lines) = &e.lines {
+                    let lines: Vec<Vec<Vec2>> = lines.iter().map(|l| l.iter().map(|p| p.mm(u)).collect::<Result<_, _>>()).collect::<Result<_, _>>()?;
+                    if lines.iter().any(|l| l.len() < 2) {
+                        return Err("a mark line needs at least 2 points".into());
+                    }
+                    pattern.guides[e.guide].lines = lines;
+                }
+                pattern.apply_guides();
+                Ok(Outcome { touched: guide_pieces(pattern, e.guide), ..Outcome::default() })
+            }
+            Edit::RemoveGuide(e) => {
+                check_guide(pattern, e.guide)?;
+                let touched = guide_pieces(pattern, e.guide);
+                match e.placement {
+                    Some(k) if k < pattern.guides[e.guide].placements.len() => pattern.remove_guide_placement(e.guide, k, e.keep_marks),
+                    Some(k) => return Err(format!("guide {} has no placement {k}", e.guide)),
+                    None => pattern.remove_guide(e.guide, e.keep_marks),
+                }
+                Ok(Outcome { touched, ..Outcome::default() })
+            }
         }
     }
 }
@@ -1479,6 +1801,7 @@ pub fn apply_all(edits: &[Edit], pattern: &mut Pattern, env: &EditEnv) -> Result
             let linked: Vec<usize> = linked.flat_map(|s| [s.a, s.b]).collect();
             step.merge(Outcome { touched: linked, ..Outcome::default() });
         }
+        pattern.sync_guides(&before);
         pattern.follow_anchors(&before);
         // Removing pieces invalidates earlier touched indices.
         out.touched.retain(|&i| i < pattern.pieces.len());
@@ -1799,5 +2122,66 @@ mod tests {
         ] {
             assert_eq!(json::<Edit>(bad).apply(&mut p, &env(Units::Millimeters)).unwrap_err(), "quantity must be at least 1");
         }
+    }
+
+    #[test]
+    fn walk_link_inset_and_guides() {
+        let mut p = square_pattern();
+        let e = env(Units::Millimeters);
+        // Back: 110 tall; notches 30 up each right/left side, so span 0
+        // matches and span 1 is 10 mm off.
+        let setup: Vec<Edit> = json(serde_json::json!([
+            {"op": "add_piece", "name": "Back",
+             "points": [{"x": 200, "y": 0}, {"x": 300, "y": 0}, {"x": 300, "y": 110}, {"x": 200, "y": 110}]},
+            {"op": "add_notch", "piece": "sq", "segment": 1, "distance": 30},
+            {"op": "add_notch", "piece": "Back", "segment": 3, "distance": 80},
+        ]));
+        apply_all(&setup, &mut p, &e).unwrap();
+        let walk: WalkEdges = json(serde_json::json!({"a": {"piece": "sq", "segment": 1}, "b": {"piece": "Back", "segment": 3, "reverse": true}}));
+        let w = walk.walk(&p).unwrap();
+        assert_eq!(w.spans.len(), 2);
+        assert!(w.spans[0].delta.abs() < 1e-6 && (w.spans[1].delta + 10.0).abs() < 1e-6, "{:?}", w.spans);
+
+        let sew: Edit = json(serde_json::json!({"op": "sew_walked", "a": {"piece": "sq", "segment": 1},
+            "b": {"piece": "Back", "segment": 3, "reverse": true}, "ease_spans": [1]}));
+        apply_all(&[sew], &mut p, &e).unwrap();
+        assert_eq!(p.seams.len(), 2);
+        assert!(!p.seams[0].ease && p.seams[1].ease);
+
+        let fix: Edit = json(serde_json::json!({"op": "adjust_walk_span", "a": {"piece": "sq", "segment": 1},
+            "b": {"piece": "Back", "segment": 3, "reverse": true}, "span": 1}));
+        apply_all(&[fix], &mut p, &e).unwrap();
+        // The notch became a point (2) on sq's right side, now points 1 to 3.
+        let walk: WalkEdges = json(serde_json::json!({"a": {"piece": "sq", "start": {"point": 1}, "end": {"point": 3}, "way": "forward"},
+            "b": {"piece": "Back", "segment": 3, "reverse": true}}));
+        let w = walk.walk(&p).unwrap();
+        assert!(w.spans.iter().all(|s| s.delta.abs() < 1e-3), "{:?}", w.spans);
+
+        // A linked, mirrored lining with its own allowance; an inset; corners.
+        let edits: Vec<Edit> = json(serde_json::json!([
+            {"op": "duplicate_linked", "piece": "Back", "mirrored": true},
+            {"op": "set_seam_allowance", "piece": "Back", "width": 10},
+            {"op": "inset_to_sew_line", "piece": "sq", "allowance": 5},
+            {"op": "set_cut_corner", "piece": "sq", "point": 0, "corner": "bevel"},
+        ]));
+        apply_all(&edits, &mut p, &e).unwrap();
+        assert_eq!(p.symmetries.len(), 1);
+        assert_eq!(p.pieces[2].seam_allowance, 0.0, "the lining keeps its own allowance");
+        assert_eq!(p.pieces[0].seam_allowance, 5.0);
+        assert_eq!(p.pieces[0].points[0].corner, CutCorner::Bevel);
+
+        // Mark guide: a hole 20 along, 10 in, on sq's bottom; placed on Back's bottom.
+        let edits: Vec<Edit> = json(serde_json::json!([
+            {"op": "add_drill_hole", "piece": "sq", "at": {"x": 25, "y": 15}},
+            {"op": "guide_from_edge", "name": "Snaps", "edge": {"piece": "sq", "segment": 0}, "reach": 20},
+            {"op": "place_guide", "guide": 0, "edge": {"piece": "Back", "segment": 0}},
+            {"op": "set_guide_marks", "guide": 0, "holes": [{"x": 30, "y": 10}]},
+        ]));
+        apply_all(&edits, &mut p, &e).unwrap();
+        assert_eq!(p.guides[0].placements.len(), 2);
+        assert!(p.pieces[1].drill_holes.iter().any(|h| (*h - Vec2::new(230.0, 10.0)).length() < 1e-6), "{:?}", p.pieces[1].drill_holes);
+        let report = crate::report::overview(crate::report::Fmt { units: Units::Millimeters }, &p, 1.0);
+        assert_eq!(report["guides"][0]["placements"][1]["piece"], 1);
+        assert_eq!(report["seams"][1]["ease"], true);
     }
 }

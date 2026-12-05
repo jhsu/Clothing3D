@@ -154,6 +154,82 @@ impl State {
         self.edited();
     }
 
+    /// A linked copy of piece `pi` for a lining (or, `mirrored`, the other side).
+    pub fn duplicate_linked(&mut self, pi: usize, mirrored: bool) {
+        self.checkpoint();
+        let copy = self.pattern.duplicate_linked(pi, mirrored, true);
+        self.sel = Selection::piece(copy);
+        self.message("Linked copy: shape, notches and marks follow the original; its fabric, allowance and 3D place are its own");
+        self.edited();
+    }
+
+    /// Link piece `a` to `b`, a copy of the same shape.
+    pub fn link_to(&mut self, a: usize, b: usize) {
+        let mut next = self.pattern.clone();
+        match next.link_pieces(a, b, true, 0.05) {
+            Ok(()) => {
+                self.checkpoint();
+                self.pattern = next;
+                let name = self.pattern.pieces[b].name.clone();
+                self.message(format!("Linked to {name}: edits to either shape carry over"));
+                self.edited();
+            }
+            Err(e) => self.message(e),
+        }
+    }
+
+    /// Draft piece `pi` from its cut line: inset its outline by `width`.
+    pub fn inset_to_sew_line(&mut self, pi: usize, width: f64) {
+        use clothes3d_core::allowance::InsetCorners;
+        let corners = [InsetCorners::Keep, InsetCorners::Auto, InsetCorners::Bevel][self.inset_corners.min(2)];
+        let mut next = self.pattern.clone();
+        match next.inset_to_sew_line(pi, width, corners) {
+            Ok(r) => {
+                self.checkpoint();
+                self.pattern = next;
+                let u = self.settings.lengths();
+                let sharp = if r.sharp_corners > 0 { format!(" · {} sharp corners kept", r.sharp_corners) } else { String::new() };
+                self.message(format!("Sew line drafted: the cut line stays within {} of the drawn outline{sharp}", u.format(r.max_deviation.max(0.01))));
+                self.edited();
+            }
+            Err(e) => self.message(e),
+        }
+    }
+
+    /// A mark guide from the marks along piece `pi`'s outline from `start` to `end`.
+    pub fn new_guide(&mut self, pi: usize, start: clothes3d_core::sewing::OutlinePos, end: clothes3d_core::sewing::OutlinePos) {
+        let name = format!("Guide {}", self.pattern.guides.len() + 1);
+        let mut next = self.pattern.clone();
+        match next.guide_from_edge(name.clone(), pi, start, end, 50.0) {
+            Ok(g) => {
+                self.checkpoint();
+                self.pattern = next;
+                let guide = &self.pattern.guides[g];
+                let (h, l) = (guide.holes.len(), guide.lines.len());
+                self.message(format!("{name}: {h} holes and {l} mark lines along this edge; place it on other edges from their inspector"));
+                self.sel = Selection::piece(pi);
+                self.edited();
+            }
+            Err(e) => self.message(e),
+        }
+    }
+
+    /// Place guide `g` along piece `pi`'s outline from `start` to `end`.
+    pub fn place_guide(&mut self, g: usize, pi: usize, start: clothes3d_core::sewing::OutlinePos, end: clothes3d_core::sewing::OutlinePos) {
+        let mut next = self.pattern.clone();
+        match next.place_guide(g, pi, start, end) {
+            Ok(()) => {
+                self.checkpoint();
+                self.pattern = next;
+                let name = self.pattern.guides[g].name.clone();
+                self.message(format!("{name} placed: its marks follow the guide"));
+                self.sel = Selection::piece(pi);
+                self.edited();
+            }
+            Err(e) => self.message(e),
+        }
+    }
+
     pub fn unlink(&mut self) {
         let Some(pi) = self.sel.piece.filter(|&pi| self.pattern.is_linked(pi)) else { return };
         self.edit(|p| p.unlink(pi));
@@ -428,7 +504,7 @@ impl State {
     /// The window title: the file's name, marked while it has unsaved changes.
     pub fn window_title(&self) -> String {
         let unsaved = if self.pattern != self.saved { " •" } else { "" };
-        format!("{}{unsaved} — clothes3d (Rune)", self.title())
+        format!("{}{unsaved} — clothes3d", self.title())
     }
 
     /// The open file's name without its extension, else "Untitled".
@@ -466,7 +542,8 @@ struct Session {
     sim: clothes3d_drape::SimSettings,
 }
 
-/// `$XDG_DATA_HOME/clothes3d/rune-session.json`, apart from the egui app's.
+/// `$XDG_DATA_HOME/clothes3d/rune-session.json` (named from when a second,
+/// egui front end kept its own session beside it).
 fn session_path() -> Option<PathBuf> {
     let data = std::env::var_os("XDG_DATA_HOME")
         .filter(|v| !v.is_empty())

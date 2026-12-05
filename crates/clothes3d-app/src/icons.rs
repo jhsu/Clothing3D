@@ -39,6 +39,10 @@ icon!(SEW, "c3d-sew", r#"<path d="M4 16L15 5" fill="none" stroke="currentColor" 
 // Several edges to several.
 icon!(SEW_MANY, "c3d-sew-many", r#"<path d="M4 3V9M4 11V17M16 3V17" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>"#,
     r#"<path d="M6.5 6L13.5 5M6.5 14L13.5 15" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-opacity="0.7"/>"#);
+// Two edges walked notch to notch.
+icon!(WALK, "c3d-walk", r#"<path d="M4 3V17M16 3V17" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>"#,
+    r#"<path d="M4 7.5H6.5M13.5 7.5H16M4 12.5H6.5M13.5 12.5H16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>"#,
+    r#"<path d="M7.5 7.5H12.5M7.5 12.5H12.5" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-dasharray="1.5 1.5" stroke-opacity="0.7"/>"#);
 // An edge with a notch cut into it.
 icon!(NOTCH, "c3d-notch", r#"<path d="M2 13H8.5L10 8.5L11.5 13H18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"#,
     r#"<line x1="2" y1="16" x2="18" y2="16" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-opacity="0.5"/>"#);
@@ -65,5 +69,6 @@ pub fn tool(t: Tool) -> &'static Icon {
         Tool::SelectSeam => &SEAM,
         Tool::Sew => &SEW,
         Tool::SewMany => &SEW_MANY,
+        Tool::Walk => &WALK,
     }
 }
