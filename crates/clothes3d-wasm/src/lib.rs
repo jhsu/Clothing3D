@@ -432,7 +432,7 @@ impl PatternDoc {
     /// seam's index.
     #[wasm_bindgen(js_name = addSeam)]
     pub fn add_seam(&mut self, a: JsValue, b: JsValue) -> Result<usize, JsError> {
-        let seam = Seam { a: serde_wasm_bindgen::from_value(a)?, b: serde_wasm_bindgen::from_value(b)? };
+        let seam = Seam::new(serde_wasm_bindgen::from_value(a)?, serde_wasm_bindgen::from_value(b)?);
         for span in seam.spans() {
             let n = self.piece(span.piece)?.segment_count();
             if span.start.seg >= n || span.end.seg >= n {

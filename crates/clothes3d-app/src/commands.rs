@@ -1,6 +1,5 @@
 //! Everything the app can do, as commands: run from the command palette
 //! (Ctrl+K), from keyboard shortcuts, and from the toolbar and inspector.
-//! The same list, labels and keys as the egui app.
 
 use rune::tok::type_;
 use rune::{El, Key, KeyEvent, TextEdit, Tx, col, el, row, spacer, text};
@@ -20,6 +19,7 @@ pub enum Command {
     Save,
     SaveAs,
     ExportDxf,
+    ExportGltf,
     Fit,
     ToggleMode,
     ToggleGrid,
@@ -65,6 +65,7 @@ pub const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::Tool(Tool::SelectSeam), "Select seam tool", "V"),
     (Command::Tool(Tool::Sew), "Free sewing tool", "S"),
     (Command::Tool(Tool::SewMany), "M:N sewing tool", "M"),
+    (Command::Tool(Tool::Walk), "Walk edges notch by notch", "W"),
     (Command::ToggleMode, "Switch pattern / sewing mode", "Tab"),
     (Command::ClosePiece, "Close piece or line being drawn", "Enter"),
     (Command::Undo, "Undo", "Ctrl+Z"),
@@ -74,6 +75,7 @@ pub const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::Save, "Save pattern", "Ctrl+S"),
     (Command::SaveAs, "Save pattern as…", "Ctrl+Shift+S"),
     (Command::ExportDxf, "Export DXF (AAMA/ASTM)…", ""),
+    (Command::ExportGltf, "Export draped garment for Blender (glTF)…", ""),
     (Command::Fit, "Fit view to pattern", "F"),
     (Command::ToggleGrid, "Toggle grid snapping", "G"),
     (Command::ToggleSnapPoints, "Toggle snap to points", ""),
@@ -120,6 +122,7 @@ pub fn enabled(s: &State, cmd: Command) -> bool {
         Command::AddAllowance => s.sel.piece.is_some_and(|pi| s.pattern.pieces[pi].closed),
         Command::RemoveAllowance => s.sel.piece.is_some_and(|pi| s.pattern.pieces[pi].has_allowance()),
         Command::ToggleSimulation | Command::ResetDrape | Command::ToggleGravity => s.sim.is_some(),
+        Command::ExportGltf => !s.frame.positions.is_empty(),
         Command::ScaleUp => s.settings.ui_scale < crate::MAX_SCALE - 1e-3,
         Command::ScaleDown => s.settings.ui_scale > crate::MIN_SCALE + 1e-3,
         Command::ScaleReset => s.settings.ui_scale != 1.0,
@@ -160,6 +163,7 @@ pub fn run(s: &mut State, cmd: Command, tx: &mut Tx) {
         Command::Save => ops::save(s, tx, false),
         Command::SaveAs => ops::save(s, tx, true),
         Command::ExportDxf => ops::export_dxf(s, tx),
+        Command::ExportGltf => ops::export_gltf(s, tx),
         Command::Fit => s.ease_fit_all(),
         Command::ToggleGrid => st.snap_grid = !st.snap_grid,
         Command::ToggleSnapPoints => st.snap_points = !st.snap_points,
@@ -302,9 +306,10 @@ pub fn on_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
                 s.finish_drawing(false);
             } else if s.dart.is_some() {
                 s.dart = None;
-            } else if !matches!(s.sew, crate::sew::SewState::Idle) || !s.sew_many.is_empty() {
+            } else if !matches!(s.sew, crate::sew::SewState::Idle) || !s.sew_many.is_empty() || s.walk.is_some() {
                 s.sew = Default::default();
                 s.sew_many = Default::default();
+                s.walk = None;
             } else {
                 s.sel.clear();
             }
@@ -314,6 +319,10 @@ pub fn on_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
             s.checkpoint();
             s.finish_drawing(s.tool == Tool::Draw);
             s.drop_unchanged_checkpoint();
+            return true;
+        }
+        Key::Enter if s.tool == Tool::Walk && s.walk.is_some() => {
+            crate::walk::sew(s);
             return true;
         }
         Key::Enter if s.tool == Tool::SewMany => {

@@ -264,7 +264,7 @@ mod tests {
         let span = |piece, seg| EdgeSpan { piece, line: None, start: OutlinePos::new(seg, 0.0), end: OutlinePos::new(seg, 1.0), forward: true };
         // B's left side runs down (3: top-left to bottom-left); reversed, it runs up like A's.
         let b = EdgeSpan { start: OutlinePos::new(3, 1.0), end: OutlinePos::new(3, 0.0), forward: false, ..span(1, 3) };
-        Pattern { pieces: vec![rect("A", 0.0, 100.0, ha), rect("B", 200.0, 100.0, hb)], seams: vec![Seam { a: span(0, 1), b }], ..Pattern::default() }
+        Pattern { pieces: vec![rect("A", 0.0, 100.0, ha), rect("B", 200.0, 100.0, hb)], seams: vec![Seam::new(span(0, 1), b)], ..Pattern::default() }
     }
 
     #[test]

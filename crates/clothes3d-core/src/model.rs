@@ -161,6 +161,41 @@ pub struct Point {
     /// the piece's default. `Some(0.0)` means no allowance on that segment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowance: Option<f64>,
+    /// How the cut line turns the corner at this point (see
+    /// [`CutCorner`]); only matters at corners of closed pieces.
+    #[serde(default, skip_serializing_if = "CutCorner::is_auto")]
+    pub corner: CutCorner,
+}
+
+/// How the seam allowance (cut line) turns a convex corner of the sew line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CutCorner {
+    /// Extend both allowance edges to a point, cutting it straight across
+    /// when that point would be a long spike (very acute corners).
+    #[default]
+    Auto,
+    /// Always extend to a point, however sharp: a visor tip or strap point
+    /// keeps its shape on the cut line.
+    Sharp,
+    /// Always cut straight across the corner, trimming bulk.
+    Bevel,
+}
+
+impl CutCorner {
+    pub const ALL: [CutCorner; 3] = [CutCorner::Auto, CutCorner::Sharp, CutCorner::Bevel];
+
+    pub fn is_auto(&self) -> bool {
+        *self == CutCorner::Auto
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CutCorner::Auto => "Auto",
+            CutCorner::Sharp => "Sharp",
+            CutCorner::Bevel => "Bevel",
+        }
+    }
 }
 
 impl Point {
@@ -189,6 +224,10 @@ pub struct Piece {
     /// places it automatically.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arrangement: Option<Arrangement>,
+    /// Free 3D starting pose for draping (bags, off-body parts), taking
+    /// precedence over `arrangement` when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<Placement3d>,
     /// Lines drawn inside the piece, in the same coordinates as `points`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub internals: Vec<InternalLine>,
@@ -201,11 +240,26 @@ pub struct Piece {
     /// when points are added, removed or moved (see [`crate::notch`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notches: Vec<Notch>,
+    /// Outline positions pinned in place during 3D draping (e.g. hanging a
+    /// bag by its strap tops or tacking a base to the table).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pins: Vec<OutlinePos>,
     /// The grain line: the direction the warp runs in the cloth (AAMA layer
     /// 7). `None` until set or until the piece is turned: it then reads as
     /// [`Piece::default_grain`], straight up the table.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grain: Option<GrainLine>,
+    /// Id of the fabric in [`Pattern::fabrics`] the piece is cut from;
+    /// `None` (or an id no fabric has) drapes with the default fabric.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fabric: Option<u64>,
+    /// Optional per-piece simulation mesh edge length (mm), overriding the
+    /// global particle distance (useful for narrow straps or bindings).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub particle_distance: Option<f64>,
+    /// Number of copies to cut for this piece (default 1, written to DXF).
+    #[serde(default = "default_quantity", skip_serializing_if = "is_one_u32")]
+    pub quantity: u32,
 }
 
 /// A notch on a piece's outline.
@@ -298,6 +352,9 @@ pub enum LineKind {
     Fold { angle: f64 },
     /// Where to cut and spread or overlap the piece to adjust its length.
     LengthenShorten,
+    /// A closed interior cutout / hole removed from the cloth (die-cut
+    /// handle, recessed zipper window, strap pass-through slot).
+    Cutout,
 }
 
 impl LineKind {
@@ -309,6 +366,7 @@ impl LineKind {
             Self::Stitch => "Stitch line",
             Self::Fold { .. } => "Fold line",
             Self::LengthenShorten => "Lengthen/shorten",
+            Self::Cutout => "Cutout",
         }
     }
 }
@@ -365,6 +423,62 @@ impl Arrangement {
     }
 }
 
+/// What the pattern drapes against in 3D.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DrapeForm {
+    /// Stand-in dress form (default, for garments).
+    #[default]
+    DressForm,
+    /// Open space over the floor only, no mannequin (for bags and accessories).
+    None,
+}
+
+impl DrapeForm {
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::DressForm)
+    }
+}
+
+/// Free 3D starting pose for a piece in world space (mm, Y up, floor at y = 0).
+///
+/// The piece's 2D bounding-box center is placed at `position`. Before rotation
+/// it lies in the XY plane facing +Z (or -Z when `flipped`). `rotation` gives
+/// Euler angles `[rx, ry, rz]` in degrees, applied in order Z (in-plane roll),
+/// then X (pitch/tilt), then Y (yaw around vertical up):
+/// - `[0, 0, 0]` — upright front panel facing +Z
+/// - `[0, 180, 0]` — upright back panel facing -Z
+/// - `[0, 90, 0]` — upright right panel facing +X
+/// - `[0, -90, 0]` — upright left panel facing -X
+/// - `[90, 0, 0]` — flat base panel facing -Y (down)
+/// - `[-90, 0, 0]` — flat top/lid panel facing +Y (up)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Placement3d {
+    pub position: [f64; 3],
+    #[serde(default, skip_serializing_if = "is_zero_vec3")]
+    pub rotation: [f64; 3],
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub flipped: bool,
+}
+
+impl Placement3d {
+    pub const fn new(position: [f64; 3], rotation: [f64; 3]) -> Self {
+        Self { position, rotation, flipped: false }
+    }
+}
+
+fn is_zero_vec3(v: &[f64; 3]) -> bool {
+    *v == [0.0, 0.0, 0.0]
+}
+
+fn default_quantity() -> u32 {
+    1
+}
+
+fn is_one_u32(v: &u32) -> bool {
+    *v == 1
+}
+
 fn is_zero(v: &f64) -> bool {
     *v == 0.0
 }
@@ -417,10 +531,15 @@ impl Piece {
             closed: false,
             seam_allowance: 0.0,
             arrangement: None,
+            placement: None,
             internals: Vec::new(),
             drill_holes: Vec::new(),
             notches: Vec::new(),
+            pins: Vec::new(),
             grain: None,
+            fabric: None,
+            particle_distance: None,
+            quantity: 1,
         }
     }
 
@@ -436,6 +555,19 @@ impl Piece {
     /// The piece's grain line, its own or [`Self::default_grain`].
     pub fn grain_line(&self) -> GrainLine {
         self.grain.unwrap_or_else(|| self.default_grain())
+    }
+
+    /// Where pattern point `p` lies on the cloth, in metres: across the
+    /// weft and along the warp, from the middle of the grain line. Textures
+    /// laid out in these coordinates repeat at their real size and follow
+    /// the grain, however the piece is turned on the table.
+    pub fn cloth_coords(&self, p: Vec2) -> [f64; 2] {
+        let g = self.grain_line();
+        let (sin, cos) = g.angle().to_radians().sin_cos();
+        let d = p - g.start.lerp(g.end, 0.5);
+        let weft = d.x * cos + d.y * sin;
+        let warp = -d.x * sin + d.y * cos;
+        [weft * 1e-3, warp * 1e-3]
     }
 
     /// Outline polygon (without the repeated closing point) and its fill
@@ -663,6 +795,7 @@ pub trait Polycurve {
             handle_in: Some(r0 - pos),
             handle_out: Some(r1 - pos),
             allowance,
+            corner: CutCorner::Auto,
         };
         self.points_mut().insert(idx, mid);
         idx
@@ -930,9 +1063,67 @@ pub struct Pattern {
     /// never mistaken for a deleted one.
     #[serde(default, skip_serializing_if = "is_zero_id")]
     pub next_piece_id: u64,
+    /// The fabrics pieces are cut from, each piece naming one by id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fabrics: Vec<crate::fabric::FabricDef>,
+    /// What the pattern drapes against in 3D (dress form or open floor).
+    #[serde(default, skip_serializing_if = "DrapeForm::is_default")]
+    pub form: DrapeForm,
+    /// Reusable mark layouts placed along piece edges.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guides: Vec<crate::guide::MarkGuide>,
 }
 
 impl Pattern {
+    /// The fabric piece `pi` is cut from, if it names one the pattern has.
+    pub fn fabric_of(&self, pi: usize) -> Option<&crate::fabric::FabricDef> {
+        let id = self.pieces.get(pi)?.fabric?;
+        self.fabric(id)
+    }
+
+    pub fn fabric(&self, id: u64) -> Option<&crate::fabric::FabricDef> {
+        self.fabrics.iter().find(|f| f.id == id)
+    }
+
+    /// The pattern's fabric made from preset `slug`, added if there's
+    /// none yet. Returns its id, or `None` for an unknown preset.
+    pub fn fabric_from_preset(&mut self, slug: &str) -> Option<u64> {
+        if let Some(f) = self.fabrics.iter().find(|f| f.preset.as_deref() == Some(slug)) {
+            return Some(f.id);
+        }
+        let preset = crate::fabric::preset(slug)?;
+        let id = self.fabrics.iter().map(|f| f.id).max().unwrap_or(0) + 1;
+        self.fabrics.push(preset.to_def(id));
+        Some(id)
+    }
+
+    /// Cut piece `pi` from preset `slug` (`None` for the default fabric).
+    /// Returns whether the preset exists.
+    pub fn set_piece_fabric(&mut self, pi: usize, slug: Option<&str>) -> bool {
+        let id = match slug {
+            Some(slug) => match self.fabric_from_preset(slug) {
+                Some(id) => Some(id),
+                None => return false,
+            },
+            None => None,
+        };
+        if let Some(p) = self.pieces.get_mut(pi) {
+            p.fabric = id;
+        }
+        self.drop_unused_fabrics();
+        true
+    }
+
+    /// Forget fabrics no piece is cut from and that are still as their
+    /// preset made them; tweaked ones are kept, as work not to lose.
+    pub fn drop_unused_fabrics(&mut self) {
+        let used: std::collections::HashSet<u64> = self.pieces.iter().filter_map(|p| p.fabric).collect();
+        self.fabrics.retain(|f| {
+            used.contains(&f.id)
+                || f.preset.as_deref().and_then(crate::fabric::preset).is_none_or(|p| p.to_def(f.id) != *f)
+        });
+    }
+
     /// Give an id to every piece without one, and a new one to every
     /// piece repeating an earlier piece's id (a copy); likewise for the
     /// internal lines of each piece. Returns whether anything changed.

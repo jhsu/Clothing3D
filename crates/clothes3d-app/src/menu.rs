@@ -1,5 +1,5 @@
 //! The pattern pane's context menu: what to do with the edge under the
-//! pointer, then whole-view actions. As the egui app's.
+//! pointer, then whole-view actions.
 
 use clothes3d_core::curves::CurveEdit;
 use clothes3d_core::model::Polycurve;

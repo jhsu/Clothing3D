@@ -1,6 +1,6 @@
 //! What a drape viewport draws over the form: the garment, colored by
 //! strain or plain with the selected piece tinted, and its seams as ribbons
-//! facing the camera. A trimmed port of `drape_scene` in the egui app.
+//! facing the camera.
 
 use clothes3d_drape::glam::{Vec2, Vec3};
 use clothes3d_drape::render::{Scene, Vertex, linear};
@@ -18,6 +18,16 @@ const SEAM_LIFT: f32 = 0.0015;
 pub struct Look {
     pub strain: bool,
     pub selected: Option<usize>,
+    /// Each piece's fabric color, for pieces cut from a fabric of their
+    /// own; the rest are plain cloth.
+    pub fabric_colors: Vec<Option<[u8; 3]>>,
+}
+
+impl Look {
+    pub fn new(pattern: &clothes3d_core::model::Pattern, strain: bool, selected: Option<usize>) -> Self {
+        let fabric_colors = (0..pattern.pieces.len()).map(|pi| pattern.fabric_of(pi).map(|f| f.look.color.0)).collect();
+        Self { strain, selected, fabric_colors }
+    }
 }
 
 pub fn build(frame: &DrapeFrame, cam: &OrbitCamera, look: &Look) -> Scene {
@@ -33,7 +43,8 @@ pub fn build(frame: &DrapeFrame, cam: &OrbitCamera, look: &Look) -> Scene {
     let mut scene = Scene::default();
     scene.vertices.reserve(n);
     for (((&p, normal), &strain), &piece) in frame.positions.iter().zip(&normals).zip(&frame.strain).zip(&frame.vertex_piece) {
-        let mut color = if look.strain { strain_color(strain) } else { srgb(CLOTH) };
+        let cloth = look.fabric_colors.get(piece as usize).copied().flatten().unwrap_or(CLOTH);
+        let mut color = if look.strain { strain_color(strain) } else { srgb(cloth) };
         if look.selected == Some(piece as usize) {
             color = mix(color, srgb(ACCENT), 0.35);
         }
@@ -93,8 +104,7 @@ fn ribbon(scene: &mut Scene, eye: Vec3, p: Vec3, q: Vec3, width: f32, color: [f3
     scene.indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
 }
 
-/// Gamma-space color in 0..1, mixed in gamma space like egui's
-/// `lerp_to_gamma`, so the two UIs tint alike.
+/// Gamma-space color in 0..1, mixed in gamma space.
 fn srgb(c: [u8; 3]) -> [f32; 3] {
     c.map(|c| c as f32 / 255.0)
 }

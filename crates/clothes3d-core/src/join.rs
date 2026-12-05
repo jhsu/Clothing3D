@@ -107,9 +107,11 @@ impl Pattern {
         let lines = std::mem::take(&mut self.pieces[pb].internals);
         let holes = std::mem::take(&mut self.pieces[pb].drill_holes);
         let notches = std::mem::take(&mut self.pieces[pb].notches);
+        let pins = std::mem::take(&mut self.pieces[pb].pins);
         self.pieces[pa].internals.extend(lines);
         self.pieces[pa].drill_holes.extend(holes);
         self.pieces[pa].notches.extend(notches);
+        self.pieces[pa].pins.extend(pins);
         self.remove_piece(pb);
         Some(pa - usize::from(pb < pa))
     }
@@ -319,7 +321,7 @@ mod tests {
         let c = line("c", &[(0.0, 50.0), (100.0, 50.0)]);
         let on_b = EdgeSpan { line: None, piece: 1, start: OutlinePos::new(0, 0.25), end: OutlinePos::new(0, 0.75), forward: true };
         let on_c = EdgeSpan { line: None, piece: 2, start: OutlinePos::new(0, 0.0), end: OutlinePos::new(0, 1.0), forward: true };
-        let mut pat = Pattern { pieces: vec![a, b, c], seams: vec![Seam { a: on_b, b: on_c }], ..Pattern::default() };
+        let mut pat = Pattern { pieces: vec![a, b, c], seams: vec![Seam::new(on_b, on_c)], ..Pattern::default() };
         let before = on_b.polyline(&pat.pieces);
         assert_eq!(pat.join_ends((0, 2), (1, 2)), Some(0));
         let seam = pat.seams[0];
@@ -391,7 +393,7 @@ mod tests {
         let mut pat = with_lines(&[&[(0.0, 0.0), (10.0, 0.0), (20.0, 0.0)], &[(40.0, 0.0), (30.0, 0.0), (20.0, 0.0)]]);
         let on_b = EdgeSpan { line: Some(2), piece: 0, start: OutlinePos::new(0, 0.25), end: OutlinePos::new(1, 0.5), forward: true };
         let on_outline = EdgeSpan { line: None, piece: 0, start: OutlinePos::new(0, 0.0), end: OutlinePos::new(0, 0.1), forward: true };
-        pat.seams = vec![Seam { a: on_b, b: on_outline }];
+        pat.seams = vec![Seam::new(on_b, on_outline)];
         let before = on_b.polyline(&pat.pieces);
         assert_eq!(pat.join_line_ends(0, (0, 2), (1, 2)), Some(0));
         let seam = pat.seams[0];

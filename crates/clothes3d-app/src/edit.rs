@@ -1,8 +1,7 @@
 //! Editing the pattern in a 2D pane: what's selected, picking points,
 //! Bézier handles, edges, internal lines, drill holes and pieces, snapping,
-//! and the drags that move them. Edits go through the same core calls as
-//! the egui app (`CurveEdit::set_handle`, `Pattern::transform_piece`), and
-//! every change is mirrored onto linked symmetric pieces
+//! and the drags that move them. Edits go through the core's calls
+//! (`CurveEdit::set_handle`, `Pattern::transform_piece`), and every change is mirrored onto linked symmetric pieces
 //! (`Pattern::mirror_changes`) as it happens.
 
 use clothes3d_core::curves::{CurveEdit, HandleSide};
@@ -369,7 +368,7 @@ pub fn snap(s: &State, plan: Plan, at: [f32; 2], dragged: &[(PointRef, Vec2)], l
 }
 
 /// Mirrors the edit since `before` onto linked symmetric pieces and lets
-/// internal lines follow their anchors, as the egui app does every frame.
+/// internal lines follow their anchors, as the edit happens.
 fn mirror(s: &mut State, before: &Pattern, focus: Option<PointRef>) {
     let focus = focus.filter(|r| r.line.is_none()).map(|r| (r.piece, r.point));
     s.pattern.mirror_changes(before, focus);
@@ -475,7 +474,9 @@ fn start(s: &mut State, plan: Plan, at: [f32; 2], clicks: u32, tx: &Tx) -> Optio
                 None => Some(EditDrag::Marquee { start: at, end: at, additive: shift }),
             };
         }
-        Tool::Sew | Tool::SewMany => {
+        Tool::Sew | Tool::SewMany | Tool::Walk => {
+            // A click while walking starts picking a new pair of edges.
+            s.walk = None;
             crate::sew::press(s, plan, at, tx.mods().alt);
             return None;
         }

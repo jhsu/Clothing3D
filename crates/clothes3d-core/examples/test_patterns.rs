@@ -62,12 +62,12 @@ fn span(pat: &Pattern, piece: usize, from: Vec2, to: Vec2) -> EdgeSpan {
 
 /// Sew `a` to `b`, `b` walked the other way, as two facing edges are.
 fn sew(a: EdgeSpan, b: EdgeSpan) -> Seam {
-    Seam { a, b: b.reversed() }
+    Seam::new(a, b.reversed())
 }
 
 fn sew_edges(pat: &mut Pattern, (pa, a0, a1): (usize, Vec2, Vec2), (pb, b0, b1): (usize, Vec2, Vec2)) {
     let (a, b) = (span(pat, pa, a0, a1), span(pat, pb, b0, b1));
-    pat.seams.push(Seam { a, b });
+    pat.seams.push(Seam::new(a, b));
 }
 
 /// An open internal line anchored by whichever of its ends lie on the outline.
@@ -252,17 +252,17 @@ fn mismatched() -> Pattern {
         let e = |pat: &Pattern, p: usize, i: usize| pat.pieces[p].points[i].pos;
         let a = span(&pat, pa, e(&pat, pa, 1), e(&pat, pa, 2));
         let b = span(&pat, pb, e(&pat, pb, 0), e(&pat, pb, 3));
-        pat.seams.push(Seam { a, b });
+        pat.seams.push(Seam::new(a, b));
     }
     // Up A's right edge and down B's left: the seam crosses itself.
     let (pa, pb) = twisted;
     let a = EdgeSpan { piece: pa, line: None, start: OutlinePos::new(1, 0.0), end: OutlinePos::new(1, 1.0), forward: true };
     let b = EdgeSpan { piece: pb, line: None, start: OutlinePos::new(3, 0.0), end: OutlinePos::new(3, 1.0), forward: true };
-    pat.seams.push(Seam { a, b });
+    pat.seams.push(Seam::new(a, b));
     let (pa, pb) = part;
     let a = EdgeSpan { piece: pa, line: None, start: OutlinePos::new(1, 0.2), end: OutlinePos::new(1, 0.8), forward: true };
     let b = EdgeSpan { piece: pb, line: None, start: OutlinePos::new(3, 1.0), end: OutlinePos::new(3, 0.0), forward: false };
-    pat.seams.push(Seam { a, b });
+    pat.seams.push(Seam::new(a, b));
     pat
 }
 
@@ -380,7 +380,7 @@ fn internal_lines() -> Pattern {
     let line = Some(pat.pieces[panel].internals[6].id);
     let a = EdgeSpan { piece: pocket, line: None, start: OutlinePos::new(3, 0.0), end: OutlinePos::new(2, 0.0), forward: true };
     let b = EdgeSpan { piece: panel, line, start: OutlinePos::new(3, 0.0), end: OutlinePos::new(2, 0.0), forward: true };
-    pat.seams.push(Seam { a, b });
+    pat.seams.push(Seam::new(a, b));
     pat
 }
 
@@ -424,10 +424,10 @@ fn quilt() -> Pattern {
                 EdgeSpan { piece: p, line: None, start: OutlinePos::new(seg, s), end: OutlinePos::new(seg, e), forward }
             };
             if i + 1 < N {
-                pat.seams.push(Seam { a: edge(at(i, j), 1, true), b: edge(at(i + 1, j), 3, false) });
+                pat.seams.push(Seam::new(edge(at(i, j), 1, true), edge(at(i + 1, j), 3, false)));
             }
             if j + 1 < N {
-                pat.seams.push(Seam { a: edge(at(i, j), 2, true), b: edge(at(i, j + 1), 0, false) });
+                pat.seams.push(Seam::new(edge(at(i, j), 2, true), edge(at(i, j + 1), 0, false)));
             }
         }
     }
@@ -464,7 +464,7 @@ fn spread() -> Pattern {
     add(&mut pat, rect("Medium", 2400.0, 0.0, 300.0, 300.0));
     let a = EdgeSpan { piece: panel, line: None, start: OutlinePos::new(2, 0.495), end: OutlinePos::new(2, 0.505), forward: true };
     let b = EdgeSpan { piece: tab, line: None, start: OutlinePos::new(0, 1.0), end: OutlinePos::new(0, 0.0), forward: false };
-    pat.seams.push(Seam { a, b });
+    pat.seams.push(Seam::new(a, b));
     pat
 }
 

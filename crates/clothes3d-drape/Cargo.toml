@@ -10,4 +10,5 @@ bytemuck = { version = "1", features = ["derive"] }
 clothes3d-core.workspace = true
 clothes3d-sim.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 wgpu = { version = "30.0", default-features = false, features = ["std", "wgsl"] }

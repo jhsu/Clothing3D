@@ -120,6 +120,9 @@ impl Pattern {
         let pieces = &self.pieces;
         let mut out = Vec::new();
         for (si, seam) in self.seams.iter().enumerate() {
+            if seam.ease {
+                continue;
+            }
             let [a, b] = seam.spans();
             let d = a.length(pieces) - b.length(pieces);
             if d.abs() > tolerance {
@@ -167,7 +170,7 @@ mod tests {
         let mut short = square(200.0);
         short.points[2].pos.y = 50.0; // its right side is 50 long
         let span = |piece, seg| EdgeSpan { piece, line: None, start: OutlinePos::new(seg, 0.0), end: OutlinePos::new(seg, 1.0), forward: true };
-        let mut pat = Pattern { pieces: vec![square(0.0), short], seams: vec![Seam { a: span(0, 1), b: span(1, 1) }], ..Pattern::default() };
+        let mut pat = Pattern { pieces: vec![square(0.0), short], seams: vec![Seam::new(span(0, 1), span(1, 1))], ..Pattern::default() };
         let mm = |v: f64| format!("{v:.0} mm");
         let notes = pat.check(1.0, mm);
         assert_eq!(notes.len(), 1);

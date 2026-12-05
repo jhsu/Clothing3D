@@ -2,8 +2,9 @@
 
 use serde_json::{Value, json};
 
-use clothes3d_core::model::{LineKind, Pattern, Piece, Point, PointKind, Polycurve, Vec2};
+use clothes3d_core::model::{DrapeForm, LineKind, Pattern, Piece, Point, PointKind, Polycurve, Vec2};
 use clothes3d_core::sewing::EdgeSpan;
+use clothes3d_core::walk::EdgeWalk;
 use clothes3d_core::units::Units;
 
 /// Converts mm to the reply's units, rounded to keep replies short.
@@ -66,6 +67,8 @@ pub fn piece_summary(f: Fmt, pattern: &Pattern, i: usize) -> Value {
         "internal_lines": p.internals.len(),
         "drill_holes": p.drill_holes.len(),
         "notches": p.notches.len(),
+        "pins": p.pins.len(),
+        "quantity": p.quantity,
     })
 }
 
@@ -76,6 +79,9 @@ fn point(f: Fmt, j: usize, pt: &Point) -> Value {
         "y": f.len(pt.pos.y),
         "kind": match pt.kind { PointKind::Turn => "turn", PointKind::Curve => "curve" },
     });
+    if !pt.corner.is_auto() {
+        v["cut_corner"] = pt.corner.label().to_lowercase().into();
+    }
     if let Some(h) = pt.handle_in {
         v["handle_in"] = f.xy(h);
     }
@@ -117,6 +123,7 @@ pub fn piece_detail(f: Fmt, pattern: &Pattern, i: usize) -> Value {
                 LineKind::Stitch => ("stitch", None),
                 LineKind::Fold { angle } => ("fold", Some(angle)),
                 LineKind::LengthenShorten => ("lengthen_shorten", None),
+                LineKind::Cutout => ("cutout", None),
             };
             let mut v = json!({
                 "index": li,
@@ -158,6 +165,24 @@ pub fn piece_detail(f: Fmt, pattern: &Pattern, i: usize) -> Value {
             "flipped": a.flipped,
             "clearance": f.len(a.clearance),
         });
+    }
+    if let Some(pl) = &p.placement {
+        v["placement"] = json!({
+            "position": { "x": f.len(pl.position[0]), "y": f.len(pl.position[1]), "z": f.len(pl.position[2]) },
+            "rotation": pl.rotation,
+            "flipped": pl.flipped,
+        });
+    }
+    if !p.pins.is_empty() {
+        v["pins"] = p
+            .pins
+            .iter()
+            .map(|pin| json!({ "segment": pin.seg, "t": (pin.t * 1e4).round() / 1e4 }))
+            .collect::<Vec<_>>()
+            .into();
+    }
+    if let Some(pd) = p.particle_distance {
+        v["particle_distance"] = f.len(pd).into();
     }
     v
 }
@@ -206,12 +231,37 @@ fn span(f: Fmt, pattern: &Pattern, s: &EdgeSpan) -> Value {
 pub fn seam(f: Fmt, pattern: &Pattern, i: usize, tolerance: f64) -> Value {
     let s = &pattern.seams[i];
     let [la, lb] = s.spans().map(|sp| sp.length(&pattern.pieces));
-    json!({
+    let mut v = json!({
         "index": i,
         "a": span(f, pattern, &s.a),
         "b": span(f, pattern, &s.b),
         "difference": f.len(la - lb),
         "within_tolerance": (la - lb).abs() <= tolerance,
+    });
+    if s.ease {
+        v["ease"] = true.into();
+    }
+    v
+}
+
+/// A notch-by-notch walk of two edges: each span between paired notches
+/// with both lengths and their difference.
+pub fn walk(f: Fmt, pattern: &Pattern, w: &EdgeWalk) -> Value {
+    json!({
+        "units": f.name(),
+        "a": span(f, pattern, &w.a),
+        "b": span(f, pattern, &w.b),
+        "notch_pairs": w.pairs.iter().map(|&(x, y)| [x, y]).collect::<Vec<_>>(),
+        "unpaired_notches_a": w.unpaired_a,
+        "unpaired_notches_b": w.unpaired_b,
+        "spans": w.spans.iter().map(|s| json!({
+            "index": s.index,
+            "length_a": f.len(s.length_a),
+            "length_b": f.len(s.length_b),
+            "difference": f.len(s.delta),
+            "within_tolerance": s.within_tolerance,
+        })).collect::<Vec<_>>(),
+        "total_difference": f.len(w.total_delta),
     })
 }
 
@@ -221,7 +271,7 @@ pub fn seam_warnings(f: Fmt, pattern: &Pattern, pieces: &[usize], tolerance: f64
         .filter(|&i| {
             let s = &pattern.seams[i];
             let [la, lb] = s.spans().map(|sp| sp.length(&pattern.pieces));
-            (la - lb).abs() > tolerance && s.spans().iter().any(|sp| pieces.contains(&sp.piece))
+            !s.ease && (la - lb).abs() > tolerance && s.spans().iter().any(|sp| pieces.contains(&sp.piece))
         })
         .map(|i| seam(f, pattern, i, tolerance))
         .collect()
@@ -230,6 +280,7 @@ pub fn seam_warnings(f: Fmt, pattern: &Pattern, pieces: &[usize], tolerance: f64
 pub fn overview(f: Fmt, pattern: &Pattern, tolerance: f64) -> Value {
     let mut v = json!({
         "units": f.name(),
+        "form": match pattern.form { DrapeForm::DressForm => "dress_form", DrapeForm::None => "none" },
         "seam_tolerance": f.len(tolerance),
         "pieces": (0..pattern.pieces.len()).map(|i| piece_summary(f, pattern, i)).collect::<Vec<_>>(),
         "seams": (0..pattern.seams.len()).map(|i| seam(f, pattern, i, tolerance)).collect::<Vec<_>>(),
@@ -237,8 +288,26 @@ pub fn overview(f: Fmt, pattern: &Pattern, tolerance: f64) -> Value {
         "symmetries": pattern.symmetries.iter().map(|s| json!({
             "pieces": if s.is_halves() { vec![s.a] } else { vec![s.a, s.b] },
             "kind": if s.is_halves() { "halves" } else if s.axis().is_some() { "mirrored pieces" } else { "linked copies" },
+            "own_allowance": s.own_allowance,
         })).collect::<Vec<_>>(),
     });
+    if !pattern.guides.is_empty() {
+        v["guides"] = pattern.guides.iter().enumerate().map(|(g, guide)| json!({
+            "index": g,
+            "name": guide.name,
+            // Marks as {x: along the edge, y: in from it}.
+            "holes": guide.holes.iter().map(|&h| f.xy(h)).collect::<Vec<_>>(),
+            "lines": guide.lines.iter().map(|l| l.iter().map(|&p| f.xy(p)).collect::<Vec<_>>()).collect::<Vec<_>>(),
+            "placements": guide.placements.iter().map(|pl| {
+                let piece = pattern.pieces.iter().position(|p| p.id == pl.piece);
+                json!({
+                    "piece": piece,
+                    "start": { "segment": pl.start.seg, "t": (pl.start.t * 1e4).round() / 1e4 },
+                    "end": { "segment": pl.end.seg, "t": (pl.end.t * 1e4).round() / 1e4 },
+                })
+            }).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>().into();
+    }
     // Notches whose sewn-to place on another piece has no notch.
     let unmatched = pattern.unmatched_notches();
     if !unmatched.is_empty() {

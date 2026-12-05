@@ -9,58 +9,91 @@ Phase 1: a 2D pattern viewport for drafting pieces with points.
 
 Try `cargo run -- examples/bodice.json` or `examples/sewing.json`.
 
-The repo is a Cargo workspace; the desktop app is the root package, so plain
+The repo is a Cargo workspace; the desktop app is `crates/clothes3d-app`
+(package and binary `clothes3d`, built on [Rune](vendor/rune)), and plain
 `cargo run` / `cargo build` target it. `cargo test --workspace` runs every
-crate's tests.
+crate's tests. `assets/clothes3d.desktop` and `assets/clothes3d.svg` install
+it as a desktop application.
 
-The working session (pattern, seams, view, current file) is saved to
-`~/.local/share/clothes3d/app.ron` on exit and every 5 seconds, and restored on
-the next launch. A file passed on the command line takes precedence.
+The working session (pattern, file, fabric and drape settings) is saved to
+`$XDG_DATA_HOME/clothes3d/rune-session.json` as you edit and restored on the
+next launch. A file passed on the command line takes precedence.
 
-Application settings (units, inch fractions or decimals, length labels, snapping, seam tolerance, segment
-edit behavior) are separate from the pattern: edit them in Edit → Settings…;
-they're saved to `$XDG_CONFIG_HOME/clothes3d/settings.json`
+Application settings (units, inch fractions or decimals, length labels,
+snapping, seam tolerance, drafting defaults, interface size, the MCP server)
+are separate from the pattern: open the inspector's **Settings** tab
+(Ctrl+,). They're saved to `$XDG_CONFIG_HOME/clothes3d/settings.json`
 (default `~/.config/clothes3d/settings.json`).
 
 ## Controls
 
+Every command is in the command palette (**Ctrl+K**): fuzzy-find it, ↑/↓ to
+pick, Enter to run. Commands that need a selection are greyed out. The
+status bar says what clicks and keys do right now for the current tool.
+
 | Action | Input |
 |---|---|
-| Hint bar | The bottom bar shows what clicks and keys do right now for the current tool and step (e.g. while sewing or typing a length); status messages replace it until the next click. On the right, GRID / SNAP / LENGTHS / SA toggle grid snap, point snap, length labels and seam allowance, and the units chip switches mm / in |
-| Command palette | Ctrl+K — fuzzy-find any tool or command (↑/↓ to pick, Enter to run, Esc to close). Commands that need a selection are shown greyed out |
-| Segment length labels | L (or View → Segment lengths) — label every segment with its length |
-| Units | View → Units, Settings, or the palette: millimetres or inches. Typed lengths use the current unit and accept fractions (`3 1/2`, `3/8`); the grid switches to inch steps. Inch lengths show as fractions to 1/16 by default; Settings → Inch lengths picks 1/8, 1/32 or decimals |
-| Remove curvature | Shift+C on selected segments, double-click an edge with the Edit curve tool, right-click an edge → Remove curvature, or the Segments list button |
-| Right-click menu | right-click an edge: Remove curvature, Insert point here, Select segment |
-| Zoom at cursor | scroll wheel / pinch |
-| Pan | middle- or right-drag |
+| Pattern / sewing mode | Tab switches the toolbar between pattern tools and sewing tools |
+| Panes | Each pane's corner bar switches it between the 2D pattern and the 3D drape, fits it, splits it right or down, or closes it; drag the bars between panes to resize. Each pane keeps its own camera; selection and tools are shared |
+| Zoom / pan | mouse wheel zooms at the pointer; trackpad scroll pans, pinch (or Ctrl+wheel) zooms; middle-drag pans |
 | Fit to pattern | F |
-| Split view | View → Split view (or the palette) opens another window onto the pattern beside the active one, with its own pan and zoom; selection and tools are shared. View → Close view removes the active one. F and the zoom readout apply to the viewport under the cursor |
-| Select tool | V — drag a point to move it, drag a piece (fill or outline) to move the piece, double-click outline to insert point |
-| Nudge selected piece | arrow keys (one grid step), Shift+arrow (1 mm) |
-| Select a segment | click an edge with the Select tool (or pick it in the piece's Segments table in the inspector) |
-| Box select | with the Select (or Edit curve) tool, drag on empty canvas to select the points inside the rectangle; Ctrl+drag starts a box even over a piece; Shift adds to the selection |
-| Multi-select | Shift+click points or edges (also in the Segments list) to add/remove them. Dragging any selected point moves them all; arrows nudge them; C toggles turn/curve on all; Del deletes them |
-| Set segment length | with a segment selected, type a length + Enter, or edit it in the Segments list. Choose whether edits move the end or start point. Curved segments are solved for arc length |
-| Place point at a length | while drawing, type a length + Enter: the next point goes that far from the last one, toward the cursor |
-| Rotate piece | R (90° clockwise), Shift+R (90° counter-clockwise), or any angle from the Rotate row in the inspector |
-| Flip piece | H (horizontal), Shift+H (vertical) |
-| Duplicate piece | Ctrl+D |
-| Unfold (mirror) piece | select a straight edge of a closed piece — Shift+click to select several connected, collinear segments — and press U: the piece is mirrored across that line and merged into one symmetric piece (points inside the fold line are dropped) |
-| Draw tool | P — click to place points, click first point / Enter to close, Esc to stop |
-| Add point tool | A — click an outline to insert a point (on curves too) |
-| Free sewing tool | S — click start + end on one edge, then start + end on the matching edge. Starts are marked with a perpendicular notch and are sewn to each other; dotted lines connect the pair. Esc cancels. Pick a seam in the seam list to flip or delete it |
-| Match seam lengths | select a segment that runs along a seam: the inspector shows both edge lengths and their difference; Match resizes the segment so its edge is as long as the other |
-| Seam length matching | While placing the second edge, a readout shows A/B lengths and Δ (green within tolerance, amber outside). Green diamonds mark where B's length equals A's; the end click snaps to them (hold Alt to place freely). Seams outside the tolerance (Sewing → Tolerance, default 1 mm) get a ⚠ badge on the canvas and in the seam list |
-| Edit curve tool | E — drag any edge (straight or curved) to bend it through the cursor |
-| Bézier handles | select points or edges (Select or Edit curve tool) to show their handles; drag a handle to shape the curve. Smooth (curve) points mirror their handles; hold Alt to break them into a corner. Dashed handles are automatic and become explicit when dragged. "Clear handles" (point panel) and "Straighten selected" (Segments list) undo curvature |
-| Toggle turn/curve point | C |
-| Delete point (or piece) | Del / Backspace |
-| Toggle grid snap | G |
-| Undo / Redo | Ctrl+Z / Ctrl+Shift+Z, Ctrl+Y |
-| Open / Save | Ctrl+O / Ctrl+S (JSON) |
-| Seam allowance | Outlines are sew lines; allowance adds a cut line outside them. Select a closed piece and click **Add** next to "Seam allowance" (default width in Settings), then type or drag to change it for the whole piece. Give a segment its own width in the Segments list's Allowance column (0 for none, e.g. on a fold; ↺ returns it to the piece's), or select several segments and set them together. View → Seam allowance hides the cut line |
-| Export DXF (AAMA/ASTM) | File → Export DXF… (or the command palette) — pieces with seam allowance export the cut line on layer 1 and the sew line on layer 14 |
+| Right-click menu | on an edge: Remove curvature, Insert point here, Select edge, delete its seams; anywhere: Fit, Command palette |
+| Select tool | V — drag points, handles or pieces; click an edge to select it; double-click an edge to add a point, a point to toggle smooth; Ctrl+drag (or drag on empty canvas) box-selects; Shift adds |
+| Nudge | arrow keys move the selection one grid step |
+| Set a length | select an edge and type a length + Enter, double-click its length label, or edit it in the inspector. Choose whether edits move the end or start point. Curved edges are solved for arc length |
+| Edit curve tool | E — drag an edge to bend it through the pointer; double-click to straighten; drag handles to shape (Alt breaks a smooth point) |
+| Draw tool | P — click to place points (or type a length + Enter), click the first point or Enter to close, Esc to leave it open |
+| Add point tool | A — click an outline or internal line to insert a point |
+| Internal line tool | I — draw a line inside a piece (stitch, fold, mark, lengthen/shorten, cutout); double-click for a drill hole |
+| Dart tool | T — click where it opens on the outline, then its tip; type a width |
+| Notch / drill hole tools | N / D — notches on a sewn edge get their match on the other side |
+| Toggle corner / smooth | C · Remove curvature: Shift+C · Clear handles: palette |
+| Rotate / flip | R, Shift+R (90°), or any angle in the inspector · H, Shift+H |
+| Duplicate | Ctrl+D · mirrored and linked: Ctrl+Shift+D |
+| Unfold | select straight, collinear edges (Shift+click) and press U to mirror the piece across them; Shift+U keeps the halves linked |
+| Free sewing | S — click start + end on one edge, then on the edge it's sewn to; the end snaps to the matching length (Alt places freely) |
+| M:N sewing | M — click the edges of side A, Enter, side B, Enter: sewn in proportion |
+| Walk edges | W — see below |
+| Seams | V in sewing mode selects seams (Shift adds, drag a box); the inspector shows both lengths, flips or swaps sides, marks ease, deletes |
+| Delete | Del / Backspace |
+| Undo / redo | Ctrl+Z / Ctrl+Shift+Z, Ctrl+Y |
+| Open / save | Ctrl+O / Ctrl+S, Save as Ctrl+Shift+S (JSON) |
+| Drape | Space pauses / resumes; Restart drape and Toggle gravity in the palette |
+| Interface size | Ctrl+Shift++ / Ctrl+Shift+- / Ctrl+0 |
+| Seam allowance | Outlines are sew lines; allowance adds a cut line outside them. Select a closed piece and click **Add** under Allowance, then change its width; give a segment its own (0 for none, e.g. on a fold) in its card. Each corner's cut can be Auto, Sharp or Bevel (point card) |
+| Export | Export DXF (AAMA/ASTM)… and Export draped garment for Blender (glTF)… in the palette |
+
+## Drafting and checking
+
+**Walk edges notch by notch** (W, sewing mode). Click the start and end of
+one edge, then of the edge it's sewn to. The notches inside the two edges
+pair up in order, and the inspector lists each span between them with both
+lengths and the difference; the canvas marks each span. Mark a span as
+intentional **ease**, or **fix A / fix B** to reshape that edge's part to the
+other's length with its notches (and every other span) held in place.
+Unpair a notch pair if it shouldn't meet. Enter sews one seam per span.
+A seam's card has **Walk this seam** to check one already sewn.
+
+**Linked copies** for linings, facings and the other side: in the piece
+card, **Linked copy → Lining** (or **Mirrored**), or **Link to** an existing
+piece of the same shape (moved, turned or flipped). Edits to the outline,
+curves, notches, internal lines, drill holes and grain carry over; fabric,
+3D placement and pins stay each piece's own, and so does seam allowance
+while **Own seam allowance** is on. **Unlink** to let them diverge.
+
+**Draft from the cut line**: draw the outline as the cut line, then in the
+piece card choose how corners are handled (**Keep** every drawn corner
+however sharp, **Auto**, or **Bevel**) and **Inset**: the outline moves in by
+the allowance to become the sew line, and the cut line lands back where it
+was drawn. Curves gain points where needed to follow within 0.1 mm.
+
+**Mark guides**: select an edge with snap centers, placement lines and the
+like beside it and click **From marks here** in its card. Place the guide on
+another edge with **Place →** or **← Place** (which end it measures from);
+marks always go on the inside, so the matching edge of a mirror-image piece
+gets them mirrored. Move a guide mark on any piece, or edit it in the piece
+card, and every placement follows; reshaping a piece moves its marks with
+the edge.
 
 ## AI agents (MCP)
 
@@ -68,7 +101,7 @@ While the app runs it serves an [MCP](https://modelcontextprotocol.io) server
 at `http://127.0.0.1:7333/mcp` (Streamable HTTP), so agents such as Codex,
 opencode, Claude Code or t3code can edit the open pattern. Changes show up
 live, each tool call is one undo step, and the status bar names the agent's
-last edit. Turn it off or change the port in Edit → Settings… → AI agents.
+last edit. Turn it off or change the port in Settings → AI agents.
 Only local connections are accepted, and requests from web pages are refused.
 
 Codex (`~/.codex/config.toml`):
@@ -101,7 +134,11 @@ Agents can also spell out a unit: `"90mm"`, `"9 cm"`, `"3 1/2 in"`.
 | `move_point`, `insert_point`, `remove_point`, `set_point_kind` | Points |
 | `set_handles`, `clear_handles`, `set_segment_handles`, `bend_segment`, `straighten_segment` | Curves |
 | `set_segment_length` | Exact lengths (arc length on curves) |
-| `add_seam`, `remove_seam`, `flip_seam` | Sewing |
+| `add_seam`, `remove_seam`, `flip_seam`, `sew_many`, `set_seam_ease` | Sewing |
+| `walk_edges`, `sew_walked`, `adjust_walk_span` | Check two edges notch by notch, sew them span by span, fix one span with its ends held |
+| `duplicate_linked`, `link_pieces`, `unlink_piece` | Linked copies (linings, mirrored sides) |
+| `inset_to_sew_line`, `set_cut_corner`, `set_seam_allowance` | Draft from the cut line; corner cuts |
+| `guide_from_edge`, `place_guide`, `set_guide_marks`, `remove_guide` | Mark guides |
 | `add_notch`, `remove_notch` | Notches; one on a sewn edge gets its match on the other side, and they're removed together |
 | `set_grain` | Grain line angle (the drape's warp follows it) |
 | `batch` | Several edits as one undo step; all or nothing |
@@ -120,7 +157,7 @@ directly onto DXF-AAMA/ASTM boundary layers (1 = boundary, 2 = turn points,
 
 ### DXF-AAMA/ASTM export
 
-File → Export DXF writes an ASCII DXF R12 file in the AAMA/ASTM D6673 layout:
+**Export DXF (AAMA/ASTM)…** (command palette) writes an ASCII DXF R12 file in the AAMA/ASTM D6673 layout:
 one BLOCK per closed piece (inserted at the origin, so the layout is kept)
 with the boundary POLYLINE and "Piece Name" / "Quantity" text on layer 1,
 turn points on layer 2 and curve points on layer 3. Header text carries the
@@ -183,6 +220,40 @@ DXF import is not implemented.
 Seams store each edge as positions along a piece outline (segment + parameter),
 so they follow the outline as points and pieces move.
 
+## Fabrics and Blender export
+
+Each closed piece can be cut from a fabric: select it and pick one under
+**Fabric** in the inspector, or have an agent call
+`set_piece_fabric`. Pieces without one drape as the default fabric chosen in
+the drape settings. The built-in presets are cotton poplin, cotton jersey, rib
+knit, linen, denim, cotton canvas, wool suiting, wool melton, silk charmeuse,
+chiffon, velvet, lambskin leather, veg-tan leather, Cordura 1000D, strap webbing
+and foam bag stabilizer. Each one sets how the cloth drapes (weight,
+stretch, shear, bending, friction, thickness) and how it looks (color,
+roughness, sheen, opacity, weave and thread count). The pattern file keeps
+the fabrics it uses under `fabrics`, so they can be tweaked there, including
+an optional `print` image repeated at a real size in mm.
+
+**Export draped garment for Blender (glTF)…** (command palette) writes the drape as it stands to a `.glb`. Blender's
+File → Import → glTF 2.0 brings in:
+
+- one object per piece under a `Garment` empty, plus the `Dress form`;
+- a material per fabric: Principled BSDF with base color, roughness,
+  sheen and alpha, and a print as an image texture scaled to its real size;
+- two UV maps: `UVMap` is the cloth coordinates, in metres across the
+  weft and along the warp from the grain line, so any texture repeats at
+  its real size and follows the grain. `UVMap.001` is the table layout
+  fitted into 0–1, for baking;
+- `_SEAM` (1 on sewn edges) and `_STRAIN` (stretch, 0.05 = 5%) attributes,
+  usable with an Attribute node;
+- the fabric's full definition as custom properties on each material
+  (`clothes3d`), and piece id, fabric and grain angle on each object.
+
+To export without the app:
+
+    cargo run --release -p clothes3d-drape --example export_glb -- \
+        pattern.json out.glb [fabric-preset] [seconds]
+
 ## Web / WebAssembly
 
 The pattern model and sewing logic live in `crates/clothes3d-core`, which has
@@ -208,19 +279,20 @@ arguments are validated and throw on out-of-range values.
 
 ## Layout
 
-- `src/` — desktop app (root package)
-  - `main.rs` — entry point
-  - `app.rs` — egui app: tools, viewport painting, panels, undo, file dialogs
-  - `view.rs` — 2D camera (world mm ↔ screen px)
-  - `viewport.rs` — viewports: each window onto the pattern and its camera
-  - `theme.rs` — colors, egui visuals and fonts
-  - `widgets.rs` — custom-drawn widgets: tool dock, section headers, seam rows, key caps
-  - `mcp/` — MCP server: tools (`mod.rs`), edits (`edit.rs`), replies
-    (`report.rs`), PNG rendering (`render.rs`)
-- `crates/clothes3d-core/` — platform-independent core
-  - `model.rs` — pattern / piece / point data, curve evaluation, hit-testing
-  - `sewing.rs` — free sewing: seam spans, outline walking, seam-preserving edits
-  - `dxf.rs` — DXF-AAMA/ASTM export
+- `crates/clothes3d-app/` — the desktop app (`clothes3d`), on Rune
+  - `main.rs` — state, entry point, headless scenes
+  - `panes.rs` — 2D pattern and 3D drape panes, splits
+  - `plan.rs` — the 2D pattern view and its layers
+  - `tools.rs`, `edit.rs` — pattern tools, picking, dragging, history
+  - `sew.rs`, `walk.rs` — sewing tools and walking edges
+  - `inspector.rs` — the inspector and settings
+  - `commands.rs` — command palette and shortcuts
+  - `mcp.rs` — hosts the MCP server
+- `crates/clothes3d-core/` — platform-independent core: model, sewing, seam
+  allowance, symmetry and linked copies, notches, walking, mark guides, DXF
+- `crates/clothes3d-sim/`, `crates/clothes3d-drape/` — cloth simulation and
+  the 3D drape (fabrics, rendering, glTF export)
+- `crates/clothes3d-mcp/` — the MCP server: tools, edits, replies, PNG rendering
 - `crates/clothes3d-wasm/` — `wasm-bindgen` bindings over the core
 - `assets/fonts/` — bundled fonts, each with its license
 

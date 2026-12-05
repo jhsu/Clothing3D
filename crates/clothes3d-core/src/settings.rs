@@ -40,7 +40,7 @@ pub struct Settings {
     pub mcp_enabled: bool,
     /// Local port for the MCP server (`http://127.0.0.1:<port>/mcp`).
     pub mcp_port: u16,
-    /// How large the interface draws, 1 at the system's size (the Rune app).
+    /// How large the interface draws, 1 at the system's size.
     pub ui_scale: f64,
 }
 

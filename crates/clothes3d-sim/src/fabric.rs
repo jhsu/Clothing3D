@@ -1,5 +1,7 @@
 //! Fabric physical properties.
 
+use clothes3d_core::fabric::FabricPhysics;
+
 use crate::membrane::MembraneStiffness;
 
 /// Physical properties of a fabric, in SI units. Warp runs along the
@@ -31,39 +33,42 @@ pub struct Fabric {
 impl Fabric {
     /// Plain-weave cotton shirting, about 120 gsm.
     pub fn cotton_poplin() -> Self {
-        Self {
-            density: 0.12,
-            stretch_weft: 8_000.0,
-            stretch_warp: 12_000.0,
-            shear: 400.0,
-            poisson: 0.2,
-            bend_weft: 6e-6,
-            bend_warp: 9e-6,
-            damping: 2e-4,
-            friction: 0.4,
-            thickness: 0.001,
-        }
+        Self::preset("cotton-poplin")
     }
 
     /// Single-jersey cotton knit, about 180 gsm: soft and stretchy.
     pub fn cotton_jersey() -> Self {
-        Self {
-            density: 0.18,
-            stretch_weft: 600.0,
-            stretch_warp: 1_200.0,
-            shear: 150.0,
-            poisson: 0.3,
-            bend_weft: 2e-6,
-            bend_warp: 3e-6,
-            damping: 2e-4,
-            friction: 0.5,
-            thickness: 0.0015,
-        }
+        Self::preset("cotton-jersey")
+    }
+
+    /// One of the built-in fabrics of [`clothes3d_core::fabric::presets`].
+    ///
+    /// # Panics
+    /// If there's no preset `slug`.
+    pub fn preset(slug: &str) -> Self {
+        clothes3d_core::fabric::preset(slug).unwrap_or_else(|| panic!("no fabric preset {slug:?}")).physics.into()
     }
 
     pub(crate) fn membrane(&self) -> MembraneStiffness {
         let cross = self.poisson.clamp(0.0, 0.99) * (self.stretch_weft * self.stretch_warp).sqrt();
         MembraneStiffness { weft: self.stretch_weft, warp: self.stretch_warp, cross, shear: self.shear }
+    }
+}
+
+impl From<FabricPhysics> for Fabric {
+    fn from(f: FabricPhysics) -> Self {
+        Self {
+            density: f.density,
+            stretch_weft: f.stretch_weft,
+            stretch_warp: f.stretch_warp,
+            shear: f.shear,
+            poisson: f.poisson,
+            bend_weft: f.bend_weft,
+            bend_warp: f.bend_warp,
+            damping: f.damping,
+            friction: f.friction,
+            thickness: f.thickness,
+        }
     }
 }
 

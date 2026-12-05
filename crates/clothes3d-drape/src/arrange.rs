@@ -6,8 +6,8 @@
 //! surface outwards and upwards alike, so outer layers start outside and
 //! above inner ones.
 
-use clothes3d_core::model::{Arrangement, Vec2};
-use clothes3d_sim::glam::DVec3;
+use clothes3d_core::model::{Arrangement, Placement3d, Vec2};
+use clothes3d_sim::glam::{DQuat, DVec3};
 
 /// An elliptic cylinder around `axis` through `base`: semi-axis `a` along
 /// `e1` and `b` along `axis × e1`. Angles run from `e1` towards `axis × e1`,
@@ -132,6 +132,29 @@ impl ArrangementPoint {
         around -= (around / p).round() * p;
         Vec2::new(around, rel.dot(s.axis) - self.top - clearance * 1e-3) * 1e3
     }
+}
+
+/// Place a piece's flat points (mm) rigidly in 3D world space (metres, Y up)
+/// according to [`Placement3d`].
+pub fn place_3d(placement: &Placement3d, points: &[Vec2]) -> Vec<DVec3> {
+    if points.is_empty() {
+        return Vec::new();
+    }
+    let (lo, hi) = points.iter().fold((Vec2::new(f64::MAX, f64::MAX), Vec2::new(f64::MIN, f64::MIN)), |(lo, hi), p| {
+        (Vec2::new(lo.x.min(p.x), lo.y.min(p.y)), Vec2::new(hi.x.max(p.x), hi.y.max(p.y)))
+    });
+    let center = (lo + hi) * 0.5;
+    let [rx, ry, rz] = placement.rotation.map(f64::to_radians);
+    let rot = DQuat::from_rotation_y(ry) * DQuat::from_rotation_x(rx) * DQuat::from_rotation_z(rz);
+    let origin = DVec3::from_array(placement.position) * 1e-3;
+    points
+        .iter()
+        .map(|&p| {
+            let d = (p - center) * 1e-3;
+            let x = if placement.flipped { -d.x } else { d.x };
+            origin + rot * DVec3::new(x, d.y, 0.0)
+        })
+        .collect()
 }
 
 /// Samples around an ellipse for converting between angle and arc length.
@@ -266,5 +289,22 @@ mod tests {
         let (at, out) = front().position();
         assert!((at - DVec3::new(0.0, 1.5, 0.15)).length() < 1e-12);
         assert!((out - DVec3::Z).length() < 1e-12);
+    }
+
+    #[test]
+    fn free_placement_orients_box_panels_rigidly() {
+        let pts = vec![Vec2::new(0.0, 0.0), Vec2::new(200.0, 0.0), Vec2::new(200.0, 100.0), Vec2::new(0.0, 100.0)];
+        // Flat base panel on floor (rx = 90°): normal faces -Y, centered at (0, 10 mm, 0).
+        let base = place_3d(&Placement3d::new([0.0, 10.0, 0.0], [90.0, 0.0, 0.0]), &pts);
+        for p in &base {
+            assert!((p.y - 0.010).abs() < 1e-9, "base should lie flat at y=0.01: {p}");
+        }
+        let n = (base[1] - base[0]).cross(base[3] - base[0]).normalize();
+        assert!((n - DVec3::NEG_Y).length() < 1e-9, "base front faces down: {n}");
+        // Right side panel (ry = 90°): normal faces +X.
+        let right = place_3d(&Placement3d::new([100.0, 150.0, 0.0], [0.0, 90.0, 0.0]), &pts);
+        let nr = (right[1] - right[0]).cross(right[3] - right[0]).normalize();
+        assert!((nr - DVec3::X).length() < 1e-9, "right panel faces +X: {nr}");
+        assert!(((right[1] - right[0]).length() - 0.2).abs() < 1e-9);
     }
 }

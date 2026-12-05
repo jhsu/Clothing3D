@@ -336,6 +336,9 @@ fn pattern_body(s: &State, cx: &mut Cx<State>, id: usize) -> El {
     if let Some(bar) = bar {
         body = body.child(bar);
     }
+    for (at, t, c) in crate::walk::tags(s, plan) {
+        body = body.child(tag(at, t, c));
+    }
     // The pattern's checks, then what's being measured or typed beside the pointer.
     body = body.children(crate::notes::badges(s, id, plan, size));
     if let (Some((_, at)), Some((t, c))) = (s.pointer.filter(|p| p.0 == id), crate::notes::pointer_note(s, id, plan)) {

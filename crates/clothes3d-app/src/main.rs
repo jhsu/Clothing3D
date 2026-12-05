@@ -1,13 +1,14 @@
-//! clothes3d on Rune: the pattern editor with any number of 2D pattern
-//! panes and 3D drape panes ([`panes`]) over one document and selection.
-//! Pattern tools ([`tools`], [`edit`]), sewing ([`sew`]), commands and the
-//! palette ([`commands`]), and the inspector ([`inspector`]) follow the
-//! egui app. The drape renders with the same wgpu renderer, through a Rune
-//! compositor ([`gfx`]) that copies each drape pane's picture into its
-//! effect slot.
+//! The clothes3d desktop app, on Rune: the pattern editor with any number
+//! of 2D pattern panes and 3D drape panes ([`panes`]) over one document and
+//! selection. Pattern tools ([`tools`], [`edit`]), sewing ([`sew`]) and
+//! walking edges notch by notch ([`walk`]), commands and the palette
+//! ([`commands`]), and the inspector ([`inspector`]). The drape renders
+//! through a Rune compositor ([`gfx`]) that copies each drape pane's
+//! picture into its effect slot.
 //!
-//! `cargo run -p clothes3d-rune [pattern.json]`; without a file it opens
-//! `examples/sewing.json`. Headless: `-- --snap out.png [--scene stress]`.
+//! `cargo run [pattern.json]`; without a file it reopens the last session,
+//! else `examples/sewing.json`. Headless (with `--features rune/tooling`):
+//! `-- --snap out.png [--scene stress]`.
 
 mod actions;
 mod commands;
@@ -27,6 +28,7 @@ mod sew;
 mod theme;
 mod tools;
 mod ui;
+mod walk;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -84,12 +86,16 @@ pub struct State {
     recent: Vec<Tool>,
     /// The family whose tool menu is open, by [`Family::id`].
     family_menu: Option<&'static str>,
+    /// The inspector's fabric list is open.
+    fabric_select: bool,
     /// The piece outline or internal line the Draw or Line tool is adding to.
     drawing: Option<Drawing>,
     /// Where a dart being placed opens, until its tip is clicked.
     dart: Option<(usize, clothes3d_core::sewing::OutlinePos)>,
     sew: SewState,
     sew_many: SewMany,
+    /// Two edges being walked notch by notch with the walk tool.
+    walk: Option<walk::Walk>,
     /// A length being typed for the next point, a dart or an edge.
     typed: String,
     /// The pointer over a pattern pane, in its local points, for tool previews.
@@ -108,6 +114,8 @@ pub struct State {
     status: Option<String>,
     /// The inspector's rotate-by angle (degrees, counter-clockwise).
     rotate_angle: f64,
+    /// Corners for drafting from the cut line: 0 keep, 1 auto, 2 bevel.
+    inset_corners: usize,
     /// Which end of a line slash-and-spread turns about: 0 start, 1 end.
     spread_pivot: usize,
     /// Pointer travel already applied to a drape camera in this drag.
@@ -193,10 +201,12 @@ impl State {
             tool: Tool::Select,
             recent: Vec::new(),
             family_menu: None,
+            fabric_select: false,
             drawing: None,
             dart: None,
             sew: SewState::default(),
             sew_many: SewMany::default(),
+            walk: None,
             typed: String::new(),
             pointer: None,
             history: History::default(),
@@ -209,6 +219,7 @@ impl State {
             menu: None,
             status: None,
             rotate_angle: 15.0,
+            inset_corners: 0,
             spread_pivot: 0,
             orbit_seen: [0.0; 2],
             show_strain: false,
@@ -303,12 +314,14 @@ impl State {
     }
 
     /// After any edit: keep linked symmetric pieces and anchored line ends
-    /// in step with what changed since the last edit, as the egui app does
-    /// every frame, then hand the pattern to the drape.
+    /// and mark guides in step with what changed since the last edit, then
+    /// hand the pattern to the drape.
     fn send_pattern(&mut self) {
         self.pattern.assign_piece_ids();
         let before = std::mem::take(&mut self.synced);
-        if self.pattern.mirror_changes(&before, None) | self.pattern.follow_anchors(&before) {
+        // Guide marks follow before anchored lines do, so a mark line
+        // re-placed by its guide re-anchors where it now is.
+        if self.pattern.mirror_changes(&before, None) | self.pattern.sync_guides(&before) | self.pattern.follow_anchors(&before) {
             self.sel.validate(&self.pattern);
         }
         self.synced = self.pattern.clone();
@@ -365,7 +378,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(toolbar(s, &mut overlays))
         .child(row().w_full().grow(1.0).min_h(0.0).gap(1.0).fill(theme::line())
             .child(panes::view(s, cx))
-            .child(inspector::view(s)))
+            .child(inspector::view(s, &mut overlays)))
         .child(status(s));
     overlays.extend(menu::view(s));
     overlays.extend(commands::palette(s));
@@ -604,6 +617,19 @@ fn marks(s: &mut State) {
     s.set_tool(Tool::Notch);
 }
 
+/// The first seam with notches inside both its edges, walked with the walk
+/// tool: the walk card and the spans on the canvas.
+fn walk_scene(s: &mut State) {
+    s.sim_off = true;
+    let pieces = &s.pattern.pieces;
+    let seam = s.pattern.seams.iter().position(|m| m.spans().iter().all(|sp| !sp.interior_notches(pieces).is_empty()));
+    s.set_tool(Tool::Walk);
+    if let Some(i) = seam {
+        let m = s.pattern.seams[i];
+        s.walk = Some(walk::Walk { replaces: Some(i), ..walk::Walk::new(m.a, m.b) });
+    }
+}
+
 /// A heavy pattern for timing the editor: a grid of 64 wobbly pieces with 40
 /// smooth points each (2,560 points), with no drape thread running.
 fn stress(s: &mut State) {
@@ -638,8 +664,8 @@ fn main() {
             setup: Some(setup),
             poll: Some(poll),
             on_key: Some(commands::on_key),
-            scenes: &[("stress", stress), ("point", point), ("seam-hover", seam_hover), ("piece", piece), ("settings", settings), ("marks", marks)],
-            ..AppSpec::new("clothes3d (Rune)", (1440.0, 900.0), State::from_args, view)
+            scenes: &[("stress", stress), ("point", point), ("seam-hover", seam_hover), ("piece", piece), ("settings", settings), ("marks", marks), ("walk", walk_scene)],
+            ..AppSpec::new("clothes3d", (1440.0, 900.0), State::from_args, view)
         },
         gfx::Gfx::default(),
     );

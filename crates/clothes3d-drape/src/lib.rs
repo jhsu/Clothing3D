@@ -7,6 +7,7 @@
 pub mod arrange;
 pub mod body;
 pub mod camera;
+pub mod gltf;
 pub mod render;
 pub mod sim;
 

@@ -1,4 +1,4 @@
-//! Tailor's chalk on a slate cutting table: a dark theme for the Rune app.
+//! Tailor's chalk on a slate cutting table: a dark theme for the app.
 //! Chalk blue still means selected and nothing else, so no seam is ever
 //! blue. Spacing lives here too, so every panel breathes the same way.
 

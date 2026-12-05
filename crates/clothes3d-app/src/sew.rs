@@ -136,6 +136,7 @@ fn pending_span(s: &State, plan: Plan, at: [f32; 2], no_snap: bool) -> Option<(E
     if let Some(a) = first
         && s.settings.snap_match
         && !no_snap
+        && s.tool != crate::tools::Tool::Walk
         && let Some((span, _)) = matching_ends(pieces, &a, start)
             .into_iter()
             .map(|sp| (sp, distance(plan.to_screen(sp.eval(pieces, sp.end)), at)))
@@ -229,8 +230,14 @@ pub fn press(s: &mut State, plan: Plan, at: [f32; 2], alt: bool) {
                 s.sew = SewState::First(span);
                 return;
             };
+            if s.tool == crate::tools::Tool::Walk {
+                s.sew = SewState::Idle;
+                s.walk = Some(crate::walk::Walk::new(a, span));
+                s.message("Walking the edges: each span between paired notches is in the inspector");
+                return;
+            }
             s.checkpoint();
-            s.pattern.seams.push(Seam { a, b: span });
+            s.pattern.seams.push(Seam::new(a, span));
             s.sel.select_seam(s.pattern.seams.len() - 1, false);
             let pieces = &s.pattern.pieces;
             let (la, lb) = (a.length(pieces), span.length(pieces));

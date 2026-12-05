@@ -1,7 +1,10 @@
 [workspace]
 members = ["crates/*"]
+resolver = "3"
 # Vendored checkouts keep their own workspaces (vendor/rune is a path dependency).
 exclude = ["vendor"]
+# Plain `cargo run` / `cargo build` target the desktop app.
+default-members = ["crates/clothes3d-app"]
 
 [workspace.package]
 version = "0.1.0"
@@ -25,27 +28,6 @@ sctk-adwaita = { path = "vendor/rune/vendor/sctk-adwaita" }
 parley_engine = { path = "vendor/rune/vendor/parley_engine" }
 accesskit_windows = { path = "vendor/rune/vendor/accesskit_windows" }
 accesskit_macos = { path = "vendor/rune/vendor/accesskit_macos" }
-
-# The desktop app lives at the workspace root so `cargo run` keeps working.
-[package]
-name = "clothes3d"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-
-[dependencies]
-bytemuck = { version = "1", features = ["derive"] }
-clothes3d-core.workspace = true
-clothes3d-drape.workspace = true
-clothes3d-mcp.workspace = true
-clothes3d-sim.workspace = true
-eframe = { version = "0.36.2", features = ["persistence"] }
-rfd = "0.17.2"
-serde.workspace = true
-serde_json.workspace = true
-
-[dev-dependencies]
-ron = "0.12"
 
 [profile.dev]
 debug = "line-tables-only"   # backtraces keep file:line; no variable inspection in a debugger

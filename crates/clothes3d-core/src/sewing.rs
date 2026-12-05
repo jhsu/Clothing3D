@@ -119,9 +119,25 @@ impl EdgeSpan {
 pub struct Seam {
     pub a: EdgeSpan,
     pub b: EdgeSpan,
+    /// Intentional ease: a length difference between `a` and `b` is desired
+    /// (not flagged as a mismatch warning).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ease: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 impl Seam {
+    pub const fn new(a: EdgeSpan, b: EdgeSpan) -> Self {
+        Self { a, b, ease: false }
+    }
+
+    pub const fn with_ease(a: EdgeSpan, b: EdgeSpan, ease: bool) -> Self {
+        Self { a, b, ease }
+    }
+
     pub fn spans(&self) -> [EdgeSpan; 2] {
         [self.a, self.b]
     }
@@ -255,7 +271,7 @@ pub fn sew_proportionally(pieces: &[Piece], a: &[EdgeSpan], b: &[EdgeSpan]) -> V
     };
     breaks
         .windows(2)
-        .filter_map(|w| Some(Seam { a: cut(&sides[0], w[0], w[1])?, b: cut(&sides[1], w[0], w[1])? }))
+        .filter_map(|w| Some(Seam::new(cut(&sides[0], w[0], w[1])?, cut(&sides[1], w[0], w[1])?)))
         .collect()
 }
 
@@ -274,7 +290,9 @@ impl Pattern {
                 }
             }
         }
-        self.remap_anchors(piece, f);
+        self.remap_anchors(piece, &f);
+        let id = self.pieces[piece].id;
+        self.remap_guides(id, &f);
     }
 
     /// Change the positions of seam ends on line `line` of `piece` with `f`.
@@ -513,6 +531,7 @@ impl Pattern {
             handle_in: half[i].handle_out.map(reflect_offset),
             handle_out: half[i].handle_in.map(reflect_offset),
             allowance: half[i - 1].allowance,
+            corner: half[i].corner,
         });
         let mirrored: Vec<Point> = mirrored.collect();
         // The fold ends now join their own mirror images.
@@ -536,6 +555,7 @@ impl Pattern {
             }
         }
         self.pieces[piece].notches.retain(|n| !in_fold(n.at.seg));
+        self.pieces[piece].pins.retain(|pin| !in_fold(pin.seg));
         // Original segment j now starts at index (j - b) mod n.
         self.remap_positions(piece, |pos| OutlinePos::new((pos.seg + n - b) % n, pos.t));
         self.pieces[piece].points = points;
@@ -566,6 +586,8 @@ impl Pattern {
     pub(crate) fn validate_seams(&mut self) {
         for p in &mut self.pieces {
             p.validate_notches();
+            let segs = p.segment_count();
+            p.pins.retain(|pin| pin.seg < segs);
         }
         let pieces = &self.pieces;
         self.seams.retain(|s| {
@@ -666,7 +688,7 @@ mod tests {
         let pieces = vec![square(0.0), square(200.0)];
         let a = EdgeSpan { line: None, piece: 0, start: OutlinePos::new(0, 0.5), end: OutlinePos::new(2, 0.0), forward: true };
         let b = EdgeSpan { line: None, piece: 1, start: OutlinePos::new(0, 0.0), end: OutlinePos::new(2, 0.0), forward: true };
-        let mut pattern = Pattern { pieces, seams: vec![Seam { a, b }], ..Pattern::default() };
+        let mut pattern = Pattern { pieces, seams: vec![Seam::new(a, b)], ..Pattern::default() };
         let edge = |p: &Pattern, side: usize| p.seams[0].spans()[side].length(&p.pieces);
 
         // Lengthening the bottom (moving its start), which A covers only half of.
@@ -743,7 +765,7 @@ mod tests {
         let pieces = vec![square(0.0), square(200.0)];
         let a = EdgeSpan::shortest(&pieces, 0, None, OutlinePos::new(1, 0.0), OutlinePos::new(1, 1.0));
         let b = EdgeSpan::shortest(&pieces, 1, None, OutlinePos::new(3, 1.0), OutlinePos::new(3, 0.0));
-        Pattern { pieces, seams: vec![Seam { a, b }], ..Pattern::default() }
+        Pattern { pieces, seams: vec![Seam::new(a, b)], ..Pattern::default() }
     }
 
     #[test]
@@ -888,7 +910,7 @@ mod tests {
         p.assign_line_ids();
         let id = p.internals[0].id;
         let on_line = EdgeSpan { piece: 0, line: Some(id), start: OutlinePos::new(0, 0.5), end: OutlinePos::new(1, 0.5), forward: true };
-        Pattern { pieces: vec![p, square(200.0)], seams: vec![Seam { a: on_line, b: edge(1, 3, false) }], ..Pattern::default() }
+        Pattern { pieces: vec![p, square(200.0)], seams: vec![Seam::new(on_line, edge(1, 3, false))], ..Pattern::default() }
     }
 
     #[test]
